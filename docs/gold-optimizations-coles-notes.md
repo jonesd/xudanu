@@ -25,6 +25,16 @@ renumbering, copying, re-diffing, and pointer-chasing are all eliminated
 by making the *structure* (trees, hashes, hierarchy, references) carry
 the work.
 
+## Note on URI schemes
+
+Two scheme names appear across Xudanu docs. The IANA-registered
+citation scheme is `xudanu://` (work-id form:
+`xudanu://work/42?rev=3#span=10,150`, spec at
+<https://dgjones.info/xudanu/uri-scheme.html>). The `xan://` form
+above is the internal tumbler-navigation layer — the machinery
+carrying server identity, positional paths, and replication
+semantics that sits beneath the registered scheme.
+
 ## Attribution
 
 For the full expanded version — every problem worked through with
