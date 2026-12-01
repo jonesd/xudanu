@@ -173,37 +173,94 @@ jobs:
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/xudanu-server dist/
-          cp target/${{ matrix.target }}/release/xudanu-cli dist/
-          cp target/${{ matrix.target }}/release/xudanu-mcp dist/ 2>/dev/null || true
-          cp target/${{ matrix.target }}/release/xudanu-verify dist/ 2>/dev/null || true
-          cp target/${{ matrix.target }}/release/migrate_manifest dist/ 2>/dev/null || true
-          cp target/${{ matrix.target }}/release/chunk_validator dist/ 2>/dev/null || true
-          cp -r web/app/dist dist/
-          cp -r web/classic/dist dist/classic
-          cp QUICKSTART.md dist/
-          [ -f LICENSE ] && cp LICENSE dist/ || true
-          [ -f NOTICE ] && cp NOTICE dist/ || true
-          tar -czf ${{ matrix.artifact }} -C dist .
+          # ONE pinned archive layout (the v1.22.6 lesson): binaries
+          # and docs at the root, modern app at dist/, classic client
+          # at dist/classic/ — the classic-first tree the server's
+          # / redirect expects, served by `--static-dir dist`.
+          # The staging dir is named pkg/, NOT dist/: copying
+          # web/app/dist into an existing dist/ nests the app one
+          # level deep (staging dist/dist — exactly the v1.22.6
+          # archive, classic stranded beside dist/). The trailing
+          # '/.' content-copy idiom is portable across GNU and BSD cp.
+          mkdir -p pkg/dist
+          cp target/${{ matrix.target }}/release/xudanu-server pkg/
+          cp target/${{ matrix.target }}/release/xudanu-cli pkg/
+          cp target/${{ matrix.target }}/release/xudanu-mcp pkg/ 2>/dev/null || true
+          cp target/${{ matrix.target }}/release/xudanu-verify pkg/ 2>/dev/null || true
+          cp target/${{ matrix.target }}/release/migrate_manifest pkg/ 2>/dev/null || true
+          cp target/${{ matrix.target }}/release/chunk_validator pkg/ 2>/dev/null || true
+          cp -a web/app/dist/. pkg/dist/
+          mkdir -p pkg/dist/classic
+          cp -a web/classic/dist/. pkg/dist/classic/
+          cp QUICKSTART.md pkg/
+          [ -f LICENSE ] && cp LICENSE pkg/ || true
+          [ -f NOTICE ] && cp NOTICE pkg/ || true
+          tar -czf ${{ matrix.artifact }} -C pkg .
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          mkdir dist
-          cp target/${{ matrix.target }}/release/xudanu-server.exe dist/
-          cp target/${{ matrix.target }}/release/xudanu-cli.exe dist/
-          if (Test-Path target/${{ matrix.target }}/release/xudanu-mcp.exe) { cp target/${{ matrix.target }}/release/xudanu-mcp.exe dist/ }
-          if (Test-Path target/${{ matrix.target }}/release/xudanu-verify.exe) { cp target/${{ matrix.target }}/release/xudanu-verify.exe dist/ }
-          cp target/${{ matrix.target }}/release/migrate_manifest.exe dist/
-          cp target/${{ matrix.target }}/release/chunk_validator.exe dist/
-          cp -r web/app/dist dist/
-          cp -r web/classic/dist dist/classic
-          cp QUICKSTART.md dist/
-          if (Test-Path LICENSE) { cp LICENSE dist/ }
-          if (Test-Path NOTICE) { cp NOTICE dist/ }
-          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.artifact }}
+          # Same pinned layout as the Unix package: binaries at the
+          # root, app at dist/, classic at dist/classic/ (staging dir
+          # named pkg/, not dist/, for the same nesting reason).
+          mkdir pkg/dist
+          cp target/${{ matrix.target }}/release/xudanu-server.exe pkg/
+          cp target/${{ matrix.target }}/release/xudanu-cli.exe pkg/
+          if (Test-Path target/${{ matrix.target }}/release/xudanu-mcp.exe) { cp target/${{ matrix.target }}/release/xudanu-mcp.exe pkg/ }
+          if (Test-Path target/${{ matrix.target }}/release/xudanu-verify.exe) { cp target/${{ matrix.target }}/release/xudanu-verify.exe pkg/ }
+          cp target/${{ matrix.target }}/release/migrate_manifest.exe pkg/
+          cp target/${{ matrix.target }}/release/chunk_validator.exe pkg/
+          Copy-Item -Recurse -Force web/app/dist/* pkg/dist/
+          New-Item -ItemType Directory -Force pkg/dist/classic | Out-Null
+          Copy-Item -Recurse -Force web/classic/dist/* pkg/dist/classic/
+          cp QUICKSTART.md pkg/
+          if (Test-Path LICENSE) { cp LICENSE pkg/ }
+          if (Test-Path NOTICE) { cp NOTICE pkg/ }
+          Compress-Archive -Path pkg/* -DestinationPath ${{ matrix.artifact }}
+
+      - name: Smoke (verify as a reader — classic-first from the artifact)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          # The lesson of v1.22.6: CI green is not users served — the
+          # tarball reached readers with classic unreachable through any
+          # documented command. Extract the packaged artifact and run the
+          # golden-path command exactly as a first-timer would, then
+          # assert the landing. The musl binary runs on any Linux runner;
+          # the packaging script is shared by every Unix job.
+          mkdir smoke && tar -xzf ${{ matrix.artifact }} -C smoke
+          cd smoke
+          test -f dist/index.html || { echo "FAIL: app build missing at dist/"; exit 1; }
+          test -f dist/classic/index.html || { echo "FAIL: dist/classic/ missing"; exit 1; }
+          ./xudanu-server run 127.0.0.1:8099 smoke-data \
+            --edit-policy public-sandbox --seed-links-demo --static-dir dist &
+          SRV=$!
+          healthy=""
+          for i in $(seq 1 60); do
+            if curl -s --max-time 3 http://127.0.0.1:8099/health >/dev/null 2>&1; then healthy=1; break; fi
+            sleep 3
+          done
+          if [ -z "$healthy" ]; then
+            echo "FAIL: server never became healthy (seed takes ~1-2 min; allowed 3)"
+            kill $SRV 2>/dev/null || true
+            exit 1
+          fi
+          loc=$(curl -s --max-time 5 -o /dev/null -w '%{redirect_url}' http://127.0.0.1:8099/)
+          echo "GET / -> $loc"
+          case "$loc" in
+            */classic/*) ;;
+            *) echo "FAIL: / does not redirect to the classic client"; kill $SRV 2>/dev/null || true; exit 1 ;;
+          esac
+          title=$(curl -s --max-time 5 http://127.0.0.1:8099/classic/ | grep -o '<title>[^<]*</title>' || true)
+          echo "classic title: $title"
+          echo "$title" | grep -q "Parallel view" || {
+            echo "FAIL: classic client not serving at /classic/"
+            kill $SRV 2>/dev/null || true
+            exit 1
+          }
+          kill $SRV 2>/dev/null || true
+          wait $SRV 2>/dev/null || true
+          echo "SMOKE PASS: the tarball lands a first-time reader in the seeded classic client"
 
       - name: Generate artifact attestation
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
@@ -221,12 +278,29 @@ jobs:
 
             Conflict-preserving hypertext document store.
 
-            ### Quick Start
+            ### Which file do I download?
+
+            | Your machine | File |
+            |---|---|
+            | Mac (Apple Silicon — most Macs since 2020) | `xudanu-${{ needs.matrix-prep.outputs.tag }}-aarch64-macos.tar.gz` |
+            | Mac (Intel) | `xudanu-${{ needs.matrix-prep.outputs.tag }}-x86_64-macos.tar.gz` |
+            | Windows | `xudanu-${{ needs.matrix-prep.outputs.tag }}-x86_64-windows.zip` |
+            | Linux (any) | `xudanu-${{ needs.matrix-prep.outputs.tag }}-x86_64-linux-musl.tar.gz` |
+            | Linux (ARM servers, Raspberry Pi 5) | `xudanu-${{ needs.matrix-prep.outputs.tag }}-aarch64-linux-gnu.tar.gz` |
+
+            (Mac: double-clicking the archive extracts it into a folder. Linux: `mkdir xudanu && tar -xzf xudanu-*-*.tar.gz -C xudanu && cd xudanu`.)
+
+            ### Quick Start (60 seconds)
+
             ```bash
-            tar -xzf xudanu-${{ needs.matrix-prep.outputs.tag }}-*.tar.gz
-            ./xudanu-server run 127.0.0.1:8080 --static-dir dist
+            ./xudanu-server run 127.0.0.1:8080 demo-data --edit-policy public-sandbox --seed-links-demo --static-dir dist
             ```
-            Then open http://127.0.0.1:8080 in your browser.
+
+            Then open **http://127.0.0.1:8080** — you land in the **classic reading client**:
+            two columns, underlines, ink lines between passages, pre-loaded with the
+            Links Course and the Curator's Tour (guided reading, not a blank screen).
+            The modern workspace lives at http://127.0.0.1:8080/workspace.
+            Walkthrough: **QUICKSTART.md** in the download.
 
             ### Verify
             ```bash
