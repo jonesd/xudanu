@@ -45,6 +45,38 @@ could cause noticeable latency spikes every 50th operation.
 or tokio task. Use a `Mutex` or `RwLock` to avoid writing during concurrent mutations.
 Alternatively, snapshot the state (clone the serializable parts) and write asynchronously.
 
+### Migrate to curve25519-dalek 5.1+ (RUSTSEC-2026-0620)
+
+**Severity:** Low (we are not on an affected code path — see `.cargo/audit.toml`)
+**Added:** 2026-11-29 advisory; exception filed 2026-12-02
+
+RUSTSEC-2026-0620 flags curve25519-dalek 4.1.3 (in our lockfile via
+`ed25519-dalek 2.2` and `x25519-dalek 2.0.1`) for an AVX-512 backend arithmetic
+bug. Per the advisory, on 4.0.0–4.1.3 that backend only compiles under **nightly**
+with runtime `avx512ifma`/`avx512vl` selection; every artifact we ship (CI, release,
+Docker) builds on **stable**, and the worst-case ed25519 impact is a valid signature
+being *rejected*, never a forgery. Until the migration lands, the advisory is ignored
+in `.cargo/audit.toml` with this justification — remove the ignore entry when done.
+
+Steps (all three bumps must land together: any 2.x dalek keeps curve 4.1.3 in the
+unified workspace lockfile and the audit stays red):
+
+1. Bump the workspace dep `ed25519-dalek` `2` → `3` (root `Cargo.toml`; consumers
+   are `crates/types`, `crates/core`, `crates/signing`).
+2. Bump the legacy tree deps in `original-code/xanadugold/src-rust/Cargo.toml`:
+   `ed25519-dalek` `2.1` → `3`, `x25519-dalek` `2.0` → `3`.
+3. rand fallout: ed25519-dalek 3 requires rand_core 0.9 — migrate `rand 0.8` →
+   `0.9` where keys are generated (`crates/signing/src/signer.rs`
+   `SigningKey::generate(&mut OsRng)`, legacy `src/crypto/`).
+4. Data compatibility: key material persists as raw byte arrays inside our own
+   serde structs (`to_bytes()`, 32-byte keys / 64-byte signatures — RFC 8032 in
+   both versions), so no on-disk format change is expected. Verify with a
+   round-trip: serialize `Change`/`SignedChange` (`crates/types/src/change.rs`,
+   `ed25519_dalek::Signature` serde) under 2.x, deserialize under 3.x, before
+   deploying any rebuilt binary against existing data directories.
+5. Full gates: `cargo test --features server --lib`, the integration suites,
+   rebuild `xudanu-server`, and the web e2e suites (they run the rebuilt binary).
+
 ## v0.2 (medium-term)
 
 ### Related Concepts persistence
