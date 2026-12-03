@@ -1765,7 +1765,7 @@ fn registry_init(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     // Generate a new authority key pair
     println!("Generating authority key pair...");
-    let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let authority_key = xudanu::crypto::sign::generate_signing_key();
 
     // Save secret key to secure file with restricted permissions
     let secret_key_path = format!("{}.authority-key", path);
