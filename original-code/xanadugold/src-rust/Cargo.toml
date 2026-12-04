@@ -94,7 +94,7 @@ tracing = { version = "0.1", optional = true }
 futures-util = { version = "0.3", optional = true }
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
 tracing-appender = { version = "0.2", optional = true }
-tokio-tungstenite = { version = "0.29", optional = true, features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", optional = true, features = ["rustls-tls-webpki-roots"] }
 chacha20poly1305 = { version = "0.10", optional = true }
 x25519-dalek = { version = "3.0", features = ["static_secrets"], optional = true }
 ed25519-dalek = { version = "3.0", optional = true }
@@ -126,7 +126,7 @@ ammonia = "4.1.4"
 [dev-dependencies]
 zip = "9"
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = { version = "0.29", features = ["__rustls-tls"] }
+tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
  futures-util = "0.3"
 serde_json = "1"
 proptest = "1"
