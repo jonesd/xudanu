@@ -3,15 +3,19 @@ ent/target/
 data/
 .DS_Store
 nohup.out
+/.dev-passphrase
 --data-dir
 *.key
+# legacy xudanu data-dir artifact (any depth); the repo-root
+# server.json is the MCP Registry manifest and must be tracked
 server.json
+!/server.json
 key_history.json
 *.cha
 .idea/
 run/
 dgj-server1/
-xudanu/
+/xudanu/
 web/app/app@*
 web/app/tsc
 docs/*.bak
@@ -23,6 +27,7 @@ original-code/xanadugold/src-rust/.cargo/
 original-code/xanadugold/src-rust/data/
 original-code/xanadugold/src-rust/data.bak/
 original-code/xanadugold/src-rust/data.bak2/
+original-code/xanadugold/src-rust/data.backup-*/
 original-code/xanadugold/src-rust/data.old/
 original-code/xanadugold/src-rust/test-csrf/
 original-code/xanadugold/src-rust/--help/
@@ -59,3 +64,33 @@ scripts/.seed-credentials
 
 # Security scan output
 security-scan/
+node_modules/
+
+# Local-only working material — never publish
+private/
+community/
+content/*
+# Content-set manifest (W2): the curated release spec — tracked
+!content/sets/
+docs/gold-optimizations-coles-notes.txt
+scripts/seed-convergence-essay.mjs
+
+# TLC model-checker checkpoint artifacts
+spec/**/states/
+
+# video pipeline intermediates
+docs/videos/reel/parts/
+docs/videos/reel/frame-*.png
+docs/videos/reel/page@*
+
+# Tarball guard — never commit archive blobs (email-archive license exception risk)
+original-code/xanadugold/*.tar
+original-code/xanadugold/*.tar.gz
+
+# FR-148a: generated wasm engine artifact (npm run build:engine)
+web/app/src/engine-wasm/
+
+# docker test bed secrets (admin passphrases) and local artifacts
+docker/.env
+# playwright run artifacts (classic e2e)
+web/classic/test-results/

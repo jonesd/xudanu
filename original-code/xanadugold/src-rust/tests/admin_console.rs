@@ -536,3 +536,681 @@ async fn admin_identities_over_wire() {
     let resp = req(&mut ps, &mut pr, 5, "admin_clubs_list", None).await;
     assert!(resp["type"] == "error");
 }
+
+// ─── P5: network status + probe over the wire ──────────────────────
+
+#[tokio::test]
+async fn admin_network_status_and_probe_over_wire() {
+    let srv = TestServer::start().await;
+
+    // Pleb refused.
+    let (mut ps, mut pr, _) = pleb_session(&srv.addr).await;
+    let resp = req(&mut ps, &mut pr, 1, "admin_network_status", None).await;
+    assert!(resp["type"] == "error");
+
+    let (mut as_, mut ar, _admin) = admin_session(&srv.addr).await;
+
+    // Status: single-player defaults, empty directory.
+    let resp = req(&mut as_, &mut ar, 1, "admin_network_status", None).await;
+    assert!(is_ok(&resp), "status: {}", err_msg(&resp));
+    let inner = &resp["value"]["value"];
+    assert_eq!(inner["network_enabled"].as_bool(), Some(false));
+    assert_eq!(inner["servers"].as_array().map(|a| a.len()), Some(0));
+
+    // Probe of an unknown server: clean error, no hang.
+    let resp = req(
+        &mut as_,
+        &mut ar,
+        2,
+        "admin_server_probe",
+        Some(serde_json::json!({"server_key": "999999"})),
+    )
+    .await;
+    assert!(
+        resp["type"] == "error",
+        "unknown probe must error: {:?}",
+        resp
+    );
+}
+
+#[tokio::test]
+async fn translate_capabilities_reports_disabled_without_provider() {
+    // FR-155: with no provider configured the op is descriptive
+    // about it — enabled:false plus the env var name that turns it
+    // on. Capability discovery must work for any connected session.
+    let srv = TestServer::start().await;
+    let (mut s, mut r) = connect_with_handshake(&srv.addr).await;
+    let resp = req(&mut s, &mut r, 1, "translate_capabilities", None).await;
+    assert!(is_ok(&resp), "capabilities: {}", err_msg(&resp));
+    let inner = &resp["value"]["value"];
+    assert_eq!(inner["enabled"].as_bool(), Some(false));
+    assert!(
+        inner["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("XUDANU_TRANSLATE_PROVIDER_URL"),
+        "reason must name the env var: {:?}",
+        inner["reason"]
+    );
+    assert!(inner["cache_entries"].as_u64().is_some());
+    // Stage 3 contract: with no data directory the durable layer is
+    // absent — null, not zero — so "memory-only" is observable.
+    assert!(inner["cache_disk_entries"].is_null());
+    assert!(inner["rendition_store_path"].is_null());
+}
+
+#[tokio::test]
+async fn admin_rate_limit_get_set_over_wire() {
+    // Operator knob for the public-read budget: admin-gated on both
+    // ops, bounds enforced, changes reflected immediately.
+    let srv = TestServer::start().await;
+
+    // Pleb refused on both.
+    let (mut ps, mut pr, _) = pleb_session(&srv.addr).await;
+    let resp = req(&mut ps, &mut pr, 1, "admin_rate_limit_get", None).await;
+    assert!(resp["type"] == "error", "get must be admin-gated");
+    let resp = req(
+        &mut ps,
+        &mut pr,
+        2,
+        "admin_rate_limit_set",
+        Some(serde_json::json!({"get_limit": 240})),
+    )
+    .await;
+    assert!(resp["type"] == "error", "set must be admin-gated");
+
+    let (mut as_, mut ar, _admin) = admin_session(&srv.addr).await;
+
+    // Default budget reported with the full contract context.
+    let resp = req(&mut as_, &mut ar, 1, "admin_rate_limit_get", None).await;
+    assert!(is_ok(&resp), "get: {}", err_msg(&resp));
+    let inner = &resp["value"]["value"];
+    assert_eq!(inner["get_limit"].as_u64(), Some(120));
+    assert_eq!(inner["default_get_limit"].as_u64(), Some(120));
+    assert_eq!(inner["min_get_limit"].as_u64(), Some(10));
+    assert_eq!(inner["max_get_limit"].as_u64(), Some(1_000_000));
+    assert_eq!(inner["get_window_secs"].as_u64(), Some(60));
+
+    // Set + reflected immediately.
+    let resp = req(
+        &mut as_,
+        &mut ar,
+        2,
+        "admin_rate_limit_set",
+        Some(serde_json::json!({"get_limit": 240})),
+    )
+    .await;
+    assert!(is_ok(&resp), "set: {}", err_msg(&resp));
+    assert_eq!(
+        resp["value"]["value"]["get_limit"].as_u64(),
+        Some(240),
+        "set echoes the applied limit"
+    );
+    let resp = req(&mut as_, &mut ar, 3, "admin_rate_limit_get", None).await;
+    assert_eq!(resp["value"]["value"]["get_limit"].as_u64(), Some(240));
+
+    // Out-of-bounds values are rejected with an error, and the
+    // previous limit survives them.
+    for bad in [0u64, 5, 2_000_000] {
+        let resp = req(
+            &mut as_,
+            &mut ar,
+            4,
+            "admin_rate_limit_set",
+            Some(serde_json::json!({"get_limit": bad})),
+        )
+        .await;
+        assert!(resp["type"] == "error", "bounds must reject {}", bad);
+    }
+    let resp = req(&mut as_, &mut ar, 5, "admin_rate_limit_get", None).await;
+    assert_eq!(
+        resp["value"]["value"]["get_limit"].as_u64(),
+        Some(240),
+        "rejected sets must not change the limit"
+    );
+}
+
+// ─── FR-155 Stage A: human renditions over the wire ────────────────
+
+/// A pleb session that creates a password-holding personal club and
+/// authenticates as it — a distinct acting identity for the
+/// two-person endorsement rule.
+async fn persona_session(
+    addr: &SocketAddr,
+    display_name: &str,
+    password: &str,
+) -> (SplitSender, SplitReceiver, u64) {
+    let (mut s, mut r) = connect_with_handshake(addr).await;
+    let resp = req(&mut s, &mut r, 1, "session_connect", None).await;
+    let _sid = resp["value"]["value"].as_u64().unwrap();
+    req(&mut s, &mut r, 2, "session_login_public", None).await;
+    let resp = req(
+        &mut s,
+        &mut r,
+        3,
+        "club_create_personal",
+        Some(serde_json::json!({
+            "display_name": display_name,
+            "password": password.as_bytes().iter().map(|&b| serde_json::Value::from(b)).collect::<Vec<_>>(),
+        })),
+    )
+    .await;
+    let club = resp["value"]["value"].as_u64().unwrap();
+    req(
+        &mut s,
+        &mut r,
+        4,
+        "session_login",
+        Some(serde_json::json!({"club_id": club})),
+    )
+    .await;
+    let resp = req(
+        &mut s,
+        &mut r,
+        5,
+        "session_authenticate",
+        Some(serde_json::json!({"credential": password_credential(password.as_bytes())})),
+    )
+    .await;
+    assert!(is_ok(&resp), "authenticate: {}", err_msg(&resp));
+    (s, r, club)
+}
+
+#[tokio::test]
+async fn translation_human_renditions_over_wire() {
+    // Stage A: submit → list → endorse (two-person rule, ladder,
+    // retraction) → validation rejections, all over the wire. The
+    // durable store rides the persistent test server's data dir.
+    let srv = TestServer::start_persistent("fr155-human").await;
+
+    let (mut ts, mut tr, translator_club) = persona_session(&srv.addr, "translator", "tpass").await;
+    let (mut es, mut er, endorser_club) = persona_session(&srv.addr, "endorser", "epass").await;
+    assert_ne!(translator_club, endorser_club);
+
+    // A published, publicly readable German work.
+    let text = "Über allen Gipfeln ist Ruh";
+    let mut id = 10u16;
+    let wid = create_work(&mut ts, &mut tr, &mut id, text).await;
+    let wid_hex = format!("{:x}", wid);
+    let resp = req(
+        &mut ts,
+        &mut tr,
+        11,
+        "work_publish",
+        Some(serde_json::json!({"work_id": wid})),
+    )
+    .await;
+    assert!(is_ok(&resp), "publish: {}", err_msg(&resp));
+    let pub_club = req(
+        &mut ts,
+        &mut tr,
+        12,
+        "club_id_by_name",
+        Some(serde_json::json!({"name": "public"})),
+    )
+    .await["value"]["value"]
+        .as_u64()
+        .unwrap();
+    let resp = req(
+        &mut ts,
+        &mut tr,
+        13,
+        "work_set_read_club",
+        Some(serde_json::json!({"work_id": wid, "club_id": pub_club})),
+    )
+    .await;
+    assert!(is_ok(&resp), "read club: {}", err_msg(&resp));
+    // Document default language: German (empty range).
+    let resp = req(
+        &mut ts,
+        &mut tr,
+        14,
+        "annotation_create",
+        Some(serde_json::json!({
+            "work_id": wid,
+            "annotation_id": 1,
+            "kind": "language",
+            "payload": serde_json::json!({"lang": "de"}).to_string(),
+            "char_start": 0,
+            "char_end": 0,
+            "is_private": false,
+        })),
+    )
+    .await;
+    assert!(is_ok(&resp), "annotation: {}", err_msg(&resp));
+
+    // A single line coalesces to one span covering [0, len).
+    let source_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+    let submit_payload = |hash: &str, rendition: &str| {
+        serde_json::json!({
+            "work_id": wid_hex,
+            "target_lang": "en",
+            "license": "cc-by",
+            "derived_from_model": null,
+            "spans": [{
+                "char_start": 0,
+                "char_end": text.chars().count(),
+                "source_hash": hash,
+                "rendition": rendition,
+            }],
+        })
+    };
+
+    // Unknown license rejected before anything else.
+    let mut bad = submit_payload(&source_hash, "Above all summits it is calm");
+    bad["license"] = serde_json::json!("made-up");
+    let resp = req(&mut ts, &mut tr, 20, "translation_submit", Some(bad)).await;
+    assert!(resp["type"] == "error", "unknown license must reject");
+    assert!(
+        err_msg(&resp).contains("unknown license"),
+        "{}",
+        err_msg(&resp)
+    );
+
+    // Stale source hash rejected: the source changed; retranslate.
+    let stale = blake3::hash("anderer text".as_bytes()).to_hex().to_string();
+    let resp = req(
+        &mut ts,
+        &mut tr,
+        21,
+        "translation_submit",
+        Some(submit_payload(&stale, "Above all summits it is calm")),
+    )
+    .await;
+    assert!(resp["type"] == "error", "stale hash must reject");
+    assert!(
+        err_msg(&resp).contains("source changed"),
+        "{}",
+        err_msg(&resp)
+    );
+
+    // Happy submit.
+    let resp = req(
+        &mut ts,
+        &mut tr,
+        22,
+        "translation_submit",
+        Some(submit_payload(&source_hash, "Above all summits it is calm")),
+    )
+    .await;
+    assert!(is_ok(&resp), "submit: {}", err_msg(&resp));
+    let sub1 = &resp["value"]["value"];
+    assert_eq!(sub1["grade"], "human-draft");
+    assert_eq!(sub1["submitter"].as_u64(), Some(translator_club));
+    let submission_id = sub1["submission"].as_str().unwrap().to_string();
+    assert_eq!(submission_id.len(), 64, "blake3 hex id");
+
+    // Two-person rule: the submitter cannot endorse their own.
+    let resp = req(
+        &mut ts,
+        &mut tr,
+        23,
+        "translation_endorse",
+        Some(serde_json::json!({"submission": submission_id})),
+    )
+    .await;
+    assert!(resp["type"] == "error", "self-endorse must reject");
+    assert!(
+        err_msg(&resp).contains("two-person rule"),
+        "{}",
+        err_msg(&resp)
+    );
+
+    // Endorsement by a second identity moves it up the ladder.
+    let resp = req(
+        &mut es,
+        &mut er,
+        30,
+        "translation_endorse",
+        Some(serde_json::json!({"submission": submission_id})),
+    )
+    .await;
+    assert!(is_ok(&resp), "endorse: {}", err_msg(&resp));
+    let up = &resp["value"]["value"];
+    assert_eq!(up["grade"], "human-reviewed");
+    assert_eq!(up["endorsements"], 1);
+    assert_eq!(
+        up["submission"].as_str(),
+        Some(submission_id.as_str()),
+        "the id is stable under endorsement"
+    );
+
+    // One endorsement per identity.
+    let resp = req(
+        &mut es,
+        &mut er,
+        31,
+        "translation_endorse",
+        Some(serde_json::json!({"submission": submission_id})),
+    )
+    .await;
+    assert!(resp["type"] == "error", "duplicate endorse must reject");
+    assert!(
+        err_msg(&resp).contains("already endorsed"),
+        "{}",
+        err_msg(&resp)
+    );
+
+    // List reflects the reviewed grade; any connected session reads.
+    let resp = req(
+        &mut es,
+        &mut er,
+        32,
+        "translation_list",
+        Some(serde_json::json!({"work_id": wid_hex, "lang": "en"})),
+    )
+    .await;
+    assert!(is_ok(&resp), "list: {}", err_msg(&resp));
+    let subs = resp["value"]["value"]["submissions"].as_array().cloned();
+    let subs = subs.unwrap_or_default();
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0]["grade"], "human-reviewed");
+    assert_eq!(subs[0]["endorsements"], 1);
+
+    // Retraction drops it back to draft.
+    let resp = req(
+        &mut es,
+        &mut er,
+        33,
+        "translation_unendorse",
+        Some(serde_json::json!({"submission": submission_id})),
+    )
+    .await;
+    assert!(is_ok(&resp), "unendorse: {}", err_msg(&resp));
+    assert_eq!(resp["value"]["value"]["grade"], "human-draft");
+    let resp = req(
+        &mut es,
+        &mut er,
+        34,
+        "translation_unendorse",
+        Some(serde_json::json!({"submission": submission_id})),
+    )
+    .await;
+    assert!(resp["type"] == "error", "double retraction must reject");
+
+    // A second submission by the endorser; the list orders strongest
+    // first, so the still-endorsed one wins once re-endorsed.
+    let resp = req(
+        &mut es,
+        &mut er,
+        40,
+        "translation_submit",
+        Some(submit_payload(
+            &source_hash,
+            "Over every peak there is quiet",
+        )),
+    )
+    .await;
+    assert!(is_ok(&resp), "second submit: {}", err_msg(&resp));
+    let sub2_id = resp["value"]["value"]["submission"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = req(
+        &mut ts,
+        &mut tr,
+        41,
+        "translation_endorse",
+        Some(serde_json::json!({"submission": sub2_id})),
+    )
+    .await;
+    assert!(is_ok(&resp), "cross endorse: {}", err_msg(&resp));
+    let resp = req(
+        &mut es,
+        &mut er,
+        42,
+        "translation_list",
+        Some(serde_json::json!({"work_id": wid_hex, "lang": "en"})),
+    )
+    .await;
+    let subs = resp["value"]["value"]["submissions"].as_array().cloned();
+    let subs = subs.unwrap_or_default();
+    assert_eq!(subs.len(), 2, "two submissions recorded");
+    assert_eq!(
+        subs[0]["submission"].as_str(),
+        Some(sub2_id.as_str()),
+        "endorsed submission lists first"
+    );
+    assert_eq!(subs[0]["grade"], "human-reviewed");
+    assert_eq!(subs[1]["grade"], "human-draft");
+}
+
+// ─── FR-158 Stage A: skills claims over the wire ──────────────────
+
+#[tokio::test]
+async fn skills_claims_over_wire() {
+    // Stage A: self-claim anchored to evidence works → two-person
+    // endorse/unendorse with the derived grade → list by club and
+    // by skill → validation rejections. The durable store rides
+    // the persistent test server's data dir.
+    let srv = TestServer::start_persistent("fr158-skills").await;
+
+    let (mut as_, mut ar, club_a) = persona_session(&srv.addr, "claimant", "apass").await;
+    let (mut bs, mut br, club_b) = persona_session(&srv.addr, "peer", "bpass").await;
+    assert_ne!(club_a, club_b);
+
+    // The evidence: a work the claimant authored.
+    let mut id = 10u16;
+    let wid = create_work(&mut as_, &mut ar, &mut id, "The CRDT engine notes").await;
+    let wid_hex = format!("{:x}", wid);
+
+    let claim_payload = |subject: u64, skill: &str, evidence: serde_json::Value| {
+        serde_json::json!({
+            "subject": subject,
+            "skill": skill,
+            "summary": "systems work",
+            "evidence": evidence,
+        })
+    };
+    let good_evidence = serde_json::json!([{"work_id": wid_hex, "note": "wrote the engine"}]);
+
+    // Happy self-claim: submitted as mixed-case, stored normalized.
+    let resp = req(
+        &mut as_,
+        &mut ar,
+        20,
+        "skill_claim_submit",
+        Some(claim_payload(club_a, "Rust", good_evidence.clone())),
+    )
+    .await;
+    assert!(is_ok(&resp), "submit: {}", err_msg(&resp));
+    let claim = &resp["value"]["value"];
+    assert_eq!(claim["grade"], "claimed");
+    assert_eq!(claim["subject"].as_u64(), Some(club_a));
+    assert_eq!(claim["skill"], "rust", "tags normalize to lowercase");
+    assert_eq!(claim["evidence"].as_array().map(Vec::len), Some(1));
+    let claim_id = claim["claim"].as_str().unwrap().to_string();
+    assert_eq!(claim_id.len(), 64, "blake3 hex id");
+
+    // Two-person rule: the subject cannot endorse their own claim.
+    let resp = req(
+        &mut as_,
+        &mut ar,
+        21,
+        "skill_endorse",
+        Some(serde_json::json!({"claim": claim_id})),
+    )
+    .await;
+    assert!(resp["type"] == "error", "self-endorse must reject");
+    assert!(
+        err_msg(&resp).contains("two-person rule"),
+        "{}",
+        err_msg(&resp)
+    );
+
+    // A peer's endorsement verifies it; the id is stable.
+    let resp = req(
+        &mut bs,
+        &mut br,
+        30,
+        "skill_endorse",
+        Some(serde_json::json!({"claim": claim_id})),
+    )
+    .await;
+    assert!(is_ok(&resp), "endorse: {}", err_msg(&resp));
+    let up = &resp["value"]["value"];
+    assert_eq!(up["grade"], "verified");
+    assert_eq!(up["endorsements"], 1);
+    assert_eq!(
+        up["claim"].as_str(),
+        Some(claim_id.as_str()),
+        "the id is stable under endorsement"
+    );
+
+    // One endorsement per identity.
+    let resp = req(
+        &mut bs,
+        &mut br,
+        31,
+        "skill_endorse",
+        Some(serde_json::json!({"claim": claim_id})),
+    )
+    .await;
+    assert!(resp["type"] == "error", "duplicate endorse must reject");
+    assert!(
+        err_msg(&resp).contains("already endorsed"),
+        "{}",
+        err_msg(&resp)
+    );
+
+    // List by club: the claimant's claims, verified grade.
+    let resp = req(
+        &mut bs,
+        &mut br,
+        32,
+        "skill_list",
+        Some(serde_json::json!({"club": club_a})),
+    )
+    .await;
+    assert!(is_ok(&resp), "list by club: {}", err_msg(&resp));
+    let claims = resp["value"]["value"]["claims"].as_array().cloned();
+    let claims = claims.unwrap_or_default();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0]["grade"], "verified");
+    assert_eq!(claims[0]["claim"].as_str(), Some(claim_id.as_str()));
+
+    // List by skill: case-insensitive, the expertise query.
+    let resp = req(
+        &mut bs,
+        &mut br,
+        33,
+        "skill_list",
+        Some(serde_json::json!({"skill": "RUST"})),
+    )
+    .await;
+    assert!(is_ok(&resp), "list by skill: {}", err_msg(&resp));
+    let claims = resp["value"]["value"]["claims"].as_array().cloned();
+    let claims = claims.unwrap_or_default();
+    assert_eq!(claims.len(), 1, "by-skill matches any case");
+    assert_eq!(claims[0]["subject"].as_u64(), Some(club_a));
+
+    // Retraction drops the grade back to claimed.
+    let resp = req(
+        &mut bs,
+        &mut br,
+        34,
+        "skill_unendorse",
+        Some(serde_json::json!({"claim": claim_id})),
+    )
+    .await;
+    assert!(is_ok(&resp), "unendorse: {}", err_msg(&resp));
+    assert_eq!(resp["value"]["value"]["grade"], "claimed");
+    let resp = req(
+        &mut bs,
+        &mut br,
+        35,
+        "skill_unendorse",
+        Some(serde_json::json!({"claim": claim_id})),
+    )
+    .await;
+    assert!(resp["type"] == "error", "double retraction must reject");
+
+    // Validation rejections: oversized tag, empty evidence, non-hex
+    // and nonexistent evidence works, and third-party claims.
+    let resp = req(
+        &mut as_,
+        &mut ar,
+        40,
+        "skill_claim_submit",
+        Some(claim_payload(
+            club_a,
+            &"x".repeat(65),
+            good_evidence.clone(),
+        )),
+    )
+    .await;
+    assert!(resp["type"] == "error", "oversized tag must reject");
+    assert!(err_msg(&resp).contains("1..=64"), "{}", err_msg(&resp));
+
+    let resp = req(
+        &mut as_,
+        &mut ar,
+        41,
+        "skill_claim_submit",
+        Some(claim_payload(club_a, "rust", serde_json::json!([]))),
+    )
+    .await;
+    assert!(resp["type"] == "error", "empty evidence must reject");
+    assert!(err_msg(&resp).contains("evidence"), "{}", err_msg(&resp));
+
+    let resp = req(
+        &mut as_,
+        &mut ar,
+        42,
+        "skill_claim_submit",
+        Some(claim_payload(
+            club_a,
+            "rust",
+            serde_json::json!([{"work_id": "nothex", "note": "x"}]),
+        )),
+    )
+    .await;
+    assert!(resp["type"] == "error", "non-hex work id must reject");
+    assert!(err_msg(&resp).contains("not hex"), "{}", err_msg(&resp));
+
+    let resp = req(
+        &mut as_,
+        &mut ar,
+        43,
+        "skill_claim_submit",
+        Some(claim_payload(
+            club_a,
+            "rust",
+            serde_json::json!([{"work_id": "deadbeef", "note": "x"}]),
+        )),
+    )
+    .await;
+    assert!(resp["type"] == "error", "nonexistent work must reject");
+    assert!(err_msg(&resp).contains("not found"), "{}", err_msg(&resp));
+
+    let resp = req(
+        &mut as_,
+        &mut ar,
+        44,
+        "skill_claim_submit",
+        Some(claim_payload(club_b, "rust", good_evidence)),
+    )
+    .await;
+    assert!(resp["type"] == "error", "third-party claim must reject");
+    assert!(err_msg(&resp).contains("self-claims"), "{}", err_msg(&resp));
+
+    // List takes exactly one filter.
+    let resp = req(
+        &mut bs,
+        &mut br,
+        45,
+        "skill_list",
+        Some(serde_json::json!({"club": club_a, "skill": "rust"})),
+    )
+    .await;
+    assert!(resp["type"] == "error", "both filters must reject");
+    let resp = req(
+        &mut bs,
+        &mut br,
+        46,
+        "skill_list",
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert!(resp["type"] == "error", "no filter must reject");
+}

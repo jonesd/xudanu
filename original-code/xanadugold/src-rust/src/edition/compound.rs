@@ -39,6 +39,7 @@ pub fn map_span_through_delta(
     let mut pos: i64 = 0;
     let mut displacement: i64 = 0;
     let mut parts: Vec<(i64, i64, i64)> = Vec::new();
+    let mut span_intersects_delete = false;
 
     for op in ops {
         match *op {
@@ -51,15 +52,37 @@ pub fn map_span_through_delta(
                 displacement += ins_len as i64;
             }
             DeltaOp::Delete(count) => {
-                pos += count as i64;
+                let del_start = pos;
+                let del_end = pos + count as i64;
+                // A span whose tail (or body) sits inside a deleted
+                // region followed by inserts is a replacement seam:
+                // algebraic mapping truncates it there, dropping the
+                // inserted continuation. The imperative path extends
+                // the end through the replacement — its semantics take
+                // precedence whenever the span actually touches a delete.
+                if (span_start as i64) < del_end && (span_end as i64) > del_start {
+                    span_intersects_delete = true;
+                }
                 displacement -= count as i64;
+                pos = del_end;
             }
         }
     }
 
+    if span_intersects_delete {
+        return map_span_through_delta_imperative(span_start, span_end, ops);
+    }
+
+    // The tail after the last op keeps the final displacement.
+    // Without this part, insert-only deltas (no trailing retain —
+    // the common client shape) collapsed to identity via the
+    // all-zero-offset shortcut and never shifted following spans
+    // (FR-50 finding 8, caught by the window-guard armor).
+    parts.push((pos, i64::MAX, displacement));
+
     // If there are no retained regions, algebra can't build a displacement.
     // Fall back to imperative logic which handles replace semantics.
-    if parts.is_empty() {
+    if parts.len() <= 1 && parts[0].2 == 0 {
         return map_span_through_delta_imperative(span_start, span_end, ops);
     }
 
@@ -300,14 +323,66 @@ impl CompoundSpan {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "serde", serde(tag = "type", rename_all = "snake_case"))]
 pub enum CompoundElement {
-    Text { content: String },
-    Span { span: CompoundSpan },
+    Text {
+        content: String,
+    },
+    Span {
+        span: CompoundSpan,
+    },
+    /// FR-55 T5: an image from the blob store, embedded in the
+    /// compound by content hash — stable across every edit.
+    Image {
+        content_hash: u64,
+        mime_type: String,
+        byte_size: u64,
+        width: Option<u32>,
+        height: Option<u32>,
+        caption: Option<String>,
+    },
 }
 
 impl CompoundElement {
     pub fn text(content: impl Into<String>) -> Self {
         CompoundElement::Text {
             content: content.into(),
+        }
+    }
+
+    pub fn image(
+        content_hash: u64,
+        mime_type: impl Into<String>,
+        byte_size: u64,
+        width: Option<u32>,
+        height: Option<u32>,
+        caption: Option<String>,
+    ) -> Self {
+        CompoundElement::Image {
+            content_hash,
+            mime_type: mime_type.into(),
+            byte_size,
+            width,
+            height,
+            caption,
+        }
+    }
+
+    pub fn image_content(&self) -> Option<(u64, &str, Option<u32>, Option<u32>, Option<&str>)> {
+        match self {
+            CompoundElement::Image {
+                content_hash,
+                mime_type,
+                width,
+                height,
+                caption,
+                ..
+            } => Some((
+                *content_hash,
+                mime_type,
+                *width,
+                *height,
+                caption.as_deref(),
+            )),
+            _ => None,
         }
     }
 
@@ -320,21 +395,21 @@ impl CompoundElement {
     pub fn text_content(&self) -> Option<&str> {
         match self {
             CompoundElement::Text { content } => Some(content),
-            CompoundElement::Span { .. } => None,
+            _ => None,
         }
     }
 
     pub fn span_content(&self) -> Option<&CompoundSpan> {
         match self {
-            CompoundElement::Text { .. } => None,
             CompoundElement::Span { span } => Some(span),
+            _ => None,
         }
     }
 
     pub fn span_content_mut(&mut self) -> Option<&mut CompoundSpan> {
         match self {
-            CompoundElement::Text { .. } => None,
             CompoundElement::Span { span } => Some(span),
+            _ => None,
         }
     }
 }
@@ -450,6 +525,33 @@ impl CompoundEdition {
                     let end = flat_text.chars().count();
                     resolved_elements.push(ResolvedElement::Text {
                         content: content.clone(),
+                        flat_start: start,
+                        flat_end: end,
+                    });
+                }
+                CompoundElement::Image {
+                    caption,
+                    content_hash,
+                    width,
+                    height,
+                    ..
+                } => {
+                    // Images render as their caption (or a compact
+                    // marker) in flat text; the builder resolves the
+                    // blob itself via content hash.
+                    let marker = caption
+                        .clone()
+                        .unwrap_or_else(|| format!("[image {content_hash:016x}]"));
+                    let dims = match (width, height) {
+                        (Some(w), Some(h)) => format!(" ({w}×{h})"),
+                        _ => String::new(),
+                    };
+                    let content = format!("{marker}{dims}");
+                    let start = flat_text.chars().count();
+                    flat_text.push_str(&content);
+                    let end = flat_text.chars().count();
+                    resolved_elements.push(ResolvedElement::Text {
+                        content,
                         flat_start: start,
                         flat_end: end,
                     });

@@ -227,6 +227,29 @@ impl TransclusionIndex {
         }
     }
 
+    /// Register a single element under its content key without
+    /// building a one-element Edition (the link-content hot path —
+    /// FR-50 finding 5: per-link per-keystroke registration used to
+    /// allocate an orgl per element).
+    pub fn register_element(&mut self, element: &RangeElement, owner: &RangeElement) {
+        let key = element_key(element);
+        self.content_to_editions
+            .entry(key)
+            .or_default()
+            .push((owner.clone(), true));
+    }
+
+    /// Remove a link's label entries from a content key WITHOUT
+    /// content equality: the label_id identifies the registrant.
+    pub fn remove_link_entries(&mut self, key: &str, link_id: u64) {
+        if let Some(vec) = self.content_to_editions.get_mut(key) {
+            vec.retain(|(elem, _)| !is_link_label_of(elem, link_id));
+            if vec.is_empty() {
+                self.content_to_editions.remove(key);
+            }
+        }
+    }
+
     pub fn register_edition(
         &mut self,
         edition: &Edition,
@@ -245,14 +268,60 @@ impl TransclusionIndex {
         }
     }
 
+    /// Recorder path: add `count` entries under one key (count-based
+    /// incremental updates — crum-diff deltas carry occurrence
+    /// counts, not per-entry pushes).
+    pub fn add_counted(&mut self, key: &str, owner: &RangeElement, count: usize) {
+        let vec = self.content_to_editions.entry(key.to_string()).or_default();
+        for _ in 0..count {
+            vec.push((owner.clone(), true));
+        }
+    }
+
+    /// Recorder path: remove up to `count` entries matching owner
+    /// under one key (count-based; keeps remaining owners intact).
+    pub fn remove_counted(&mut self, key: &str, owner: &RangeElement, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if let Some(vec) = self.content_to_editions.get_mut(key) {
+            let mut left = count;
+            let mut i = 0;
+            while i < vec.len() {
+                if left == 0 {
+                    break;
+                }
+                if vec[i].0 == *owner {
+                    vec.remove(i);
+                    left -= 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if vec.is_empty() {
+                self.content_to_editions.remove(key);
+            }
+        }
+    }
+
+    /// Snapshot accessors (FR-34 recorders Phase B).
+    pub fn content_map(&self) -> &std::collections::HashMap<String, Vec<(RangeElement, bool)>> {
+        &self.content_to_editions
+    }
+
+    pub fn import_content_map(&mut self, map: Vec<(String, Vec<(RangeElement, bool)>)>) {
+        self.content_to_editions = map.into_iter().collect();
+    }
+
     pub fn register_work(&mut self, edition: &Edition, work_element: &RangeElement) {
         let entries = edition.fetch_all();
         for (_pos, carrier) in &entries {
-            let key = element_key(&carrier.element);
-            self.content_to_editions
-                .entry(key)
-                .or_default()
-                .push((work_element.clone(), true));
+            for key in registration_keys(&carrier.element) {
+                self.content_to_editions
+                    .entry(key)
+                    .or_default()
+                    .push((work_element.clone(), true));
+            }
         }
     }
 
@@ -343,6 +412,14 @@ impl TransclusionIndex {
         self.federated_entries.values().map(|v| v.len()).sum()
     }
 
+    /// Snapshot accessor for the federated (remote-reuse) half of the
+    /// index — key: content fingerprint hex, value: remote holders.
+    pub fn federated_map(
+        &self,
+    ) -> &std::collections::HashMap<String, Vec<FederatedTransclusionResult>> {
+        &self.federated_entries
+    }
+
     pub fn unregister_edition(
         &mut self,
         edition: &Edition,
@@ -365,11 +442,12 @@ impl TransclusionIndex {
     pub fn unregister_work(&mut self, edition: &Edition, work_element: &RangeElement) {
         let entries = edition.fetch_all();
         for (_pos, carrier) in &entries {
-            let key = element_key(&carrier.element);
-            if let Some(vec) = self.content_to_editions.get_mut(&key) {
-                vec.retain(|(elem, _)| elem != work_element);
-                if vec.is_empty() {
-                    self.content_to_editions.remove(&key);
+            for key in registration_keys(&carrier.element) {
+                if let Some(vec) = self.content_to_editions.get_mut(&key) {
+                    vec.retain(|(elem, _)| elem != work_element);
+                    if vec.is_empty() {
+                        self.content_to_editions.remove(&key);
+                    }
                 }
             }
         }
@@ -387,7 +465,36 @@ impl Default for TransclusionIndex {
     }
 }
 
-fn element_key(element: &RangeElement) -> String {
+/// A link's registration token: label(link_id, text("link")). Only
+/// link registration creates labels with link ids, so label_id alone
+/// identifies the registrant — no content comparison needed.
+fn is_link_label_of(elem: &RangeElement, link_id: u64) -> bool {
+    matches!(
+        elem,
+        RangeElement::Label { label_id, .. } if label_id.0 == link_id
+    )
+}
+
+/// Registration keys under which an element enters the reuse index:
+/// the exact content-fingerprint key plus, for transclusions, a
+/// work-granular key on the SOURCE work, so "who quotes work W?"
+/// queries hit without knowing the exact span.
+pub fn registration_keys(element: &RangeElement) -> Vec<String> {
+    let mut keys = vec![element_key(element)];
+    match element {
+        RangeElement::Transclusion { source_work_id, .. }
+        | RangeElement::StructuralTransclusion { source_work_id, .. } => {
+            let work_key = element_key(&RangeElement::work(*source_work_id));
+            if !keys.contains(&work_key) {
+                keys.push(work_key);
+            }
+        }
+        _ => {}
+    }
+    keys
+}
+
+pub fn element_key(element: &RangeElement) -> String {
     let fp = element.content_fingerprint();
     fp.iter().map(|b| format!("{:02x}", b)).collect()
 }
@@ -468,6 +575,36 @@ mod tests {
         let q = TransclusionQuery::all();
         let results = idx.find_transcluders(&RangeElement::text("hello"), &q);
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn transclusion_registers_under_source_work_key() {
+        let mut idx = TransclusionIndex::new();
+        let edition = Edition::from_one(0, RangeElement::transclusion(42, 0, 5));
+        let reuser = RangeElement::work(7);
+        idx.register_work(&edition, &reuser);
+
+        // Work-granular query on the SOURCE work must hit without
+        // knowing the span.
+        let q = TransclusionQuery::all();
+        let by_work = idx.find_transcluders(&RangeElement::work(42), &q);
+        assert_eq!(by_work.len(), 1);
+        assert_eq!(by_work[0].element.as_work_id(), Some(7));
+        assert!(by_work[0].is_direct);
+
+        // Exact-span query still hits.
+        let by_span = idx.find_transcluders(&RangeElement::transclusion(42, 0, 5), &q);
+        assert_eq!(by_span.len(), 1);
+
+        // A different span of the same work is invisible to the exact
+        // key but visible via the work key.
+        let other_span = idx.find_transcluders(&RangeElement::transclusion(42, 9, 20), &q);
+        assert!(other_span.is_empty());
+
+        // Unregister removes the work-key entry too.
+        idx.unregister_work(&edition, &reuser);
+        let after = idx.find_transcluders(&RangeElement::work(42), &q);
+        assert!(after.is_empty());
     }
 
     #[test]

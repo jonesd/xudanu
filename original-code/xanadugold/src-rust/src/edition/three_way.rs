@@ -1225,12 +1225,11 @@ fn assemble_merge_lww(
     }
 
     let region = XnRegion::interval(0, next_pos);
-    let merged = Edition {
-        orgl: super::orgl::OrglRoot::from_bulk_entries(merged_entries, None, region),
-        endorsements: base.endorsements().clone(),
-        entries_cache: Arc::new(std::sync::OnceLock::new()),
-        span_provenance: Vec::new(),
-    };
+    let merged = Edition::new_inner_with_provenance(
+        super::orgl::OrglRoot::from_bulk_entries(merged_entries, None, region),
+        base.endorsements().clone(),
+        Vec::new(),
+    );
 
     (merged, a_to_merged, b_to_merged)
 }
@@ -1250,8 +1249,83 @@ fn collect_range(
     entries[from..to].to_vec()
 }
 
+/// Exact positional mapping for a text delta, computed from the ops
+/// themselves in O(ops) — the arithmetic `build_merge_mapping`
+/// re-derives from content fingerprints at O(N). Valid whenever the
+/// "merged" edition is the base with exactly these ops applied (the
+/// solo-session fast path in the CRDT manager). Contiguous source
+/// runs keep a constant shift (zero-shift runs included, so spans
+/// crossing the edit map on both sides); deleted ranges map to
+/// nothing.
+#[cfg(feature = "server")]
+pub fn positional_delta_mapping(
+    base_len: i64,
+    ops: &[crate::server::transport::protocol::TextDeltaOp],
+) -> Mapping {
+    use crate::server::transport::protocol::TextDeltaOp;
+    let mut parts: Vec<Mapping> = Vec::new();
+    let mut src: i64 = 0;
+    let mut run_start: i64 = 0;
+    let mut shift: i64 = 0;
+
+    fn close_run(run_start: i64, end: i64, shift: i64, parts: &mut Vec<Mapping>) {
+        if end > run_start {
+            parts.push(Mapping::restricted(
+                shift,
+                XnRegion::interval(run_start, end),
+            ));
+        }
+    }
+
+    for op in ops {
+        match op {
+            TextDeltaOp::Retain { count } => {
+                src += *count as i64;
+            }
+            TextDeltaOp::Insert { text } => {
+                close_run(run_start, src, shift, &mut parts);
+                run_start = src;
+                shift += text.chars().count() as i64;
+            }
+            TextDeltaOp::Delete { count } => {
+                close_run(run_start, src, shift, &mut parts);
+                src += *count as i64;
+                run_start = src;
+                shift -= *count as i64;
+            }
+        }
+    }
+    if base_len > run_start {
+        close_run(run_start, base_len, shift, &mut parts);
+    }
+    Mapping::from_parts(parts)
+}
+
+fn source_entries_len(source: &Edition) -> i64 {
+    // Entry-count bound: positions in the fingerprint space run
+    // 0..len; crum-equal trees have identical lengths.
+    source.cached_entries().len() as i64
+}
+
 pub fn build_merge_mapping(source: &Edition, merged: &Edition) -> Mapping {
     let started = std::time::Instant::now();
+
+    // FR-34 crum fast path: identical trees get an identity mapping
+    // without the fingerprint walk. This is the hot case on the
+    // merge arms that clone one side (only_a maps b->b, only_b maps
+    // a->a) — previously a full O(N) entry walk per merge produced
+    // N restricted sub-mappings that were themselves O(N) to
+    // evaluate; Simple identity is O(1) both ways.
+    if let (Some(ca), Some(cb)) = (source.orgl.crum(), merged.orgl.crum()) {
+        if ca == cb {
+            let n = source_entries_len(source);
+            return Mapping::Simple {
+                offset: 0,
+                region: XnRegion::interval(0, n),
+            };
+        }
+    }
+
     let source_entries = source.cached_entries();
     let merged_entries = merged.cached_entries();
 
@@ -1418,21 +1492,46 @@ fn migrate_span_provenance(
     for span in a_spans {
         result.extend(try_migrate_span_multi(span, a_to_merged));
     }
+    let mut seen: std::collections::HashSet<(i64, i64, [u8; 32])> = result
+        .iter()
+        .map(|s| (s.start, s.end, s.provenance.author_public_key))
+        .collect();
     for span in b_spans {
         for migrated in try_migrate_span_multi(span, b_to_merged) {
-            let is_dup = result.iter().any(|existing| {
-                existing.start == migrated.start
-                    && existing.end == migrated.end
-                    && existing.provenance.author_public_key
-                        == migrated.provenance.author_public_key
-            });
-            if !is_dup {
+            let key = (
+                migrated.start,
+                migrated.end,
+                migrated.provenance.author_public_key,
+            );
+            if seen.insert(key) {
                 result.push(migrated);
             }
         }
     }
 
-    result
+    coalesce_spans(result)
+}
+
+/// Merge touching or overlapping fragments of the same author into
+/// their hull (FR-50 finding 10): span counts stay bounded by
+/// distinct author regions instead of fragmenting per merge.
+/// Fragments separated by a gap keep their separation — the gap is
+/// another author's insertion and must not be absorbed.
+fn coalesce_spans(mut spans: Vec<SpanProvenance>) -> Vec<SpanProvenance> {
+    spans.sort_by(|x, y| (x.start, x.end).cmp(&(y.start, y.end)));
+    let mut out: Vec<SpanProvenance> = Vec::with_capacity(spans.len());
+    for s in spans {
+        if let Some(last) = out.last_mut() {
+            if s.start <= last.end
+                && s.provenance.author_public_key == last.provenance.author_public_key
+            {
+                last.end = last.end.max(s.end);
+                continue;
+            }
+        }
+        out.push(s);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1441,6 +1540,29 @@ mod tests {
     use crate::edition::provenance::{AuthorType, ElementProvenance};
     use crate::edition::{Provenance, RangeElement};
     use proptest::prelude::*;
+
+    #[test]
+    fn merge_mapping_identity_fast_path_matches() {
+        // source vs its own clone: the crum fast path must return an
+        // identity mapping equivalent to the fingerprint walk —
+        // every entry position maps to itself.
+        let source = text_edition("the quick brown fox");
+        let merged = source.clone();
+        let m = build_merge_mapping(&source, &merged);
+        let n = source.cached_entries().len() as i64;
+        for p in 0..n {
+            assert_eq!(
+                m.of(p),
+                Some(p),
+                "identity fast path must map every position to itself"
+            );
+        }
+        // A genuinely differing merged side falls back to the
+        // fingerprint walk (no identity).
+        let other = text_edition("the quick red fox");
+        let m2 = build_merge_mapping(&source, &other);
+        assert!(m2.of(0).is_some(), "fingerprint path still applies");
+    }
 
     fn text_edition(s: &str) -> Edition {
         Edition::from_text(s)
@@ -1455,8 +1577,8 @@ mod tests {
     #[test]
     fn span_survives_edit_inside_author_region() {
         use ed25519_dalek::SigningKey;
-        let author_a = SigningKey::generate(&mut rand::rngs::OsRng);
-        let author_b = SigningKey::generate(&mut rand::rngs::OsRng);
+        let author_a = crate::crypto::sign::generate_signing_key();
+        let author_b = crate::crypto::sign::generate_signing_key();
         let text_a = "AAAA".repeat(30);
         let text_b = "BBBB".repeat(30);
 
@@ -3445,5 +3567,154 @@ mod tests {
         assert_eq!(c1, c2);
         assert_ne!(c1, c3);
         println!("crum_comparison (1000 entries): {:?}", elapsed);
+    }
+
+    // ---- FR-50 fix A: positional mapping must equal the fingerprint
+    // mapping it replaced, for every pure-positional delta shape ----
+
+    /// Exact-expectation tests for the positional mapping (the
+    /// fingerprint mapping is NOT a usable oracle: on real delta-path
+    /// edition pairs it has been observed mapping position 10 to 29
+    /// for a trivial insert-at-10 — anchor ambiguity in content
+    /// matching can mis-place spans wholesale. Pre-fix-A migration
+    /// inherited that hazard; the positional mapping is derived from
+    /// the ops and cannot drift. Each case pins exact survivors.)
+    #[cfg(feature = "server")]
+    fn maps_to(
+        base_len: i64,
+        ops: &[crate::server::transport::protocol::TextDeltaOp],
+        cases: &[(i64, Option<(i64, i64)>)],
+    ) {
+        let m = positional_delta_mapping(base_len, ops);
+        for &(pos, expect) in cases {
+            let got = m
+                .of_region(&XnRegion::interval(pos, pos + 1))
+                .simple_regions();
+            let got_opt = if got.is_empty() { None } else { Some(got[0]) };
+            assert_eq!(
+                got_opt, expect,
+                "pos {} maps to {:?}, want {:?}",
+                pos, got_opt, expect
+            );
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn fix_a_positional_mapping_exact_expectations() {
+        use crate::server::transport::protocol::TextDeltaOp as Op;
+        // Insert "XY" at 10 in a 72-char base
+        maps_to(
+            72,
+            &[Op::Retain { count: 10 }, Op::Insert { text: "XY".into() }],
+            &[
+                (0, Some((0, 1))),
+                (9, Some((9, 10))),
+                (10, Some((12, 13))),
+                (71, Some((73, 74))),
+            ],
+        );
+        // Delete 10..15
+        maps_to(
+            72,
+            &[Op::Retain { count: 10 }, Op::Delete { count: 5 }],
+            &[
+                (0, Some((0, 1))),
+                (9, Some((9, 10))),
+                (10, None),
+                (14, None),
+                (15, Some((10, 11))),
+                (16, Some((11, 12))),
+                (71, Some((66, 67))),
+            ],
+        );
+        // Insert at 0: everything shifts by len
+        maps_to(
+            72,
+            &[Op::Insert {
+                text: "start".into(),
+            }],
+            &[(0, Some((5, 6))), (71, Some((76, 77)))],
+        );
+        // Delete the first 6: everything shifts by -6
+        maps_to(
+            72,
+            &[Op::Delete { count: 6 }],
+            &[
+                (0, None),
+                (5, None),
+                (6, Some((0, 1))),
+                (71, Some((65, 66))),
+            ],
+        );
+        // Combined: retain 5, insert A, retain 3, delete 2
+        maps_to(
+            72,
+            &[
+                Op::Retain { count: 5 },
+                Op::Insert { text: "A".into() },
+                Op::Retain { count: 3 },
+                Op::Delete { count: 2 },
+            ],
+            &[
+                (0, Some((0, 1))),
+                (4, Some((4, 5))),
+                (5, Some((6, 7))),
+                (7, Some((8, 9))),
+                (8, None),
+                (9, None),
+                (10, Some((9, 10))),
+                (71, Some((70, 71))),
+            ],
+        );
+        // Tail insert and tail delete
+        maps_to(
+            72,
+            &[Op::Retain { count: 70 }, Op::Insert { text: "end".into() }],
+            &[(70, Some((73, 74)))],
+        );
+        maps_to(
+            72,
+            &[Op::Retain { count: 70 }, Op::Delete { count: 2 }],
+            &[(69, Some((69, 70))), (70, None), (71, None)],
+        );
+        // Empty ops: identity everywhere
+        maps_to(72, &[], &[(0, Some((0, 1))), (71, Some((71, 72)))]);
+        // Empty base: nothing to map
+        maps_to(
+            0,
+            &[Op::Insert {
+                text: "fresh".into(),
+            }],
+            &[],
+        );
+    }
+
+    /// Deletes that CROSS entry boundaries: the fingerprint mapping was
+    /// entry-granular (a partially-deleted entry mapped wholesale); the
+    /// positional mapping is char-granular — a deliberate refinement,
+    /// not a regression. Spans keep their surviving chars exactly.
+    #[cfg(feature = "server")]
+    #[test]
+    fn fix_a_positional_refines_entry_granular_deletes() {
+        use crate::server::transport::protocol::TextDeltaOp as Op;
+        let base = "alpha bravo charlie delta echo foxtrot golf hotel india juliet";
+        // Delete chars 10..15 (crosses "bravo "/"charlie " boundary).
+        let ops = [Op::Retain { count: 10 }, Op::Delete { count: 5 }];
+        let m = positional_delta_mapping(base.chars().count() as i64, &ops);
+        let maps = |pos: i64| {
+            m.of_region(&XnRegion::interval(pos, pos + 1))
+                .simple_regions()
+        };
+        // Chars 0..9 survive identically
+        assert_eq!(maps(0), vec![(0, 1)]);
+        assert_eq!(maps(9), vec![(9, 10)]);
+        // Chars 10..14 are deleted exactly
+        for p in 10..15 {
+            assert!(maps(p).is_empty(), "char {} should be deleted", p);
+        }
+        // Chars 15+ shift by exactly -5
+        assert_eq!(maps(15), vec![(10, 11)]);
+        assert_eq!(maps(16), vec![(11, 12)]);
     }
 }

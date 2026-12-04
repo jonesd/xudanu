@@ -287,6 +287,7 @@ fn migrate_manifest(
     // --- Build ServerRootChunk ---
     let now = chrono::Utc::now().to_rfc3339();
     let root = ServerRootChunk {
+        fulltrace: None,
         format_version: ROOT_CHUNK_FORMAT_VERSION,
         sequence: m.sequence,
         checkpoint_at: now,
@@ -306,10 +307,14 @@ fn migrate_manifest(
         content_address_hash: m.content_address_chunk_hash,
         historical_authors_hash: m.historical_authors_chunk_hash,
         fossil_snapshots_hash: m.fossil_snapshots_hash,
+        backfollow_snapshot_hash: None,
+        recorder_journal_hash: None,
         admin_hash,
         key_history_hash: None,
         system_clubs_hash,
         reconcile_store_hash,
+        lattice_primary_works: m.lattice_primary_works.clone(),
+        lattice_write_works: m.lattice_write_works.clone(),
     };
 
     let root_hash = root_chunk::write_root_chunk(&root, chunk_store)?;
@@ -343,6 +348,8 @@ fn build_work_state_chunk(entry: &manifest::WorkEntry) -> WorkStateChunk {
     WorkStateChunk {
         format_version: 0,
         be_id: entry.be_id,
+        trace_branch: entry.trace_branch,
+        trace_position: entry.trace_position,
         owner: entry.work_ref.owner,
         read_club: entry.work_ref.read_club,
         edit_club: entry.work_ref.edit_club,
@@ -358,6 +365,8 @@ fn build_work_state_chunk(entry: &manifest::WorkEntry) -> WorkStateChunk {
         kind: entry.kind,
         license: entry.license,
         custom_title: entry.custom_title.clone(),
+        tumbler_server: entry.work_ref.tumbler_server.clone(),
+        tumbler_path: entry.work_ref.tumbler_path.clone(),
         is_source: entry.is_source,
         source_edition_info: entry.source_edition_info.clone(),
         content_start_line: entry.content_start_line,
@@ -382,6 +391,7 @@ fn build_club_state_chunk(club_ref: &ClubChunkRef) -> ClubStateChunk {
         encrypted_signing_key: club_ref.encrypted_signing_key.clone(),
         email: club_ref.email.clone(),
         verified: club_ref.verified,
+        region_prefix: club_ref.region_prefix.clone(),
         members: club_ref.members.clone(),
         sponsored_works: club_ref.sponsored_works.clone(),
     }

@@ -23,7 +23,10 @@ for arg in "$@"; do
     esac
 done
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Resolve from the pushing worktree when invoked as a git hook (cwd is
+# the worktree root); fall back to the script's own location for manual
+# runs. Required because this repo is used through linked worktrees.
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 SRC_RUST="$REPO_ROOT/original-code/xanadugold/src-rust"
 WEB_APP="$REPO_ROOT/web/app"
 
@@ -132,6 +135,13 @@ else
     step "8/8. Frontend build (vite build)"
     if npx vite build 2>&1; then ok; else
         echo ""; echo "FAIL: Vite build failed. This WILL fail the release build."; exit 1
+    fi
+    # Vite empties the output dir — the classic client's deployed
+    # bundle lives inside it and must be restored after every app
+    # build, or the server's classic-first landing silently breaks.
+    if [ -d "$REPO_ROOT/web/classic/dist" ]; then
+        rsync -a --delete "$REPO_ROOT/web/classic/dist/" "$REPO_ROOT/web/app/dist/classic/"
+        echo "classic client restored into web/app/dist/classic"
     fi
 fi
 

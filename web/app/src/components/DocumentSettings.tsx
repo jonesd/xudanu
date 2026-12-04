@@ -1,4 +1,13 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
+import { storageGet, storageSet } from "../safe-storage";
+import {
+  cacheStats,
+  getCacheLimitMb,
+  setCacheLimitMb,
+  MIN_CACHE_LIMIT_MB,
+  MAX_CACHE_LIMIT_MB,
+  type CacheStats,
+} from "../offline-cache";
 
 export interface DocPreferences {
   fontSize: number;
@@ -16,31 +25,73 @@ const DEFAULTS: DocPreferences = {
 
 export function loadDocPreferences(): DocPreferences {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = storageGet(STORAGE_KEY);
     if (raw) return { ...DEFAULTS, ...JSON.parse(raw) };
   } catch { /* parse error */ }
   return { ...DEFAULTS };
 }
 
 export function saveDocPreferences(prefs: DocPreferences) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+  storageSet(STORAGE_KEY, JSON.stringify(prefs));
 }
 
 interface DocumentSettingsProps {
   visible: boolean;
   onClose: () => void;
   prefs: DocPreferences;
+  /** Current work id — used to show the document's permanent address. */
+  workId?: number | null;
+  /** FR-67: duplicate this document (content + links) into your own copy. */
+  onDuplicate?: () => void;
+  onExportHtml?: () => void;
+  onPrint?: () => void;
   onPrefsChange: (prefs: DocPreferences) => void;
   networkEnabled: boolean;
   externalLinksEnabled: boolean;
+  suggestionsEnabled: boolean;
   isAdmin: boolean;
   onSetNetworkEnabled: (enabled: boolean) => Promise<void>;
   onSetExternalLinksEnabled: (enabled: boolean) => Promise<void>;
+  onSetSuggestionsEnabled: (enabled: boolean) => Promise<void>;
 }
 
-export function DocumentSettings({ visible, onClose, prefs, onPrefsChange, networkEnabled, externalLinksEnabled, isAdmin, onSetNetworkEnabled, onSetExternalLinksEnabled }: DocumentSettingsProps) {
+export function DocumentSettings({ visible, onClose, prefs, workId, onDuplicate, onExportHtml, onPrint, onPrefsChange, networkEnabled, externalLinksEnabled, suggestionsEnabled, isAdmin, onSetNetworkEnabled, onSetExternalLinksEnabled, onSetSuggestionsEnabled }: DocumentSettingsProps) {
   const [local, setLocal] = useState(prefs);
   const [netBusy, setNetBusy] = useState(false);
+  const [cacheLimit, setCacheLimit] = useState(getCacheLimitMb());
+  const [stats, setStats] = useState<CacheStats | null>(null);
+  const [xanAddress, setXanAddress] = useState<string | null>(null);
+
+  const refreshStats = useCallback(() => {
+    cacheStats().then(setStats).catch(() => setStats(null));
+  }, []);
+
+  // Phase B surface: the document's permanent xan:// address.
+  useEffect(() => {
+    if (!visible || workId == null) {
+      setXanAddress(null);
+      return;
+    }
+    let cancelled = false;
+    fetch(`/api/public/resolve?work=0x${workId.toString(16)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!cancelled && d && typeof d.xan === "string") setXanAddress(d.xan);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, workId]);
+
+  useEffect(() => {
+    if (visible) refreshStats();
+  }, [visible, refreshStats]);
+
+  const fmtMB = (bytes: number) => {
+    const mb = bytes / (1024 * 1024);
+    return mb >= 1 ? `${mb.toFixed(1)} MB` : `${(bytes / 1024).toFixed(0)} KB`;
+  };
 
   useEffect(() => {
     setLocal(prefs);
@@ -62,6 +113,66 @@ export function DocumentSettings({ visible, onClose, prefs, onPrefsChange, netwo
           <h2>Settings</h2>
           <button type="button" className="settings-close" onClick={onClose}>×</button>
         </div>
+        {onDuplicate && workId != null && (
+          <button
+            type="button"
+            onClick={onDuplicate}
+            style={{
+              width: "100%", padding: "8px 10px", margin: "0 0 8px",
+              background: "var(--accent-blue, #58a6ff)", color: "#fff",
+              border: "none", borderRadius: 6, cursor: "pointer",
+              fontSize: 13, fontWeight: 600,
+            }}
+          >
+            {"\u29c9 Make this page yours — duplicate with links"}
+          </button>
+        )}
+        {onExportHtml && workId != null && (
+          <button
+            type="button"
+            onClick={onExportHtml}
+            title="Download a professionally formatted HTML copy — transclusions render as cited quotations"
+            style={{
+              width: "100%", padding: "8px 10px", margin: "0 0 8px",
+              background: "var(--bg-elevated, #21262d)", color: "var(--text, #e6edf3)",
+              border: "1px solid var(--border, #30363d)", borderRadius: 6, cursor: "pointer",
+              fontSize: 13, fontWeight: 600,
+            }}
+          >
+            {"\u2913 Export document (HTML)"          }
+          </button>
+        )}
+        {onPrint && workId != null && (
+          <button
+            type="button"
+            onClick={onPrint}
+            title="Open the print dialog — choose 'Save as PDF' for a PDF copy with citations"
+            style={{
+              width: "100%", padding: "8px 10px", margin: "0 0 8px",
+              background: "var(--bg-elevated, #21262d)", color: "var(--text, #e6edf3)",
+              border: "1px solid var(--border, #30363d)", borderRadius: 6, cursor: "pointer",
+              fontSize: 13, fontWeight: 600,
+            }}
+          >
+            {"\u2399 Print / Save as PDF"}
+          </button>
+        )}
+        {xanAddress && (
+          <div
+            title="click to copy this document's permanent address"
+            onClick={() => navigator.clipboard?.writeText(xanAddress).catch(() => {})}
+            style={{
+              display: "flex", alignItems: "center", gap: 6, cursor: "copy",
+              padding: "6px 10px", margin: "0 0 8px",
+              background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 6,
+            }}
+          >
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{"\u2316"} address</span>
+            <span style={{ fontFamily: "monospace", fontSize: 11, color: "var(--text-dim)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {xanAddress}
+            </span>
+          </div>
+        )}
 
         <div className="settings-body">
           <div className="settings-section">
@@ -146,6 +257,31 @@ export function DocumentSettings({ visible, onClose, prefs, onPrefsChange, netwo
           </div>
 
           <div className="settings-section">
+            <h3>Writing suggestions</h3>
+            <div className="settings-row">
+              <div>
+                <span>Reference-over-copy</span>
+                <div className="settings-sub">
+                  {suggestionsEnabled
+                    ? "While typing, passages that already exist in works you can read are offered as live transclusions."
+                    : "Off (default): no suggestions while typing. When on, retyping an existing passage offers it as a live transclusion."}
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={suggestionsEnabled}
+                className={`settings-switch ${suggestionsEnabled ? "on" : ""}`}
+                disabled={!isAdmin}
+                title={isAdmin ? undefined : "Admin sign-in required"}
+                onClick={() => void onSetSuggestionsEnabled(!suggestionsEnabled)}
+              >
+                <span className="settings-switch-knob" />
+              </button>
+            </div>
+          </div>
+
+          <div className="settings-section">
             <h3>Links in documents</h3>
             <div className="settings-row">
               <div>
@@ -167,6 +303,40 @@ export function DocumentSettings({ visible, onClose, prefs, onPrefsChange, netwo
               >
                 <span className="settings-switch-knob" />
               </button>
+            </div>
+          </div>
+          <div className="settings-section">
+            <h3>Offline reading</h3>
+            <div className="settings-row">
+              <div>
+                <span>Cache size</span>
+                <div className="settings-sub">
+                  {stats
+                    ? `${stats.documents} document(s) cached (${stats.starred} starred) using ${fmtMB(stats.totalBytes)}`
+                    : "Recently read documents are kept for offline reading; starred works are always kept."}
+                  {stats?.overBudget && " — over budget (starred set exceeds the limit)"}
+                </div>
+              </div>
+              <span className="settings-range-value">{cacheLimit} MB</span>
+            </div>
+            <input
+              type="range"
+              min={MIN_CACHE_LIMIT_MB}
+              max={MAX_CACHE_LIMIT_MB}
+              step={10}
+              value={cacheLimit}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setCacheLimit(v);
+                setCacheLimitMb(v);
+                refreshStats();
+              }}
+              style={{ width: "100%" }}
+              aria-label="Offline cache size in megabytes"
+            />
+            <div className="settings-sub" style={{ display: "flex", justifyContent: "space-between" }}>
+              <span>{MIN_CACHE_LIMIT_MB} MB</span>
+              <span>{MAX_CACHE_LIMIT_MB} MB</span>
             </div>
           </div>
         </div>

@@ -17,6 +17,12 @@ pub enum WorkKind {
     Collection,
     Commentary,
     Book,
+    /// FR-79 web shadows: a content-addressed mirror of a fetched web
+    /// page. Read-mostly, refreshed by appending revisions (never
+    /// mutated), rendered with an honest "live window onto {url}"
+    /// banner. Links into shadows use the same span machinery as any
+    /// work; refetch re-anchors spans via excerpt recovery.
+    WebShadow,
 }
 
 impl Default for WorkKind {
@@ -35,6 +41,7 @@ impl WorkKind {
             WorkKind::Collection => "collection",
             WorkKind::Commentary => "commentary",
             WorkKind::Book => "book",
+            WorkKind::WebShadow => "web-shadow",
         }
     }
 
@@ -46,13 +53,17 @@ impl WorkKind {
             "collection" => WorkKind::Collection,
             "commentary" => WorkKind::Commentary,
             "book" => WorkKind::Book,
+            "web-shadow" | "webshadow" | "web_shadow" => WorkKind::WebShadow,
             _ => WorkKind::Document,
         }
     }
 }
 
 /// The license under which a work is published. See FR-24.
-/// Defaults to AllRightsReserved (Berne Convention automatic copyright).
+/// Defaults to Transcopyright (TCo): transclusion by address is
+/// permitted with attribution — the licensing posture the Xanadu
+/// design intended for a transclusion-native medium. Authors who
+/// want the Berne default instead opt out to AllRightsReserved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum License {
@@ -70,7 +81,7 @@ pub enum License {
 
 impl Default for License {
     fn default() -> Self {
-        License::AllRightsReserved
+        License::Transcopyright
     }
 }
 
@@ -194,6 +205,11 @@ pub struct Work {
     be_id: BeId,
     owner: Option<BeId>,
     current_edition: Edition,
+    /// FR-83 lazy restore: false while the edition is a sentinel and
+    /// the real one still lives only in chunks (the WorkState holds
+    /// the chunk_ref to thaw it). Runtime-only — never serialized
+    /// (persistence maps fields explicitly via WorkChunkRef).
+    edition_materialized: bool,
     revision_count: u64,
     revision_history: BTreeMap<u64, Edition>,
     read_club: Option<BeId>,
@@ -205,6 +221,8 @@ pub struct Work {
     lifecycle_history: Vec<WorkLifecycleEvent>,
     kind: WorkKind,
     license: License,
+    tumbler_server: Option<String>,
+    tumbler_path: Option<Vec<u64>>,
 }
 
 impl Work {
@@ -213,6 +231,7 @@ impl Work {
             be_id,
             owner: None,
             current_edition: edition,
+            edition_materialized: true,
             revision_count: 0,
             revision_history: BTreeMap::new(),
             read_club: None,
@@ -223,7 +242,9 @@ impl Work {
             is_archived: false,
             lifecycle_history: Vec::new(),
             kind: WorkKind::Document,
-            license: License::AllRightsReserved,
+            license: License::Transcopyright,
+            tumbler_server: None,
+            tumbler_path: None,
         }
     }
 
@@ -232,6 +253,7 @@ impl Work {
             be_id,
             owner,
             current_edition: edition,
+            edition_materialized: true,
             revision_count: 0,
             revision_history: BTreeMap::new(),
             read_club: None,
@@ -242,12 +264,63 @@ impl Work {
             is_archived: false,
             lifecycle_history: Vec::new(),
             kind: WorkKind::Document,
-            license: License::AllRightsReserved,
+            license: License::Transcopyright,
+            tumbler_server: None,
+            tumbler_path: None,
         }
+    }
+
+    /// FR-83 lazy restore: mark the edition as a sentinel (real one
+    /// still in chunks). Only lazy restore calls this; every other
+    /// constructor materializes.
+    pub fn mark_edition_unmaterialized(&mut self) {
+        self.edition_materialized = false;
+    }
+
+    pub fn edition_materialized(&self) -> bool {
+        self.edition_materialized
     }
 
     pub fn be_id(&self) -> BeId {
         self.be_id
+    }
+
+    /// The server identity stamped at creation. `None` for legacy works
+    /// created before tumbler allocation (derive locally on read).
+    /// Never changes after creation — tumbler addresses are permanent.
+    pub fn tumbler_server(&self) -> Option<&str> {
+        self.tumbler_server.as_deref()
+    }
+
+    pub fn set_tumbler_server(&mut self, server: Option<String>) {
+        self.tumbler_server = server;
+    }
+
+    /// Path override for replicated works: the tumbler path at the ORIGIN,
+    /// which differs from the local BeId minted for the replica. None for
+    /// locally created works (path derives from be_id).
+    pub fn tumbler_path_override(&self) -> Option<&[u64]> {
+        self.tumbler_path.as_deref()
+    }
+
+    pub fn set_tumbler_path_override(&mut self, path: Option<Vec<u64>>) {
+        self.tumbler_path = path;
+    }
+
+    /// The work's tumbler address: `[be_id]` under the creation server's
+    /// identity. Domain form (`"alice.com".5`) when created with a public
+    /// address; `ns-` form (`"ns-<hex16>".5`) when key-derived; legacy
+    /// local form (`.5`) when unstamped. Replicated works carry the
+    /// origin's full address (server + path override).
+    pub fn tumbler(&self) -> crate::edition::tumbler::XudanuTumbler {
+        let path = match &self.tumbler_path {
+            Some(p) => p.clone(),
+            None => vec![self.be_id as u64],
+        };
+        match &self.tumbler_server {
+            Some(server) => crate::edition::tumbler::XudanuTumbler::cross(server, path),
+            None => crate::edition::tumbler::XudanuTumbler::local(path),
+        }
     }
 
     pub fn owner(&self) -> Option<BeId> {
@@ -331,10 +404,24 @@ impl Work {
     }
 
     pub fn edition(&self) -> &Edition {
+        // FR-83: the ONE choke point. An unmaterialized work's
+        // edition is a sentinel — reading it means a consumer
+        // skipped its thaw gate. Fail here (debug/test builds) so
+        // the test suite mechanically enumerates ungated paths.
+        debug_assert!(
+            self.edition_materialized,
+            "edition accessed on unmaterialized work 0x{:x} — missing thaw gate",
+            self.be_id
+        );
         &self.current_edition
     }
 
     pub fn current_edition(&self) -> &Edition {
+        debug_assert!(
+            self.edition_materialized,
+            "edition accessed on unmaterialized work 0x{:x} — missing thaw gate",
+            self.be_id
+        );
         &self.current_edition
     }
 
@@ -531,6 +618,22 @@ mod tests {
         work.set_edit_club(Some(20));
         assert_eq!(work.read_club(), Some(10));
         assert_eq!(work.edit_club(), Some(20));
+    }
+
+    #[test]
+    fn work_tumbler_derivation() {
+        let mut work = Work::new(5, Edition::empty());
+        assert!(work.tumbler_server().is_none());
+        assert!(work.tumbler().is_local());
+        assert_eq!(work.tumbler().path(), &[5]);
+
+        work.set_tumbler_server(Some("alice.com".to_string()));
+        assert_eq!(work.tumbler().server(), "alice.com");
+        assert_eq!(work.tumbler().path(), &[5]);
+
+        work.set_tumbler_path_override(Some(vec![42, 7]));
+        assert_eq!(work.tumbler().server(), "alice.com");
+        assert_eq!(work.tumbler().path(), &[42, 7]);
     }
 
     #[test]

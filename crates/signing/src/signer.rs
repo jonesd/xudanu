@@ -11,8 +11,12 @@ pub struct Signer {
 
 impl Signer {
     pub fn generate(display_name: String) -> Self {
-        let mut csprng = OsRng;
-        let signing_key = SigningKey::generate(&mut csprng);
+        // ed25519 private keys are 32 bytes of OS entropy (RFC 8032
+        // §5.1.5) — generate via seed + from_bytes so the crate stays
+        // on rand 0.8, independent of dalek's RNG trait version.
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        let signing_key = SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();
         let author = Author::new(&verifying_key, display_name, 0);
         Self {

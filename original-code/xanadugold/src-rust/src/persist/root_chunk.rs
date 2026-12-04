@@ -7,6 +7,41 @@ use crate::persist::manifest::RevisionMeta;
 
 pub const ROOT_CHUNK_FORMAT_VERSION: u32 = 1;
 
+/// Migration system: version stamp written to data/VERSION alongside
+/// the root chunk. Records which binary wrote this data and which
+/// format schema the chunks follow. The upgrade command reads this to
+/// determine whether a migration is needed.
+///
+/// This is a sidecar (not embedded in the postcard root chunk) because
+/// postcard is positional — adding a field there breaks every older
+/// binary's ability to read the chunk. A text sidecar is safe.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VersionStamp {
+    pub format_version: u32,
+    pub server_version: String,
+    pub upgraded_at: Option<String>,
+}
+
+impl VersionStamp {
+    pub fn current() -> Self {
+        VersionStamp {
+            format_version: ROOT_CHUNK_FORMAT_VERSION,
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            upgraded_at: None,
+        }
+    }
+
+    pub fn write(&self, data_dir: &std::path::Path) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self).map_err(|e| std::io::Error::other(e))?;
+        std::fs::write(data_dir.join("VERSION"), json)
+    }
+
+    pub fn read(data_dir: &std::path::Path) -> Option<Self> {
+        let text = std::fs::read_to_string(data_dir.join("VERSION")).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+}
+
 pub const CHUNK_FORMAT_ROOT: u8 = 0x52;
 
 fn serialize_to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, RootChunkError> {
@@ -82,6 +117,12 @@ pub struct WorkStateChunk {
     #[cfg_attr(feature = "serde", serde(default))]
     pub format_version: u32,
     pub be_id: BeId,
+    /// FR-52 A-1 P1: the work's fulltrace position (survives the
+    /// root-chunk round trip).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub trace_branch: Option<u64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub trace_position: Option<u32>,
     pub owner: Option<BeId>,
     pub read_club: Option<BeId>,
     pub edit_club: Option<BeId>,
@@ -103,6 +144,10 @@ pub struct WorkStateChunk {
     #[cfg_attr(feature = "serde", serde(default))]
     pub license: License,
     pub custom_title: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tumbler_server: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tumbler_path: Option<Vec<u64>>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub is_source: bool,
     pub source_edition_info: Option<String>,
@@ -167,6 +212,8 @@ pub struct ClubStateChunk {
     pub encrypted_signing_key: Option<crate::crypto::club_keys::EncryptedSigningKey>,
     pub email: Option<String>,
     pub verified: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub region_prefix: Option<Vec<u64>>,
     pub members: Vec<BeId>,
     pub sponsored_works: Vec<BeId>,
 }
@@ -211,6 +258,9 @@ pub struct SystemClubsChunk {
 pub struct ServerRootChunk {
     pub format_version: u32,
     pub sequence: u64,
+    /// FR-52 A-1 P1: the server fulltrace snapshot.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fulltrace: Option<crate::ent::dagwood::SnapshotDagWood>,
     pub checkpoint_at: String,
 
     pub grand_map_id_counter: BeId,
@@ -246,6 +296,10 @@ pub struct ServerRootChunk {
     #[cfg_attr(feature = "serde", serde(default))]
     pub fossil_snapshots_hash: Option<[u8; 32]>,
     #[cfg_attr(feature = "serde", serde(default))]
+    pub backfollow_snapshot_hash: Option<[u8; 32]>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub recorder_journal_hash: Option<[u8; 32]>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub admin_hash: Option<[u8; 32]>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub key_history_hash: Option<[u8; 32]>,
@@ -253,6 +307,13 @@ pub struct ServerRootChunk {
     pub system_clubs_hash: Option<[u8; 32]>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub reconcile_store_hash: Option<[u8; 32]>,
+    /// FR-51 cutover: the per-work lattice-primary promotion set.
+    /// Shadows are ephemeral (rebuilt at restore); only this set
+    /// persists. serde(default) keeps old root chunks readable.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lattice_primary_works: Vec<BeId>,
+    #[serde(default)]
+    pub lattice_write_works: Vec<BeId>,
 }
 
 // ── RootManifest (tiny bootstrap file) ───────────────────────────────────────
@@ -421,6 +482,8 @@ pub fn checkpoint_write_root(
         let ws = WorkStateChunk {
             format_version: ROOT_CHUNK_FORMAT_VERSION,
             be_id: entry.be_id,
+            trace_branch: entry.trace_branch,
+            trace_position: entry.trace_position,
             owner: entry.work_ref.owner,
             read_club: entry.work_ref.read_club,
             edit_club: entry.work_ref.edit_club,
@@ -441,6 +504,8 @@ pub fn checkpoint_write_root(
             kind: entry.kind,
             license: entry.license,
             custom_title: entry.custom_title.clone(),
+            tumbler_server: entry.work_ref.tumbler_server.clone(),
+            tumbler_path: entry.work_ref.tumbler_path.clone(),
             is_source: entry.is_source,
             source_edition_info: entry.source_edition_info.clone(),
             content_start_line: entry.content_start_line,
@@ -493,6 +558,7 @@ pub fn checkpoint_write_root(
             encrypted_signing_key: club_ref.encrypted_signing_key.clone(),
             email: club_ref.email.clone(),
             verified: club_ref.verified,
+            region_prefix: club_ref.region_prefix.clone(),
             members: club_ref.members.clone(),
             sponsored_works: club_ref.sponsored_works.clone(),
         };
@@ -586,6 +652,7 @@ pub fn checkpoint_write_root(
     let root = ServerRootChunk {
         format_version: ROOT_CHUNK_FORMAT_VERSION,
         sequence: manifest.sequence,
+        fulltrace: manifest.fulltrace.clone(),
         checkpoint_at: now,
         grand_map_id_counter: manifest.grand_map_id_counter,
         session_counter: manifest.session_counter,
@@ -609,10 +676,14 @@ pub fn checkpoint_write_root(
             .historical_authors_hash
             .or(manifest.historical_authors_chunk_hash),
         fossil_snapshots_hash: manifest.fossil_snapshots_hash,
+        backfollow_snapshot_hash: manifest.backfollow_snapshot_hash,
+        recorder_journal_hash: manifest.recorder_journal_hash,
         admin_hash,
         key_history_hash: None,
         system_clubs_hash,
         reconcile_store_hash,
+        lattice_primary_works: manifest.lattice_primary_works.clone(),
+        lattice_write_works: manifest.lattice_write_works.clone(),
     };
 
     let root_hash = write_root_chunk(&root, chunk_store)
@@ -766,8 +837,12 @@ pub fn read_root_as_manifest(
                 edit_club: ws.edit_club,
                 sponsors: ws.sponsors,
                 endorsements: ws.endorsements,
+                tumbler_server: ws.tumbler_server.clone(),
+                tumbler_path: ws.tumbler_path.clone(),
             };
             let work_entry = crate::persist::manifest::WorkEntry {
+                trace_branch: ws.trace_branch,
+                trace_position: ws.trace_position,
                 be_id: entry.be_id,
                 work_ref: work_chunk_ref,
                 is_source: ws.is_source,
@@ -782,8 +857,31 @@ pub fn read_root_as_manifest(
                 kind: ws.kind,
                 license: ws.license,
                 custom_title: ws.custom_title,
+                // Recovery path: WorkStateChunk carries custom_title
+                // only; the effective title re-derives at restore.
+                title: String::new(),
             };
             all_work_entries.push(work_entry);
+        }
+    }
+
+    // ── H3 FIX: collect FR-23 revision metadata from WorkStateChunks ──
+    // The revisions were written per-work into WorkStateChunk.revisions
+    // but never mapped back into the Manifest's revisions map on read.
+    // This restored them as an empty map, losing all revision notes.
+    let mut all_revisions: std::collections::HashMap<
+        BeId,
+        Vec<crate::persist::manifest::RevisionMeta>,
+    > = std::collections::HashMap::new();
+    if let Some(idx_hash) = root.works_index_hash {
+        if let Ok(idx) = read_works_index_chunk(&idx_hash, store) {
+            for entry in &idx.entries {
+                if let Ok(ws) = read_work_state_chunk(&entry.work_state_hash, store) {
+                    if !ws.revisions.is_empty() {
+                        all_revisions.insert(ws.be_id, ws.revisions.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -806,6 +904,7 @@ pub fn read_root_as_manifest(
                 encrypted_signing_key: cs.encrypted_signing_key,
                 email: cs.email,
                 verified: cs.verified,
+                region_prefix: cs.region_prefix.clone(),
                 members: cs.members,
                 sponsored_works: cs.sponsored_works,
             };
@@ -830,42 +929,28 @@ pub fn read_root_as_manifest(
     }
 
     // ── Admin ──────────────────────────────────────────────────────────────────
-    let (admin_entry, accepting, shutdown, grants, server_name, server_desc, ns_id, pub_addr) =
-        if let Some(h) = root.admin_hash {
-            match read_admin_chunk(&h, store) {
-                Ok(ac) => (
-                    ac.admin,
-                    ac.accepting_connections,
-                    ac.shutdown_requested,
-                    ac.grants,
-                    ac.server_name,
-                    ac.server_description,
-                    ac.server_namespace_id,
-                    ac.public_address,
-                ),
-                Err(_) => (
-                    crate::persist::manifest::AdminEntry {
-                        accepting_connections: false,
-                        shutdown_requested: false,
-                        grants: vec![],
-
-                        network_enabled: false,
-
-                        external_links_enabled: false,
-
-                        edit_policy: String::new(),
-                    },
-                    false,
-                    false,
-                    vec![],
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
-            }
-        } else {
-            (
+    let (
+        admin_entry,
+        _accepting,
+        _shutdown,
+        _grants,
+        _server_name,
+        _server_desc,
+        _ns_id,
+        _pub_addr,
+    ) = if let Some(h) = root.admin_hash {
+        match read_admin_chunk(&h, store) {
+            Ok(ac) => (
+                ac.admin,
+                ac.accepting_connections,
+                ac.shutdown_requested,
+                ac.grants,
+                ac.server_name,
+                ac.server_description,
+                ac.server_namespace_id,
+                ac.public_address,
+            ),
+            Err(_) => (
                 crate::persist::manifest::AdminEntry {
                     accepting_connections: false,
                     shutdown_requested: false,
@@ -884,8 +969,30 @@ pub fn read_root_as_manifest(
                 None,
                 None,
                 None,
-            )
-        };
+            ),
+        }
+    } else {
+        (
+            crate::persist::manifest::AdminEntry {
+                accepting_connections: false,
+                shutdown_requested: false,
+                grants: vec![],
+
+                network_enabled: false,
+
+                external_links_enabled: false,
+
+                edit_policy: String::new(),
+            },
+            false,
+            false,
+            vec![],
+            None,
+            None,
+            None,
+            None,
+        )
+    };
 
     // ── System Clubs ──────────────────────────────────────────────────────
     let system_clubs = if let Some(h) = root.system_clubs_hash {
@@ -900,12 +1007,14 @@ pub fn read_root_as_manifest(
 
     // ── Build Manifest ────────────────────────────────────────────────────────
     let manifest = crate::persist::manifest::Manifest {
+        fulltrace: root.fulltrace.clone(),
         format_version: crate::persist::manifest::CURRENT_MANIFEST_VERSION,
         created_at: now.clone(),
         server_version: env!("CARGO_PKG_VERSION", "unknown").to_string(),
         checksum: String::new(),
         sequence: root.sequence,
         manifest_slot: 'a',
+        writer_tag: None,
         grand_map_id_counter: root.grand_map_id_counter,
         session_counter: root.session_counter,
         operation_counter: root.operation_counter,
@@ -944,13 +1053,18 @@ pub fn read_root_as_manifest(
         historical_authors: None,
         annotations_hash: root.annotations_hash,
         fossil_snapshots_hash: root.fossil_snapshots_hash,
+        backfollow_snapshot_hash: root.backfollow_snapshot_hash,
+        recorder_journal_hash: root.recorder_journal_hash,
         starred_works: std::collections::HashMap::new(),
         trails: vec![],
         trail_counter: crate::edition::backend::BeId::default(),
         compound_editions: vec![],
+        compound_segments: vec![],
         social_chunk_hash: root.social_hash,
         ticket_nonces: std::collections::HashMap::new(),
-        revisions: std::collections::HashMap::new(),
+        revisions: all_revisions,
+        lattice_primary_works: root.lattice_primary_works.clone(),
+        lattice_write_works: root.lattice_write_works.clone(),
     };
 
     Ok(manifest)
@@ -1323,12 +1437,67 @@ mod tests {
     // ── WorkStateChunk roundtrip ────────────────────────────────────────
 
     #[test]
+    fn version_stamp_write_read_roundtrip() {
+        let dir = temp_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stamp = VersionStamp {
+            format_version: ROOT_CHUNK_FORMAT_VERSION,
+            server_version: "9.9.9-test".to_string(),
+            upgraded_at: Some("2026-09-27T14:05:22+00:00".to_string()),
+        };
+        stamp.write(&dir).unwrap();
+
+        let back = VersionStamp::read(&dir).expect("stamp readable after write");
+        assert_eq!(back.format_version, stamp.format_version);
+        assert_eq!(back.server_version, "9.9.9-test");
+        assert_eq!(
+            back.upgraded_at.as_deref(),
+            Some("2026-09-27T14:05:22+00:00")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_stamp_current_carries_binary_version() {
+        let stamp = VersionStamp::current();
+        assert_eq!(stamp.format_version, ROOT_CHUNK_FORMAT_VERSION);
+        assert!(!stamp.server_version.is_empty());
+        assert!(stamp.upgraded_at.is_none());
+    }
+
+    #[test]
+    fn version_stamp_missing_file_is_none() {
+        let dir = temp_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(VersionStamp::read(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_stamp_corrupt_file_is_none_not_error() {
+        // A torn write must degrade to "stampless" (open normally,
+        // self-stamp later), never panic or wedge the server.
+        let dir = temp_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("VERSION"), "{not json").unwrap();
+        assert!(VersionStamp::read(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn work_state_chunk_roundtrip() {
         let dir = temp_dir();
         let _ = std::fs::remove_dir_all(&dir);
         let store = ChunkStore::open(&dir).unwrap();
 
         let chunk = WorkStateChunk {
+            trace_branch: None,
+            trace_position: None,
             format_version: 0,
             be_id: 42,
             owner: Some(99),
@@ -1354,6 +1523,8 @@ mod tests {
             kind: WorkKind::Document,
             license: License::AllRightsReserved,
             custom_title: Some("My Doc".to_string()),
+            tumbler_server: Some("alice.com".to_string()),
+            tumbler_path: Some(vec![42]),
             is_source: true,
             source_edition_info: None,
             content_start_line: Some(1),
@@ -1376,6 +1547,8 @@ mod tests {
         assert_eq!(restored.history.len(), 3);
         assert_eq!(restored.is_source, true);
         assert_eq!(restored.custom_title, Some("My Doc".to_string()));
+        assert_eq!(restored.tumbler_server, Some("alice.com".to_string()));
+        assert_eq!(restored.tumbler_path, Some(vec![42]));
         assert_eq!(restored.is_archived, false);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1388,6 +1561,8 @@ mod tests {
         let store = ChunkStore::open(&dir).unwrap();
 
         let chunk = WorkStateChunk {
+            trace_branch: None,
+            trace_position: None,
             format_version: 0,
             be_id: 1,
             current_edition_hash: make_test_hash(0),
@@ -1411,6 +1586,8 @@ mod tests {
             content_start_line: None,
             content_end_line: None,
             custom_title: None,
+            tumbler_server: None,
+            tumbler_path: None,
         };
 
         let hash = write_work_state_chunk(&chunk, &store).unwrap();
@@ -1490,6 +1667,7 @@ mod tests {
         let store = ChunkStore::open(&dir).unwrap();
 
         let chunk = ServerRootChunk {
+            fulltrace: None,
             format_version: ROOT_CHUNK_FORMAT_VERSION,
             sequence: 42,
             checkpoint_at: "2026-08-14T12:00:00Z".to_string(),
@@ -1509,10 +1687,14 @@ mod tests {
             content_address_hash: Some(make_test_hash(6)),
             historical_authors_hash: None,
             fossil_snapshots_hash: None,
+            backfollow_snapshot_hash: None,
+            recorder_journal_hash: None,
             admin_hash: Some(make_test_hash(7)),
             key_history_hash: None,
             system_clubs_hash: Some(make_test_hash(8)),
             reconcile_store_hash: Some(make_test_hash(9)),
+            lattice_primary_works: vec![],
+            lattice_write_works: vec![],
         };
 
         let hash = write_root_chunk(&chunk, &store).unwrap();
@@ -1536,6 +1718,7 @@ mod tests {
         let store = ChunkStore::open(&dir).unwrap();
 
         let chunk = ServerRootChunk {
+            fulltrace: None,
             format_version: ROOT_CHUNK_FORMAT_VERSION,
             sequence: 0,
             checkpoint_at: String::new(),
@@ -1555,10 +1738,14 @@ mod tests {
             content_address_hash: None,
             historical_authors_hash: None,
             fossil_snapshots_hash: None,
+            backfollow_snapshot_hash: None,
+            recorder_journal_hash: None,
             admin_hash: None,
             key_history_hash: None,
             system_clubs_hash: None,
             reconcile_store_hash: None,
+            lattice_primary_works: vec![],
+            lattice_write_works: vec![],
         };
 
         let hash = write_root_chunk(&chunk, &store).unwrap();
@@ -1580,6 +1767,7 @@ mod tests {
         let store = ChunkStore::open(&dir).unwrap();
 
         let chunk = ServerRootChunk {
+            fulltrace: None,
             format_version: ROOT_CHUNK_FORMAT_VERSION,
             sequence: 1,
             checkpoint_at: "test".to_string(),
@@ -1599,10 +1787,14 @@ mod tests {
             content_address_hash: None,
             historical_authors_hash: None,
             fossil_snapshots_hash: None,
+            backfollow_snapshot_hash: None,
+            recorder_journal_hash: None,
             admin_hash: None,
             key_history_hash: None,
             system_clubs_hash: None,
             reconcile_store_hash: None,
+            lattice_primary_works: vec![],
+            lattice_write_works: vec![],
         };
 
         let hash = write_root_chunk(&chunk, &store).unwrap();
@@ -1647,6 +1839,7 @@ mod tests {
         let store = ChunkStore::open(&dir).unwrap();
 
         let make_root = || ServerRootChunk {
+            fulltrace: None,
             format_version: ROOT_CHUNK_FORMAT_VERSION,
             sequence: 99,
             checkpoint_at: "same".to_string(),
@@ -1666,10 +1859,14 @@ mod tests {
             content_address_hash: None,
             historical_authors_hash: None,
             fossil_snapshots_hash: None,
+            backfollow_snapshot_hash: None,
+            recorder_journal_hash: None,
             admin_hash: None,
             key_history_hash: None,
             system_clubs_hash: None,
             reconcile_store_hash: None,
+            lattice_primary_works: vec![],
+            lattice_write_works: vec![],
         };
 
         let h1 = write_root_chunk(&make_root(), &store).unwrap();
@@ -1779,6 +1976,8 @@ mod tests {
         let store = ChunkStore::open(dir).unwrap();
 
         let mk_work_entry = |be_id: u64| crate::persist::manifest::WorkEntry {
+            trace_branch: None,
+            trace_position: None,
             be_id,
             work_ref: crate::persist::edition_chunks::WorkChunkRef {
                 be_id,
@@ -1793,6 +1992,8 @@ mod tests {
                 edit_club: None,
                 sponsors: Vec::new(),
                 endorsements: Vec::new(),
+                tumbler_server: None,
+                tumbler_path: None,
             },
             is_source: false,
             source_author_id: None,
@@ -1806,6 +2007,7 @@ mod tests {
             kind: Default::default(),
             license: Default::default(),
             custom_title: None,
+            title: String::new(),
         };
         let _ = mk_work_entry;
 
@@ -1828,6 +2030,7 @@ mod tests {
             let idx_hash = store.write_chunk(&idx_data).unwrap();
 
             let root = ServerRootChunk {
+                fulltrace: None,
                 format_version: ROOT_CHUNK_FORMAT_VERSION,
                 sequence: seq,
                 checkpoint_at: format!("seq-{}", seq),
@@ -1847,10 +2050,14 @@ mod tests {
                 content_address_hash: None,
                 historical_authors_hash: None,
                 fossil_snapshots_hash: None,
+                backfollow_snapshot_hash: None,
+                recorder_journal_hash: None,
                 admin_hash: None,
                 key_history_hash: None,
                 system_clubs_hash: None,
                 reconcile_store_hash: None,
+                lattice_primary_works: vec![],
+                lattice_write_works: vec![],
             };
             let root_hash = write_root_chunk(&root, &store).unwrap();
             hash_to_hex(&root_hash)
@@ -1941,6 +2148,7 @@ mod tests {
         let store = ChunkStore::open(&dir).unwrap();
 
         let chunk = ServerRootChunk {
+            fulltrace: None,
             format_version: ROOT_CHUNK_FORMAT_VERSION,
             sequence: 1,
             checkpoint_at: "test".to_string(),
@@ -1960,10 +2168,14 @@ mod tests {
             content_address_hash: None,
             historical_authors_hash: None,
             fossil_snapshots_hash: None,
+            backfollow_snapshot_hash: None,
+            recorder_journal_hash: None,
             admin_hash: None,
             key_history_hash: None,
             system_clubs_hash: None,
             reconcile_store_hash: None,
+            lattice_primary_works: vec![],
+            lattice_write_works: vec![],
         };
 
         let hash = write_root_chunk(&chunk, &store).unwrap();
@@ -2001,6 +2213,7 @@ mod tests {
         let store = ChunkStore::open(&dir).unwrap();
 
         let prev_root = ServerRootChunk {
+            fulltrace: None,
             format_version: ROOT_CHUNK_FORMAT_VERSION,
             sequence: 10,
             checkpoint_at: "prev".to_string(),
@@ -2020,10 +2233,14 @@ mod tests {
             content_address_hash: None,
             historical_authors_hash: None,
             fossil_snapshots_hash: None,
+            backfollow_snapshot_hash: None,
+            recorder_journal_hash: None,
             admin_hash: None,
             key_history_hash: None,
             system_clubs_hash: None,
             reconcile_store_hash: None,
+            lattice_primary_works: vec![],
+            lattice_write_works: vec![],
         };
 
         let prev_hash = write_root_chunk(&prev_root, &store).unwrap();
@@ -2061,6 +2278,8 @@ mod tests {
         let store = ChunkStore::open(&dir).unwrap();
 
         let work1 = WorkStateChunk {
+            trace_branch: None,
+            trace_position: None,
             format_version: 0,
             be_id: 1,
             current_edition_hash: make_test_hash(100),
@@ -2069,6 +2288,8 @@ mod tests {
             kind: WorkKind::Document,
             license: License::CreativeCommonsBy,
             custom_title: Some("Doc One".to_string()),
+            tumbler_server: None,
+            tumbler_path: None,
             is_source: false,
             is_archived: false,
             endorsements: vec![],
@@ -2087,6 +2308,8 @@ mod tests {
         };
 
         let work2 = WorkStateChunk {
+            trace_branch: None,
+            trace_position: None,
             format_version: 0,
             be_id: 2,
             current_edition_hash: make_test_hash(200),
@@ -2110,9 +2333,13 @@ mod tests {
             content_start_line: None,
             content_end_line: None,
             custom_title: None,
+            tumbler_server: None,
+            tumbler_path: None,
         };
 
         let work3 = WorkStateChunk {
+            trace_branch: None,
+            trace_position: None,
             format_version: 0,
             be_id: 3,
             current_edition_hash: make_test_hash(44),
@@ -2136,6 +2363,8 @@ mod tests {
             content_start_line: None,
             content_end_line: None,
             custom_title: None,
+            tumbler_server: None,
+            tumbler_path: None,
         };
 
         let h1 = write_work_state_chunk(&work1, &store).unwrap();
@@ -2165,6 +2394,7 @@ mod tests {
         let index_hash = write_works_index_chunk(&index, &store).unwrap();
 
         let root = ServerRootChunk {
+            fulltrace: None,
             format_version: ROOT_CHUNK_FORMAT_VERSION,
             sequence: 1,
             checkpoint_at: "2026-08-14T12:00:00Z".to_string(),
@@ -2184,10 +2414,14 @@ mod tests {
             content_address_hash: None,
             historical_authors_hash: None,
             fossil_snapshots_hash: None,
+            backfollow_snapshot_hash: None,
+            recorder_journal_hash: None,
             admin_hash: None,
             key_history_hash: None,
             system_clubs_hash: None,
             reconcile_store_hash: None,
+            lattice_primary_works: vec![],
+            lattice_write_works: vec![],
         };
         let root_hash = write_root_chunk(&root, &store).unwrap();
 
@@ -2280,6 +2514,7 @@ mod tests {
         };
 
         let root = ServerRootChunk {
+            fulltrace: None,
             format_version: ROOT_CHUNK_FORMAT_VERSION,
             sequence: 1,
             checkpoint_at: "2026-08-15T00:00:00Z".into(),
@@ -2299,10 +2534,14 @@ mod tests {
             content_address_hash: Some(dummy(6)),
             historical_authors_hash: Some(dummy(7)),
             fossil_snapshots_hash: Some(dummy(8)),
+            backfollow_snapshot_hash: None,
+            recorder_journal_hash: None,
             admin_hash: Some(dummy(9)),
             key_history_hash: Some(dummy(10)),
             system_clubs_hash: Some(dummy(11)),
             reconcile_store_hash: Some(dummy(12)),
+            lattice_primary_works: vec![],
+            lattice_write_works: vec![],
         };
         let root_hash = write_root_chunk(&root, &store).unwrap();
 

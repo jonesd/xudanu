@@ -22,6 +22,24 @@ import "@fontsource/source-serif-4/700.css";
 
 import "./app.css";
 
+// Build marker — one glance at the console answers "is this tab
+// running current code?" (the SW-shadowing saga made this necessary).
+console.info("[xudanu-ui] build 2026-09-18c");
+
 createRoot(document.getElementById("root")!).render(
   <App />,
 );
+
+// PWA: register the service worker (app-shell offline; document content
+// is mirrored in IndexedDB by offline-cache.ts). PRODUCTION ONLY — in
+// dev the SW's cached shell shadows Vite: new tabs get stale modules
+// with a dead HMR token, which surfaces as duplicate-React crashes
+// ("Invalid hook call") and edits that never arrive (found the hard
+// way, Sept 2026). Dev correctness comes from Vite, not the SW.
+if (import.meta.env.PROD && "serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => {
+      /* offline shell is best-effort */
+    });
+  });
+}

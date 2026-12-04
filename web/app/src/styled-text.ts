@@ -34,6 +34,70 @@ export function findMarkInRange(
   ) ?? null;
 }
 
+// ── FR-74 Phase B: annotation-based block formatting ──────────────────────
+//
+// The toolbar block buttons (H1-H3, bullet, blockquote, code) create
+// block annotations instead of writing markdown prefixes into the text
+// model. Formatting lives in annotations; spans migrate through every
+// text edit (server-side A1 armor), so headings survive insertions,
+// deletions, and CRDT merges. Text prefixes remain supported by the
+// renderer for legacy documents.
+
+function headingLevel(payload: string | undefined): number {
+  try { return JSON.parse(payload || "{}").level || 1; } catch { return 1; }
+}
+
+function listType(payload: string | undefined): "bullet" | "ordered" {
+  try { return JSON.parse(payload || "{}").type === "ordered" ? "ordered" : "bullet"; } catch { return "bullet"; }
+}
+
+export interface BlockTogglePlan {
+  /** Annotation to delete first (replacing or toggling off an existing block). */
+  deleteAnnotationId?: number;
+  /** Annotation to create (absent when toggling off). */
+  create?: { kind: string; payload: string; char_start: number; char_end: number };
+}
+
+/**
+ * Decide the annotation operations for a block-format toggle on the line
+ * span [lineStart, lineEnd). Pure — the caller performs the ops.
+ *
+ * Line-association uses the same overlap rule the renderer uses
+ * (char_start <= lineEnd && char_end >= lineStart), so an annotation
+ * touching any part of the line counts.
+ */
+export function planBlockToggle(
+  lineStart: number,
+  lineEnd: number,
+  kind: string,
+  payload: string,
+  annotations: AnnotationEntry[],
+): BlockTogglePlan {
+  const existing = annotations.find(
+    (a) =>
+      BLOCK_KINDS.has(a.kind) &&
+      a.char_start <= lineEnd &&
+      a.char_end >= lineStart,
+  );
+  if (!existing) {
+    return { create: { kind, payload, char_start: lineStart, char_end: lineEnd } };
+  }
+  const sameTarget =
+    existing.kind === kind &&
+    (kind === "heading"
+      ? headingLevel(existing.payload) === headingLevel(payload)
+      : kind === "list_item"
+        ? listType(existing.payload) === listType(payload)
+        : true);
+  if (sameTarget) {
+    return { deleteAnnotationId: existing.annotation_id };
+  }
+  return {
+    deleteAnnotationId: existing.annotation_id,
+    create: { kind, payload, char_start: lineStart, char_end: lineEnd },
+  };
+}
+
 import { escapeHtml } from "./utils/escape";
 
 // Render-time URL autolinking: URLs are self-describing text, so they are
@@ -78,7 +142,7 @@ export function autolinkEscaped(
   // (& became &amp; etc.), so match against the escaped forms.
   const re = /\b(https?:\/\/)([^\s&<]+(?:&amp;[^\s&<]*)*)/g;
   return escapedHtml.replace(re, (_whole, scheme, rest) => {
-    let url = scheme + rest;
+    const url = scheme + rest;
     let href = url;
     while (/[.,;:!?)]$/.test(href)) href = href.slice(0, -1);
     const shown = url.slice(0, href.length);
@@ -153,14 +217,14 @@ function buildInlineHtml(text: string, marks: StyleMark[], linkOpts?: { mode?: L
 }
 
 // Detect block type from line prefix (Markdown-style markers in the text itself)
-interface LineBlock {
+export interface LineBlock {
   type: "heading" | "list_item" | "blockquote" | "code_block" | null;
   level?: number;
   listType?: "bullet" | "ordered";
   contentStart: number;
 }
 
-function detectLineBlock(line: string): LineBlock {
+export function detectLineBlock(line: string): LineBlock {
   if (line.startsWith("### ")) return { type: "heading", level: 3, contentStart: 4 };
   if (line.startsWith("## ")) return { type: "heading", level: 2, contentStart: 3 };
   if (line.startsWith("# ")) return { type: "heading", level: 1, contentStart: 2 };
@@ -280,7 +344,63 @@ export function buildStyledText(
  * toolbar toggles, rebuild restores, click corrections, undo) must
  * route through this function.
  */
-export function setCaretModel(el: HTMLElement, modelOffset: number): void {
+/**
+ * Model-text offset of a DOM (node, offset) point inside `el`.
+ *
+ * The one true coordinate contract (mirrors the walkers in
+ * CollaborativeEditor's findTextNodeAt/modelTextLength):
+ *   - hidden marker text (`display:none` contenteditable=false spans,
+ *     e.g. "- ", "## ") is MODEL text — counted;
+ *   - visible decoration glyphs (bullets "•", ordered markers) are
+ *     DOM-only — NOT counted;
+ *   - ZWSP (\u200B) characters are DOM-only artifacts — not counted.
+ *
+ * Range.toString() violates this: it includes visible decorations,
+ * inflating offsets by one per list line — captured spans then render
+ * late (underlines starting mid-word) and caret restores drift
+ * forward. Every selection→model conversion must go through here.
+ */
+export function modelOffsetFromPoint(el: HTMLElement, node: Node, rawOffset: number): number {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let count = 0;
+  let cur: Node | null;
+  while ((cur = walker.nextNode())) {
+    const text = cur.textContent ?? "";
+    if (cur === node) {
+      const limit = Math.min(Math.max(rawOffset, 0), text.length);
+      for (let i = 0; i < limit; i++) {
+        if (text.charCodeAt(i) !== 0x200b) count++;
+      }
+      return count;
+    }
+    const parent = cur.parentElement;
+    if (
+      parent &&
+      parent.closest('[contenteditable="false"]') &&
+      el.contains(parent)
+    ) {
+      const hiddenSpan = parent.closest(
+        '[contenteditable="false"]',
+      ) as HTMLElement | null;
+      const isHidden =
+        hiddenSpan?.style?.display === "none" ||
+        parent.style?.display === "none";
+      if (isHidden) count += text.length;
+      continue;
+    }
+    for (let i = 0; i < text.length; i++) {
+      if (text.charCodeAt(i) !== 0x200b) count++;
+    }
+  }
+  return count;
+}
+
+export function setCaretModel(el: HTMLElement, modelOffset: number | null): void {
+  // null = "there was no caret inside the editor" — restoring one
+  // would MOVE the user's caret (historically to offset 0, the
+  // "cursor jumps to the start / disappears" bug). Leave the
+  // selection alone instead.
+  if (modelOffset == null) return;
   const sel = window.getSelection();
   if (!sel) return;
 
@@ -305,17 +425,29 @@ export function setCaretModel(el: HTMLElement, modelOffset: number): void {
       }
       continue;
     }
-    const len = node.textContent?.length ?? 0;
-    if (remaining <= len) {
+    // Editable text: anchor at the raw index whose non-ZWSP prefix
+    // length reaches the target — ZWSPs occupy no model position.
+    const text = node.textContent ?? "";
+    let modelLen = 0;
+    let anchor = -1;
+    for (let i = 0; i < text.length; i++) {
+      if (text.charCodeAt(i) === 0x200b) continue;
+      if (modelLen >= remaining) {
+        anchor = i;
+        break;
+      }
+      modelLen++;
+    }
+    if (anchor >= 0) {
       const range = document.createRange();
-      range.setStart(node, Math.max(0, Math.min(remaining, len)));
+      range.setStart(node, anchor);
       range.collapse(true);
       sel.removeAllRanges();
       sel.addRange(range);
       escapeNonEditable(sel, editorScope);
       return;
     }
-    remaining -= len;
+    remaining -= modelLen;
   }
 
   // Offset at/after end: anchor after the last EDITABLE content,
@@ -368,16 +500,18 @@ function lastEditableDescendant(el: HTMLElement): Node | null {
 }
 
 
-export function getCursorOffset(el: HTMLElement): number {
+/**
+ * Model-space caret offset, or null when the selection is not inside
+ * `el` (focus elsewhere, no caret). Callers must treat null as "do
+ * not restore" — coercing it to 0 relocates the user's caret.
+ */
+export function getCursorOffset(el: HTMLElement): number | null {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) {
-    return 0;
+    return null;
   }
   const range = sel.getRangeAt(0);
-  const preRange = document.createRange();
-  preRange.selectNodeContents(el);
-  preRange.setEnd(range.startContainer, range.startOffset);
-  return preRange.toString().length;
+  return modelOffsetFromPoint(el, range.startContainer, range.startOffset);
 }
 
 export function setCursorOffset(el: HTMLElement, offset: number): void {

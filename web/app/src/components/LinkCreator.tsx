@@ -1,15 +1,16 @@
 import { useState, useMemo, useEffect } from "react";
 import type { CrdtSyncClient, WorkListEntry, CrossServerRefPayload, LinkTypeInfo } from "../api/crdt_sync";
 import { DEFAULT_LINK_TYPES } from "../hooks/useTransclusion";
+import { planEndSetOperations } from "../link-ends";
 
 const LINK_TYPE_DESCRIPTIONS: Record<number, string> = {
-  1: "Annotate a passage or add a scholarly note",
-  2: "Cross-reference, citation, or 'see this'",
-  3: "Mark a contested claim or counter-argument",
-  4: "This passage quotes another source",
-  5: "Related reading path or similar work",
-  6: "External web link",
-  7: "This passage is part of a curated trail",
+  1: "This [remarks on] that passage — your observation, living beside the text",
+  2: "This [cites] that source — supporting or related material, neutrally",
+  3: "This [opposes] those exact words — not the whole work, this passage",
+  4: "This [quotes] that source — the formal citation relationship",
+  5: "These [belong in one conversation] — related treatments, same topic",
+  6: "This [links out] to the web — the familiar one-way escape hatch",
+  7: "This passage [is part of] a curated trail",
 };
 
 export interface LinkCreatorSource {
@@ -28,11 +29,15 @@ interface LinkCreatorProps {
   currentWorkId: number | null;
   clientRef: React.MutableRefObject<CrdtSyncClient | null>;
   onLinkCreated: () => void;
+  /** FR-40 S6: gather multiple passages into one end. Called when the
+   *  user clicks "Gather more passages" — the wizard closes and the
+   *  parent watches for additional text selections. */
+  onGatherPassages?: (destWorkId: number, typeIds: number[]) => void;
   onSelectTextInOtherDoc: () => void;
 }
 
 type Step = "target" | "type" | "extra-ends" | "remote" | "web" | "done";
-type TargetMode = "whole-work" | "other-doc-text" | "same-doc" | "remote" | "web" | null;
+type TargetMode = "whole-work" | "other-doc-text" | "same-doc" | "remote" | "web" | "open" | null;
 
 interface ExtraEnd {
   name: string;
@@ -47,14 +52,18 @@ export function LinkCreator({
   currentWorkId,
   clientRef,
   onLinkCreated,
+  onGatherPassages,
   onSelectTextInOtherDoc,
 }: LinkCreatorProps) {
   const [step, setStep] = useState<Step>("target");
+  const [workSearch, setWorkSearch] = useState("");
   const [targetMode, setTargetMode] = useState<TargetMode>(null);
   const [selectedWorkId, setSelectedWorkId] = useState<number | null>(null);
   const [selectedTypeIds, setSelectedTypeIds] = useState<Set<number>>(new Set());
   const [serverTypes, setServerTypes] = useState<LinkTypeInfo[]>([]);
   const [extraEnds, setExtraEnds] = useState<ExtraEnd[]>([]);
+  // FR-40 S6: the end name currently being gathered into.
+  const [gatherFor, setGatherFor] = useState<string | null>(null);
   const [homeDocument, setHomeDocument] = useState<number | "">("");
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -155,11 +164,19 @@ export function LinkCreator({
       handleClose();
       onSelectTextInOtherDoc();
     } else if (mode === "same-doc") {
-      handleClose();
+      // Close the wizard; the parent shows a hint banner and watches
+      // for the user's next text selection as the link destination.
       onSelectTextInOtherDoc();
+      onClose();
     } else if (mode === "remote") {
       setStep("remote");
     } else if (mode === "web") {
+      // If the selected passage is itself a URL, it is almost
+      // certainly the intended destination — pre-fill it.
+      const selected = source.text.trim();
+      if (/^https?:\/\//.test(selected)) {
+        setWebUrl(selected);
+      }
       setStep("web");
     }
   };
@@ -187,6 +204,56 @@ export function LinkCreator({
     setCreating(true);
     setError(null);
     try {
+      if (targetMode === "same-doc") {
+        // Same-doc link: destination is the same work, destination span
+        // points at the target text (found by excerpt match or 0,0 for
+        // whole-work). For now: whole-work same-doc (the title pick is
+        // a UI affordance; the link targets the whole document).
+        const linkId = await client.linkCreate(
+          source.workId,
+          source.workId,
+          { excerpt: source.text, start: source.start, end: source.end },
+          { excerpt: "", start: 0, end: 0 },
+          homeDocument === "" ? undefined : Number(homeDocument),
+        );
+        if (selectedTypeIds.size > 0) {
+          await client.linkSetTypes(linkId, Array.from(selectedTypeIds));
+        }
+        if (description.trim()) {
+          await client.annotationCreate(
+            source.workId, 0, "link-description",
+            JSON.stringify({ text: description.trim(), link_id: linkId }),
+            source.start, source.end,
+          );
+        }
+        setCreating(false);
+        onLinkCreated();
+        reset();
+        onClose();
+        return;
+      }
+      if (targetMode === "open") {
+        // FR-71: reserve the connection — tethered here, other end
+        // completed later (link_add_end on RightEnd, one or many).
+        const linkId = await client.linkCreateOpen(
+          source.workId,
+          { excerpt: source.text, start: source.start, end: source.end },
+          Array.from(selectedTypeIds),
+          homeDocument === "" ? undefined : Number(homeDocument),
+        );
+        if (description.trim()) {
+          await client.annotationCreate(
+            source.workId, 0, "link-description",
+            JSON.stringify({ text: description.trim(), link_id: linkId }),
+            source.start, source.end,
+          );
+        }
+        setCreating(false);
+        onLinkCreated();
+        reset();
+        onClose();
+        return;
+      }
       if (targetMode === "whole-work" && selectedWorkId !== null) {
         const linkId = await client.linkCreate(
           source.workId,
@@ -198,11 +265,27 @@ export function LinkCreator({
         if (selectedTypeIds.size > 0) {
           await client.linkSetTypes(linkId, Array.from(selectedTypeIds));
         }
-        for (const extra of extraEnds) {
-          await client.linkAddEnd(linkId, extra.name, {
-            workContext: extra.workId,
+        // FR-40 S6: rows sharing an end name GATHER — first row
+        // creates the end, the rest attach to it (end-sets).
+        const ops = planEndSetOperations(
+          extraEnds.map((e) => ({
+            endName: e.name,
+            workContext: e.workId,
             excerpt: "",
-          });
+          })),
+        );
+        for (const op of ops) {
+          if (op.op === "add-end") {
+            await client.linkAddEnd(linkId, op.endName, {
+              workContext: op.span.workContext,
+              excerpt: op.span.excerpt ?? "",
+            });
+          } else {
+            await client.linkEndAddAttachment(linkId, op.endName, {
+              workContext: op.span.workContext,
+              excerpt: op.span.excerpt ?? "",
+            });
+          }
         }
         if (description.trim()) {
           await client.annotationCreate(
@@ -213,6 +296,28 @@ export function LinkCreator({
             source.start,
             source.end,
           );
+          // FR-40 L4 (winfe FELink:Descriptor): the description is
+          // ALSO a named end holding a fresh note work — Gold's
+          // descriptor-end pattern, portable with the link.
+          try {
+            const resp = await client.sendRequest("work_create", {
+              edition: { text: description.trim() },
+            });
+            const r = resp as Record<string, unknown>;
+            const val = (r && typeof r === "object" && "value" in r) ? r.value : resp;
+            const noteWorkId = typeof val === "number"
+              ? val
+              : (val && typeof val === "object" && "work_id" in val) ? (val as Record<string, unknown>).work_id as number : null;
+            if (noteWorkId !== null) {
+              await client.linkAddEnd(linkId, "Descriptor", {
+                workContext: noteWorkId,
+                excerpt: description.trim().slice(0, 120),
+              });
+            }
+          } catch {
+            // The annotation above already carries the description;
+            // the descriptor end is additive and best-effort here.
+          }
         }
         setStep("done");
         setTimeout(() => {
@@ -331,6 +436,23 @@ export function LinkCreator({
       >
         <div className="link-creator-header">
           <h3>Create Link</h3>
+          <a
+            href="https://dgjones.info/xudanu/links-guide.html"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Link types, end-sets, and how connections work — opens in a new tab"
+            style={{
+              marginLeft: "auto",
+              marginRight: 12,
+              fontSize: 12,
+              color: "var(--text-dim, #8b949e)",
+              textDecoration: "none",
+              alignSelf: "center",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {"Learn about links \u2197"}
+          </a>
           <button type="button" className="link-creator-close" onClick={handleClose}>
             {"\u00d7"}
           </button>
@@ -344,19 +466,12 @@ export function LinkCreator({
         {step === "target" && (
           <div className="link-creator-body">
             <div className="link-creator-step-title">What do you want to link this to?</div>
+            <div style={{ fontSize: 12, color: "#8b949e", margin: "4px 0 12px", fontStyle: "italic" }}>
+              A link is a sentence with blanks — the type is the verb, each end fills a blank.
+            </div>
             <div className="link-target-options">
-              <button
-                type="button"
-                className="link-target-option"
-                onClick={() => handleChooseTarget("whole-work")}
-              >
-                <div className="link-target-icon">{"\u2192"}</div>
-                <div className="link-target-text">
-                  <div className="link-target-name">Link to an entire document</div>
-                  <div className="link-target-desc">Pick a document from your library</div>
-                </div>
-              </button>
-              <button
+<div className="link-target-section">In another document</div>
+<button
                 type="button"
                 className="link-target-option"
                 onClick={() => handleChooseTarget("other-doc-text")}
@@ -367,8 +482,20 @@ export function LinkCreator({
                   <div className="link-target-desc">Navigate to another document and select a passage</div>
                 </div>
               </button>
-              {currentWorkId === source.workId && (
-                <button
+<button
+                type="button"
+                className="link-target-option"
+                onClick={() => handleChooseTarget("whole-work")}
+              >
+                <div className="link-target-icon">{"\u2192"}</div>
+                <div className="link-target-text">
+                  <div className="link-target-name">Link to an entire document</div>
+                  <div className="link-target-desc">Pick a document from your library</div>
+                </div>
+              </button>
+{currentWorkId === source.workId && (
+<>
+<button
                   type="button"
                   className="link-target-option"
                   onClick={() => handleChooseTarget("same-doc")}
@@ -379,8 +506,10 @@ export function LinkCreator({
                     <div className="link-target-desc">Select different text in the same document</div>
                   </div>
                 </button>
-              )}
-              <button
+</>
+)}
+<div className="link-target-section">Beyond this server</div>
+<button
                 type="button"
                 className="link-target-option"
                 onClick={() => handleChooseTarget("remote")}
@@ -391,7 +520,7 @@ export function LinkCreator({
                   <div className="link-target-desc">Connect to content on another Xudanu server</div>
                 </div>
               </button>
-              <button
+<button
                 type="button"
                 className="link-target-option"
                 onClick={() => handleChooseTarget("web")}
@@ -413,16 +542,39 @@ export function LinkCreator({
                   <div className="link-target-desc">Auto-fill from clipboard (use Copy Ref on published works)</div>
                 </div>
               </button>
+<div className="link-target-section">Not yet decided</div>
+<button
+                type="button"
+                className="link-target-option"
+                onClick={() => handleChooseTarget("open")}
+              >
+                <div className="link-target-icon">{"○"}</div>
+                <div className="link-target-text">
+                  <div className="link-target-name">Leave the other end open</div>
+                  <div className="link-target-desc">Reserve the connection now — complete it later, to one or many places</div>
+                </div>
+              </button>
             </div>
 
             {targetMode === "whole-work" && (
               <div className="link-work-picker">
                 <div className="link-work-picker-label">Select a document:</div>
+                <input
+                  type="text"
+                  className="link-form-input"
+                  placeholder="Search documents..."
+                  value={workSearch}
+                  onChange={(e) => setWorkSearch(e.target.value)}
+                  style={{ marginBottom: 8, fontSize: 13, padding: "6px 10px" }}
+                />
                 <div className="link-work-list">
                   {otherWorks.length === 0 ? (
                     <div className="link-work-empty">No other documents available</div>
                   ) : (
-                    otherWorks.map((w) => (
+                    otherWorks
+                    .filter((w) => !workSearch || (w.title || "").toLowerCase().includes(workSearch.toLowerCase()))
+                    .sort((a, b) => (a.title || "").localeCompare(b.title || ""))
+                    .map((w) => (
                       <button
                         key={w.work_id}
                         type="button"
@@ -440,12 +592,144 @@ export function LinkCreator({
           </div>
         )}
 
+        {step === "type" && targetMode === "same-doc" && (
+          <div className="link-creator-body">
+            <div className="link-creator-step-title">
+              What kind of connection is this?
+              <span style={{ fontSize: 11, color: "#8b949e", marginLeft: 8 }}>
+                the type is the verb
+              </span>
+              <button
+                type="button"
+                className="link-back-btn"
+                onClick={() => { setStep("target"); setSelectedTypeIds(new Set()); }}
+              >
+                {"\u2190"} back
+              </button>
+            </div>
+            <div className="link-target-preview" style={{ marginBottom: 8 }}>
+              Linking within: <strong>this document</strong>
+            </div>
+            <div className="link-type-grid">
+              {allTypes.map((t) => {
+                const selected = selectedTypeIds.has(t.type_id);
+                return (
+                  <button
+                    key={t.type_id}
+                    type="button"
+                    className={`link-type-card ${selected ? "selected" : ""}`}
+                    style={{ borderColor: selected ? t.color : undefined }}
+                    onClick={() => toggleType(t.type_id)}
+                  >
+                    <div className="link-type-preview-line">
+                      <svg width="60" height="8">
+                        <line
+                          x1="0" y1="4" x2="60" y2="4"
+                          stroke={t.color}
+                          strokeWidth="2"
+                          strokeDasharray={t.lineStyle === "solid" ? undefined : t.lineStyle === "dashed" ? "4,3" : t.lineStyle === "dotted" ? "1,3" : t.lineStyle === "underline" ? "8,3" : "6,2,1,2"}
+                        />
+                      </svg>
+                    </div>
+                    <div className="link-type-card-name" style={{ color: t.color }}>{t.name}</div>
+                    <div className="link-type-card-desc">{typeDesc(t.type_id)}</div>
+                  </button>
+                );
+              })}
+            </div>
+            {selectedTypeIds.size > 0 && (
+              <>
+                <div className="link-form-label" style={{ marginTop: 12 }}>
+                  Description (optional)
+                  <textarea
+                    className="link-form-input"
+                    placeholder="Explain why this link exists"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    rows={2}
+                    style={{ resize: "vertical", fontFamily: "inherit", fontSize: 13 }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="link-create-submit"
+                  style={{ marginTop: 8 }}
+                  disabled={creating}
+                  onClick={handleCreate}
+                >
+                  {creating ? "Creating\u2026" : "Create Same-Document Link"}
+                </button>
+              </>
+            )}
+            {error && <div className="link-creator-error">{error}</div>}
+          </div>
+        )}
+
+        {step === "type" && targetMode === "open" && (
+          <div className="link-creator-body">
+            <div className="link-creator-step-title">
+              What kind of connection is this?
+              <span style={{ fontSize: 11, color: "#8b949e", marginLeft: 8 }}>
+                the type is the verb
+              </span>
+              <button
+                type="button"
+                className="link-back-btn"
+                onClick={() => { setStep("target"); setSelectedTypeIds(new Set()); }}
+              >
+                {"\u2190"} back
+              </button>
+            </div>
+            <div className="link-target-preview" style={{ borderStyle: "dashed" }}>
+              Leaving the other end <strong>open</strong> — you can complete this connection
+              later, to one or many documents.
+            </div>
+            <div className="link-type-grid">
+              {allTypes.map((t) => {
+                const selected = selectedTypeIds.has(t.type_id);
+                return (
+                  <button
+                    key={t.type_id}
+                    type="button"
+                    className={`link-type-card ${selected ? "selected" : ""}`}
+                    style={{ borderColor: selected ? t.color : undefined }}
+                    onClick={() => toggleType(t.type_id)}
+                  >
+                    <div className="link-type-card-name" style={{ color: t.color }}>{t.name}</div>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="link-form-label" style={{ marginTop: 12 }}>
+              Description (optional)
+              <textarea
+                className="link-form-input"
+                placeholder="Why this connection? What are you reserving it for?"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                rows={2}
+                style={{ resize: "vertical", fontFamily: "inherit", fontSize: 13 }}
+              />
+            </div>
+            <button
+              type="button"
+              className="link-create-submit"
+              style={{ marginTop: 8 }}
+              disabled={creating || selectedTypeIds.size === 0}
+              onClick={handleCreate}
+            >
+              {creating ? "Reserving\u2026" : "Reserve Open Connection"}
+            </button>
+            {error && <div className="link-creator-error">{error}</div>}
+          </div>
+        )}
+
         {step === "type" && targetMode === "whole-work" && selectedWorkId !== null && (
           <div className="link-creator-body">
             <div className="link-creator-step-title">
-              Link type
+              What kind of connection is this?
               <span style={{ fontSize: 11, color: "#8b949e", marginLeft: 8 }}>
-                toggle one or more
+                the type is the verb
               </span>
               <button
                 type="button"
@@ -518,16 +802,54 @@ export function LinkCreator({
                   </select>
                 </div>
                 <div style={{ marginTop: 8 }}>
-                  <button
-                    type="button"
-                    className="link-create-submit"
-                    style={{ background: "transparent", border: "1px solid #30363d", color: "#8b949e", width: "100%", marginBottom: extraEnds.length > 0 ? 8 : 0 }}
-                    disabled={creating}
-                    onClick={() => setStep("extra-ends")}
-                  >
-                    + Add another end (multi-ended link)
-                    {extraEnds.length > 0 && ` — ${extraEnds.length} added`}
-                  </button>
+                  {extraEnds.length > 0 ? (
+                    <button
+                      type="button"
+                      className="link-create-submit"
+                      style={{ background: "transparent", border: "1px solid #30363d", color: "#8b949e", width: "100%", marginBottom: 8 }}
+                      disabled={creating}
+                      onClick={() => setStep("extra-ends")}
+                    >
+                      Additional ends — {extraEnds.length} added
+                    </button>
+                  ) : (
+                    <details style={{ marginTop: 4 }}>
+                      <summary style={{ fontSize: 12, color: "#8b949e", cursor: "pointer", padding: "6px 0", userSelect: "none" }}>
+                        {"\u25b8 Advanced: connect three or more places"}
+                      </summary>
+                      <div style={{ fontSize: 12, color: "#8b949e", padding: "4px 0 8px" }}>
+                        Most links have two ends. Add a third only when ONE claim involves
+                        several places — a comparison, not a chain.{" "}
+                        <button
+                          type="button"
+                          style={{ background: "none", border: "none", color: "#58a6ff", cursor: "pointer", fontSize: 12, padding: 0, textDecoration: "underline" }}
+                          onClick={() => setStep("extra-ends")}
+                        >
+                          Add another end {"\u2192"}
+                        </button>
+                      </div>
+                    </details>
+                  )}
+                  <details style={{ marginTop: 4 }}>
+                    <summary style={{ fontSize: 12, color: "#8b949e", cursor: "pointer", padding: "6px 0", userSelect: "none" }}>
+                      {"\u25b8 Gather multiple passages into one end"}
+                    </summary>
+                    <div style={{ fontSize: 12, color: "#8b949e", padding: "4px 0 8px" }}>
+                      Several passages jointly filling ONE blank — three quotes forming one
+                      argument, not three separate links.{" "}
+                      <button
+                        type="button"
+                        style={{ background: "none", border: "none", color: "#58a6ff", cursor: "pointer", fontSize: 12, padding: 0, textDecoration: "underline" }}
+                        onClick={() => {
+                          if (onGatherPassages && selectedWorkId !== null) {
+                            onGatherPassages(selectedWorkId, Array.from(selectedTypeIds));
+                          }
+                        }}
+                      >
+                        Gather passages {"\u2192"}
+                      </button>
+                    </div>
+                  </details>
                 </div>
                 <button
                   type="button"
@@ -556,38 +878,97 @@ export function LinkCreator({
               </button>
             </div>
             <div className="link-form-hint">
-              A multi-ended link is ONE connection between several places — "A, B and C form a
-              comparison." Each extra end is clickable in Connections and joinable from every
-              end's work.
+              One claim, several blanks. This link now connects{" "}
+              <strong>{extraEnds.length + 1} places</strong> — every end is reachable from
+              every other end, and the Connections panel shows the full committee. Use the
+              compare button ({"\u21c4"}) on the row to see all ends side by side.
             </div>
             {extraEnds.length > 0 && (
               <div style={{ margin: "8px 0" }}>
-                {extraEnds.map((e, i) => (
-                  <div
-                    key={i}
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      padding: "4px 8px",
-                      border: "1px solid #30363d",
-                      borderRadius: 4,
-                      marginBottom: 4,
-                      fontSize: 12,
-                    }}
-                  >
-                    <span>
-                      <strong>{e.name}</strong> → {works.find((w) => w.work_id === e.workId)?.title || `0x${e.workId.toString(16)}`}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setExtraEnds((prev) => prev.filter((_, j) => j !== i))}
-                      style={{ background: "none", border: "none", color: "#f85149", cursor: "pointer" }}
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
+                {extraEnds.map((e, i) => {
+                  const memberCount = extraEnds.filter((x) => x.name === e.name).length;
+                  const gathering = gatherFor === e.name;
+                  return (
+                    <div key={i} style={{ marginBottom: 4 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          padding: "4px 8px",
+                          border: "1px solid #30363d",
+                          borderRadius: 4,
+                          fontSize: 12,
+                        }}
+                      >
+                        <span>
+                          <strong>{e.name}</strong>
+                          {memberCount > 1 && (
+                            <em style={{ color: "#7ee787", marginLeft: 6 }}>
+                              {memberCount} passages
+                            </em>
+                          )}{" "}
+                          → {works.find((w) => w.work_id === e.workId)?.title || `0x${e.workId.toString(16)}`}
+                        </span>
+                        <span>
+                          <button
+                            type="button"
+                            title="Gather another passage into this end"
+                            onClick={() => setGatherFor(gathering ? null : e.name)}
+                            style={{ background: "none", border: "none", color: "#7ee787", cursor: "pointer", marginRight: 6 }}
+                          >
+                            {"\uFF0B"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setExtraEnds((prev) => prev.filter((_, j) => j !== i))}
+                            style={{ background: "none", border: "none", color: "#f85149", cursor: "pointer" }}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      </div>
+                      {gathering && (
+                        <div style={{ padding: "4px 8px", borderLeft: "2px solid #7ee787", margin: "2px 0 4px 8px" }}>
+                          <div style={{ fontSize: 11, color: "#8b949e", marginBottom: 4 }}>
+                            Add passages to <strong>{e.name}</strong> — they become ONE gathered end:
+                          </div>
+                          <div className="link-work-list">
+                            {otherWorks
+                              .filter(
+                                (w) =>
+                                  w.work_id !== selectedWorkId &&
+                                  !extraEnds.some((x) => x.name === e.name && x.workId === w.work_id),
+                              )
+                              .map((w) => (
+                                <button
+                                  key={w.work_id}
+                                  type="button"
+                                  className="link-work-item"
+                                  onClick={() =>
+                                    setExtraEnds((prev) => [
+                                      ...prev,
+                                      { name: e.name, workId: w.work_id },
+                                    ])
+                                  }
+                                >
+                                  <span className="link-work-title">{w.title || "Untitled"}</span>
+                                  <span className="link-work-id">{w.work_id.toString(16).padStart(4, "0")}</span>
+                                </button>
+                              ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setGatherFor(null)}
+                            style={{ background: "none", border: "1px solid #30363d", color: "#8b949e", borderRadius: 4, fontSize: 11, marginTop: 4, cursor: "pointer" }}
+                          >
+                            done gathering
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
             <div className="link-work-picker">
@@ -619,7 +1000,7 @@ export function LinkCreator({
               disabled={creating || selectedTypeIds.size === 0}
               onClick={handleCreate}
             >
-              {creating ? "Creating\u2026" : `Create Link (${2 + extraEnds.length} ends)`}
+              {creating ? "Creating\u2026" : `Create Link (${2 + new Set(extraEnds.map((e) => e.name)).size} ends)`}
             </button>
             {error && <div className="link-creator-error">{error}</div>}
           </div>

@@ -26,6 +26,7 @@ interface CompoundBuilderProps {
   onReloadCompound: () => void;
   onFetchSourceText?: (workId: number) => Promise<string | null>;
   onRemoveSpan?: (sourceWorkId: number, charStart: number, charEnd: number) => Promise<boolean>;
+  onPrint?: () => void;
 }
 
 interface SourceDoc {
@@ -64,6 +65,7 @@ export function CompoundBuilder({
   onReloadCompound,
   onRemoveSpan,
   onFetchSourceText,
+  onPrint,
 }: CompoundBuilderProps) {
   void onFetchSourceText;
   const [sources, setSources] = useState<SourceDoc[]>([]);
@@ -340,6 +342,45 @@ export function CompoundBuilder({
 
   const transclusionCount = compoundSpanRanges.length;
 
+  // FR-55 T5: live preview — resolve segments through the server
+  // (compound_resolve_segments) and render with drift/placeholder
+  // badges. Falls back silently when unavailable.
+  const [previewRenders, setPreviewRenders] = useState<Array<{
+    kind: "text" | "drifted" | "placeholder";
+    text: string;
+  }> | null>(null);
+
+  useEffect(() => {
+    if (!client || centerWorkId == null) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const resp = (await client.sendRequest("compound_resolve_segments", {
+          work_id: centerWorkId,
+        })) as Record<string, unknown>;
+        const val =
+          resp && typeof resp === "object" && "value" in resp
+            ? (resp.value as Record<string, unknown>)
+            : resp;
+        const renders = (val as { renders?: Array<Record<string, unknown>> })?.renders;
+        if (!Array.isArray(renders) || cancelled) return;
+        setPreviewRenders(
+          renders.map((r) => {
+            const text = String(r.text ?? "");
+            if (r.kind === "drifted") return { kind: "drifted" as const, text };
+            if (r.kind === "placeholder") return { kind: "placeholder" as const, text };
+            return { kind: "text" as const, text };
+          }),
+        );
+      } catch {
+        setPreviewRenders(null); // older server — builder works without
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, centerWorkId, transclusionCount, onReloadCompound]);
+
   return (
     <div className="cb-dock">
       <div className="cb-header">
@@ -377,8 +418,12 @@ export function CompoundBuilder({
           <div className="cb-source-list">
             {sources.length === 0 && !sourceFilter && (
               <div className="cb-source-empty">
-                No sources yet.
-                <br />Search below to start building.
+                <strong>No sources yet.</strong>
+                <br />
+                Search a document title below, open it in the reader,
+                <br />
+                select a passage, and tap <strong>Include</strong> to
+                quote it here by reference.
               </div>
             )}
             {sources.map((src, i) => {
@@ -402,7 +447,7 @@ export function CompoundBuilder({
             <input
               type="text"
               className="cb-source-search"
-              placeholder="Search titles or text…"
+              placeholder="Search, or pick a document below…"
               value={sourceFilter}
               onFocus={ensureContentIndex}
               onChange={(e) => { setSourceFilter(e.target.value); setSourceHighlight(0); ensureContentIndex(); }}
@@ -413,7 +458,7 @@ export function CompoundBuilder({
                 else if (e.key === "Escape") { setSourceFilter(""); }
               }}
             />
-            {sourceFilter && otherWorks.length > 0 && (
+            {otherWorks.length > 0 && (
               <div className="cb-add-source-results">
                 {otherWorks.slice(0, 20).map((w, idx) => (
                   <div
@@ -429,7 +474,7 @@ export function CompoundBuilder({
                     <span className="cb-source-id">0x{w.work_id.toString(16)}</span>
                   </div>
                 ))}
-                {otherWorks.length > 20 && <div className="cb-add-source-more">+ {otherWorks.length - 20} more — refine search</div>}
+                {otherWorks.length > 20 && <div className="cb-add-source-more">+ {otherWorks.length - 20} more — search to refine</div>}
               </div>
             )}
             {sourceFilter && otherWorks.length === 0 && (
@@ -496,6 +541,36 @@ export function CompoundBuilder({
         <div className="cb-panel-resizer cb-dock-vresizer">
           <span />
         </div>
+        <div className="cb-preview-panel cb-dock-preview">
+          <div className="cb-panel-header">Live preview</div>
+          <div className="cb-panel-sub">
+            Resolved now — <span className="cb-badge-drift">&#x26A0; drifted</span>{" "}
+            <span className="cb-badge-ph">&#x2026; awaiting</span>
+          </div>
+          <div className="cb-preview-text">
+            {previewRenders == null && (
+              <div className="cb-preview-empty">
+                {centerText.slice(0, 400) || "Write or include a passage to begin."}
+              </div>
+            )}
+            {previewRenders?.map((r, i) =>
+              r.kind === "text" ? (
+                <span key={i}>{r.text}</span>
+              ) : r.kind === "drifted" ? (
+                <mark key={i} className="cb-preview-drift" title="Source changed since inclusion">
+                  {r.text}
+                </mark>
+              ) : (
+                <mark key={i} className="cb-preview-ph" title="Source unavailable or span deleted">
+                  {r.text}
+                </mark>
+              ),
+            )}
+          </div>
+        </div>
+        <div className="cb-panel-resizer cb-dock-vresizer">
+          <span />
+        </div>
         <div className="cb-structure-panel cb-dock-structure">
           <div className="cb-panel-header">Quoted passages</div>
           <div className="cb-panel-sub">In document order — click to scroll, × to remove</div>
@@ -545,6 +620,20 @@ export function CompoundBuilder({
           <div className="cb-structure-footer">
             {stats.totalWords} words ({stats.percent}% transcluded) &middot;
             {" "}from {stats.sourceCount} source{stats.sourceCount !== 1 ? "s" : ""}
+            {onPrint && (
+              <button
+                type="button"
+                onClick={onPrint}
+                title="Print / Save as PDF — the assembled document with every quotation cited"
+                style={{
+                  marginLeft: 10, padding: "1px 10px", fontSize: 11,
+                  background: "transparent", color: "inherit",
+                  border: "1px solid rgba(255,255,255,0.25)", borderRadius: 6, cursor: "pointer",
+                }}
+              >
+                {"\u2399"} Print / PDF
+              </button>
+            )}
           </div>
         </div>
       </div>

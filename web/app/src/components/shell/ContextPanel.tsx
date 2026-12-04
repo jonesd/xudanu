@@ -20,12 +20,16 @@ interface ContextPanelProps {
   onExportProvJson?: () => void;
   focusMode: boolean;
   onToggleFocus: () => void;
+  pairedColors?: boolean;
+  onTogglePairedColors?: () => void;
   onDeleteLink?: (linkId: number) => void;
   onRetypeLink?: (linkId: number, typeId: number) => void;
+  onCommentOnLink?: (linkId: number) => void;
   onRemoveTransclusion?: (sourceWorkId: number, charStart: number, charEnd: number) => void;
   pinnedKeys: Set<string>;
   onTogglePin: (key: string, pinned: boolean) => void;
   crossServerBacklinks?: CrossServerBacklinkPayload[];
+  onOpenCourse?: () => void;
 }
 
 export function ContextPanel(props: ContextPanelProps) {
@@ -48,12 +52,14 @@ export function ContextPanel(props: ContextPanelProps) {
         onNavigateToWork={props.onNavigateToWork}
         onDeleteLink={props.onDeleteLink}
         onRetypeLink={props.onRetypeLink}
+        onCommentOnLink={props.onCommentOnLink}
         onRemoveTransclusion={props.onRemoveTransclusion}
         pinnedKeys={props.pinnedKeys}
         onTogglePin={props.onTogglePin}
         crossServerBacklinks={props.crossServerBacklinks}
+        onOpenCourse={props.onOpenCourse}
       />
-      <AttributionSection attributionSpans={props.attributionSpans} attributionLogStatus={props.attributionLogStatus} onOpenFullView={props.onOpenProvenance} onExportReport={props.onExportReport} onExportProvJson={props.onExportProvJson} currentWorkId={props.currentWorkId} documentLength={props.documentLength} />
+      <AttributionSection attributionSpans={props.attributionSpans} attributionLogStatus={props.attributionLogStatus} onOpenFullView={props.onOpenProvenance} onExportReport={props.onExportReport} onExportProvJson={props.onExportProvJson} onOpenWork={props.onNavigateToWork} currentWorkId={props.currentWorkId} documentLength={props.documentLength} pairedColors={props.pairedColors} onTogglePairedColors={props.onTogglePairedColors} />
     </div>
   );
 }

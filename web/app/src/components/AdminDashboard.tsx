@@ -12,11 +12,16 @@ interface AdminDashboardProps {
 interface HealthData {
   status: string;
   server_id: string;
+  dirty_works?: number;
+  dirty_clubs?: number;
+  data_dir_bytes?: number;
+  disk_free_bytes?: number | null;
   network_enabled?: boolean;
   external_links_enabled?: boolean;
   edit_policy?: string;
   operations: number;
   works: number;
+  archived_works?: number;
   clubs: number;
   editions: number;
   links: number;
@@ -74,7 +79,7 @@ function CheckAlert({ condition, message }: { condition: boolean; message: strin
   );
 }
 
-type AdminTab = "overview" | "content" | "policy" | "sessions" | "audit" | "identities";
+type AdminTab = "overview" | "content" | "policy" | "sessions" | "audit" | "identities" | "network" | "license";
 
 export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWork }: AdminDashboardProps) {
   const [health, setHealth] = useState<HealthData | null>(null);
@@ -82,6 +87,77 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
   const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
   const degradedCount = useRef(0);
   const [tab, setTab] = useState<AdminTab>("overview");
+
+  // ── Network (FR-45 P5): trust-but-verify view of other servers ──
+  interface NetServer {
+    key: string; server_id: number; name: string; address: string; port: number | null;
+    trusted: boolean; quarantined: boolean; pinned_key: string | null;
+    first_seen: number | null; last_seen: number | null;
+    successful_resolutions: number; last_success: number | null;
+    last_failure: number | null; consecutive_failures: number; sig_failures: number;
+  }
+  interface NetStatus { network_enabled: boolean; federation_enabled: boolean; trusted_count: number; servers: NetServer[]; }
+  interface ProbeResult { server_key: string; ok: boolean; latency_ms?: number; claimed_health?: Record<string, unknown>; error?: string; }
+  const [netStatus, setNetStatus] = useState<NetStatus | null>(null);
+  const [netMsg, setNetMsg] = useState<string | null>(null);
+  const [probes, setProbes] = useState<Map<string, ProbeResult>>(new Map());
+  const [probeBusy, setProbeBusy] = useState<string | null>(null);
+
+  const loadNetwork = useCallback(async () => {
+    if (!client) return;
+    try {
+      const resp = await client.sendRequest("admin_network_status");
+      const val = (resp as { value?: unknown }).value ?? resp;
+      const inner = (val as { value?: unknown }).value ?? val;
+      setNetStatus(inner as NetStatus);
+      setNetMsg(null);
+    } catch {
+      setNetMsg("Could not load network status (admin sign-in required)");
+    }
+  }, [client]);
+
+  // ── License posture (FR-156): read-only mirror of opt-ins ──
+  interface LicenseEntry {
+    id: string;
+    name: string;
+    license: string;
+    blast_radius: string;
+    terms_url: string;
+    source: "build_feature" | "runtime_config";
+    feature: string | null;
+    state: "enabled" | "available";
+  }
+  interface LicensePosture { entries: LicenseEntry[]; }
+  const [licPosture, setLicPosture] = useState<LicensePosture | null>(null);
+  const [licMsg, setLicMsg] = useState<string | null>(null);
+
+  const loadLicense = useCallback(async () => {
+    if (!client) return;
+    try {
+      const resp = await client.sendRequest("admin_license_posture");
+      const val = (resp as { value?: unknown }).value ?? resp;
+      const inner = (val as { value?: unknown }).value ?? val;
+      setLicPosture(inner as LicensePosture);
+      setLicMsg(null);
+    } catch {
+      setLicMsg("Could not load license posture (admin sign-in required)");
+    }
+  }, [client]);
+
+  const probeServer = useCallback(async (key: string) => {
+    if (!client) return;
+    setProbeBusy(key);
+    try {
+      const resp = await client.sendRequest("admin_server_probe", { server_key: key });
+      const val = (resp as { value?: unknown }).value ?? resp;
+      const inner = (val as { value?: unknown }).value ?? val;
+      setProbes((prev) => new Map(prev).set(key, inner as ProbeResult));
+    } catch (e) {
+      setProbes((prev) => new Map(prev).set(key, { server_key: key, ok: false, error: String(e) }));
+    } finally {
+      setProbeBusy(null);
+    }
+  }, [client]);
 
   // ── Identities (FR-45 P4) ──
   interface ClubRow { be_id: number; name: string | null; display_name: string | null; is_personal: boolean; is_verified: boolean; member_count: number; works_owned: number; is_system: boolean; }
@@ -161,9 +237,86 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
     }
   }, [client]);
 
+  // ── Full chain verification ──
+  // A quick check may WARN; only the full walk (this op — the same
+  // code the verify-security-log CLI runs) may carry a tampering
+  // verdict. Never surface "tampering" from the tail heuristic: a
+  // false accusation in the admin UI is a screenshot waiting for a
+  // forum post.
+  const [verify, setVerify] = useState<{
+    ok: boolean;
+    key_history?: { ok: boolean; keys: number };
+    security?: { ok: boolean; entries: number; checkpoints: number; lines: string[] };
+    attribution?: { ok: boolean; entries: number; checkpoints: number; lines: string[] };
+  } | null>(null);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const runVerify = useCallback(async () => {
+    if (!client) return;
+    setVerifyBusy(true);
+    try {
+      const resp = await client.sendRequest("admin_security_log_verify");
+      const val = (resp as { value?: unknown }).value ?? resp;
+      const inner = (val as { value?: unknown }).value ?? val;
+      setVerify(inner as typeof verify);
+    } catch (e) {
+      setVerify({ ok: false, security: { ok: false, entries: 0, checkpoints: 0, lines: [`request failed: ${e instanceof Error ? e.message : String(e)}`] } });
+    } finally {
+      setVerifyBusy(false);
+    }
+  }, [client]);
+
   // ── Policy (FR-45 P2) ──
   const [policyBusy, setPolicyBusy] = useState<string | null>(null);
   const [policyMsg, setPolicyMsg] = useState<string | null>(null);
+
+  // ── Public-read rate limit (operator knob) ──
+  interface RateLimitInfo {
+    get_limit: number;
+    default_get_limit: number;
+    min_get_limit: number;
+    max_get_limit: number;
+    get_window_secs: number;
+    tracked_ips: number;
+  }
+  const [rateLimit, setRateLimit] = useState<RateLimitInfo | null>(null);
+  const [rateLimitMsg, setRateLimitMsg] = useState<string | null>(null);
+  const [rateLimitInput, setRateLimitInput] = useState("");
+  const [rateLimitBusy, setRateLimitBusy] = useState(false);
+
+  const loadRateLimit = useCallback(async () => {
+    if (!client) return;
+    try {
+      const resp = await client.sendRequest("admin_rate_limit_get");
+      const val = (resp as { value?: unknown }).value ?? resp;
+      const inner = (val as { value?: unknown }).value ?? val;
+      const info = inner as RateLimitInfo;
+      setRateLimit(info);
+      setRateLimitInput(String(info.get_limit));
+      setRateLimitMsg(null);
+    } catch {
+      setRateLimitMsg("Could not load rate limit (admin sign-in required)");
+    }
+  }, [client]);
+
+  const applyRateLimit = useCallback(async (override?: number) => {
+    if (!client) return;
+    const n = override ?? parseInt(rateLimitInput, 10);
+    if (!Number.isFinite(n)) {
+      setRateLimitMsg("Enter a whole number of reads per minute");
+      return;
+    }
+    setRateLimitBusy(true);
+    setRateLimitMsg(null);
+    try {
+      await client.sendRequest("admin_rate_limit_set", { get_limit: n });
+      await loadRateLimit();
+      setRateLimitMsg(`Rate limit set to ${n} reads/min per IP — applied immediately`);
+    } catch (e) {
+      setRateLimitMsg(`Failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setRateLimitBusy(false);
+    }
+  }, [client, rateLimitInput, loadRateLimit]);
 
   const runPolicy = useCallback(async (key: string, action: () => Promise<void>, done: string) => {
     setPolicyBusy(key);
@@ -248,18 +401,47 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
     return () => clearInterval(interval);
   }, [fetchHealth]);
 
-  const checkpointWarning = health ? health.last_checkpoint_ago_secs > 300 : false;
+  // License posture loads when its tab is entered (FR-156).
+  useEffect(() => {
+    if (tab === "license") void loadLicense();
+  }, [tab, loadLicense]);
+
+  // Rate limit loads when the policy tab is entered.
+  useEffect(() => {
+    if (tab === "policy") void loadRateLimit();
+  }, [tab, loadRateLimit]);
+
+  // A stale checkpoint is only a problem when something is unpersisted:
+  // dirty works/clubs exist that a crash would lose. A quiet read-only
+  // server correctly skips zero-dirty checkpoints — "idle", not "stuck".
+  const dirtyCount = (health?.dirty_works ?? 0) + (health?.dirty_clubs ?? 0);
+  const fmtBytes = (n: number | null | undefined): string => {
+    if (n == null) return "—";
+    if (n < 1024) return `${n} B`;
+    const units = ["KB", "MB", "GB", "TB"];
+    let v = n / 1024, i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return `${v.toFixed(v >= 10 ? 0 : 1)} ${units[i]}`;
+  };
+  // Disk-low thresholds: warn < 5 GB or < 10% free; critical < 1 GB.
+  const freeBytes = health?.disk_free_bytes ?? null;
+  const diskLow = freeBytes != null && (freeBytes < 5 * 1024 ** 3 || freeBytes < (health?.data_dir_bytes ?? 0) * 2);
+  const checkpointOverdue = health ? health.last_checkpoint_ago_secs > 300 : false;
+  const checkpointWarning = checkpointOverdue && dirtyCount > 0;
   const statusWarning = health ? health.status !== "ok" : false;
 
   const metrics = [
     { label: "Works", value: health?.works ?? "—" },
     { label: "Links", value: health?.links ?? "—" },
+    { label: "Archived Works", value: health?.archived_works ?? "—" },
     { label: "Editions", value: health?.editions ?? "—" },
     { label: "Clubs", value: health?.clubs ?? "—" },
     { label: "Blobs", value: health?.blobs ?? "—" },
     { label: "Active Sessions", value: health?.sessions ?? "—", warning: (health?.sessions ?? 0) > 40 },
     { label: "Grabbed Works", value: health?.grabbed_works ?? "—" },
     { label: "Operations", value: health?.operations ?? "—" },
+    { label: "Content Size", value: health?.data_dir_bytes != null ? fmtBytes(health.data_dir_bytes) : "—", },
+    { label: "Disk Free", value: freeBytes != null ? fmtBytes(freeBytes) : "—", warning: diskLow },
   ];
 
   return (
@@ -292,7 +474,7 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
       </div>
 
       <div style={{ display: "flex", gap: "4px", padding: "0 20px", background: "#161b22", borderBottom: "1px solid #30363d", flexShrink: 0 }}>
-        {(["overview", "content", "policy", "sessions", "audit", "identities"] as const).map((t) => (
+        {(["overview", "content", "policy", "sessions", "audit", "identities", "network", "license"] as const).map((t) => (
           <button
             key={t}
             type="button"
@@ -310,7 +492,7 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
               marginTop: 6,
             }}
           >
-            {t === "overview" ? "Overview" : t === "content" ? "Content" : t === "policy" ? "Policy" : t === "sessions" ? "Sessions" : t === "audit" ? "Audit" : "Identities"}
+            {t === "overview" ? "Overview" : t === "content" ? "Content" : t === "policy" ? "Policy" : t === "sessions" ? "Sessions" : t === "audit" ? "Audit" : t === "identities" ? "Identities" : t === "network" ? "Network" : "License"}
           </button>
         ))}
       </div>
@@ -330,13 +512,16 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
 
         <div style={{ maxWidth: "960px", margin: "0 auto" }}>
           {checkpointWarning && (
-            <CheckAlert condition={checkpointWarning} message={`Last checkpoint was ${Math.round((health?.last_checkpoint_ago_secs ?? 0) / 60)} minutes ago — checkpoint may be stuck`} />
+            <CheckAlert condition={checkpointWarning} message={`Last checkpoint was ${Math.round((health?.last_checkpoint_ago_secs ?? 0) / 60)} minutes ago with ${dirtyCount} unpersisted change(s) — edits exist only in memory; checkpoint may be stuck`} />
           )}
           {statusWarning && (
             <CheckAlert condition={statusWarning} message={`Server status: ${health?.status} — degraded or error state`} />
           )}
           {(health?.sessions ?? 0) > 40 && (
             <CheckAlert condition={(health?.sessions ?? 0) > 40} message={`High session count: ${health?.sessions} (max recommended: 40)`} />
+          )}
+          {diskLow && (
+            <CheckAlert condition={diskLow} message={`Low disk space: ${fmtBytes(freeBytes)} free — checkpoints and writes will fail when the disk fills; free space or move the data dir`} />
           )}
 
           <h3 style={{ color: "#8b949e", fontSize: "12px", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: "12px", marginTop: "8px" }}>
@@ -363,12 +548,15 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
               <div style={{ fontSize: "11px", color: "#8b949e", marginBottom: "4px" }}>Last Checkpoint</div>
               <span style={{ fontSize: "14px", color: checkpointWarning ? "#f85149" : "#3fb950" }}>
                 {health ? `${health.last_checkpoint_ago_secs}s ago` : "—"}
+                {health && dirtyCount === 0 && checkpointOverdue && (
+                  <span style={{ color: "#8b949e", fontSize: 11 }}> (idle — nothing dirty)</span>
+                )}
               </span>
             </div>
             <div>
               <div style={{ fontSize: "11px", color: "#8b949e", marginBottom: "4px" }}>Total Operations</div>
               <span style={{ fontSize: "14px", color: "#e6edf3" }}>
-                {health?.operations.toLocaleString() ?? "—"}
+                {health?.operations?.toLocaleString() ?? "—"}
               </span>
             </div>
           </div>
@@ -379,8 +567,12 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
           <div style={{ display: "flex", flexDirection: "column", gap: "6px", marginBottom: "32px" }}>
             <HealthCheck label="Server responding" ok={!!health} />
             <HealthCheck label="Status: ok" ok={health?.status === "ok"} />
-            <HealthCheck label="Checkpoint recent (< 5 min)" ok={(health?.last_checkpoint_ago_secs ?? 999) < 300} />
+            <HealthCheck
+              label={dirtyCount > 0 ? `Checkpoint overdue with ${dirtyCount} unpersisted change(s)` : "All changes persisted (checkpoint idle is normal)"}
+              ok={dirtyCount === 0}
+            />
             <HealthCheck label="Sessions under limit (< 40)" ok={(health?.sessions ?? 0) < 40} />
+            <HealthCheck label={`Disk space adequate${freeBytes != null ? ` (${fmtBytes(freeBytes)} free)` : ""}`} ok={!diskLow} />
             <HealthCheck label="Works present" ok={(health?.works ?? 0) > 0} />
             <HealthCheck label="Links present" ok={(health?.links ?? 0) > 0} />
           </div>
@@ -414,6 +606,50 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
                 {policyMsg}
               </div>
             )}
+
+            <div style={{ background: "#161b22", border: "1px solid #21262d", borderRadius: "8px", padding: 16, marginBottom: 14 }}>
+              <div style={{ fontSize: 15, fontWeight: 600, color: "#e6edf3", marginBottom: 4 }}>Public read rate limit</div>
+              <div style={{ fontSize: 12, color: "#8b949e", marginBottom: 12 }}>
+                How many public reads ({rateLimit ? `${rateLimit.get_window_secs}s` : "60s"}) each visitor IP may make{rateLimit ? ` — currently ${rateLimit.get_limit} reads/min${rateLimit.get_limit !== rateLimit.default_get_limit ? " (custom)" : " (default)"}` : ""}.
+                {rateLimit && rateLimit.tracked_ips > 0 && ` ${rateLimit.tracked_ips} IP${rateLimit.tracked_ips === 1 ? "" : "s"} active in the current window.`}
+              </div>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <input
+                  type="number"
+                  min={rateLimit?.min_get_limit ?? 10}
+                  max={rateLimit?.max_get_limit ?? 1000000}
+                  value={rateLimitInput}
+                  onChange={(e) => setRateLimitInput(e.target.value)}
+                  disabled={!isAdmin || rateLimitBusy}
+                  style={{ width: 140, background: "#0d1117", border: "1px solid #30363d", borderRadius: "4px", color: "#e6edf3", padding: "6px 10px", fontSize: 13 }}
+                />
+                <button
+                  type="button"
+                  disabled={!isAdmin || rateLimitBusy}
+                  onClick={() => void applyRateLimit()}
+                  style={{ background: "#21262d", border: "1px solid #30363d", color: "#c9d1d9", borderRadius: "4px", padding: "6px 14px", fontSize: 13, cursor: "pointer" }}
+                >
+                  {rateLimitBusy ? "Applying…" : "Apply"}
+                </button>
+                {rateLimit && (
+                  <button
+                    type="button"
+                    disabled={!isAdmin || rateLimitBusy || rateLimit.get_limit === rateLimit.default_get_limit}
+                    onClick={() => { setRateLimitInput(String(rateLimit.default_get_limit)); void applyRateLimit(rateLimit.default_get_limit); }}
+                    style={{ background: "none", border: "none", color: "#58a6ff", cursor: "pointer", fontSize: 12, textDecoration: "underline", padding: 0 }}
+                  >
+                    Reset to default ({rateLimit.default_get_limit})
+                  </button>
+                )}
+              </div>
+              {rateLimitMsg && (
+                <div style={{ marginTop: 8, fontSize: 12, color: "#58a6ff" }}>{rateLimitMsg}</div>
+              )}
+              <div style={{ marginTop: 10, fontSize: 11, color: "#484f58" }}>
+                Applies immediately · audit-logged · resets at restart to the default or XUDANU_RATE_GET_LIMIT · bounds {rateLimit?.min_get_limit ?? 10}–{rateLimit?.max_get_limit ?? 1000000}.
+                Measured headroom: the read path serves ~2,800 reads/s aggregate, so this per-visitor cap is the deliberate throttle.
+              </div>
+            </div>
 
             <div style={{ background: "#161b22", border: "1px solid #21262d", borderRadius: "8px", padding: 16, marginBottom: 14 }}>
               <div style={{ fontSize: 15, fontWeight: 600, color: "#e6edf3", marginBottom: 4 }}>Edit policy</div>
@@ -532,13 +768,39 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
           <div style={{ maxWidth: 1100, margin: "0 auto" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-                <span style={{ width: 8, height: 8, borderRadius: "50%", background: audit ? (audit.chain_valid ? "#3fb950" : "#f85149") : "#484f58" }} />
-                {audit ? (audit.chain_valid ? "Chain valid (last 200 lines)" : "CHAIN INVALID — tampering suspected") : "Not loaded"}
+                <span style={{ width: 8, height: 8, borderRadius: "50%", background: audit ? (audit.chain_valid ? "#3fb950" : "#d29922") : "#484f58" }} />
+                {audit
+                  ? audit.chain_valid
+                    ? "Quick check OK (recent entries)"
+                    : "Quick check found an inconsistency — run the full verification below (a quick check alone can never prove tampering)"
+                  : "Not loaded"}
               </span>
-              <button type="button" disabled={auditBusy} onClick={() => void loadAudit()} style={{ background: "#21262d", border: "1px solid #30363d", color: "#c9d1d9", borderRadius: "4px", padding: "4px 12px", cursor: "pointer", fontSize: 12 }}>
-                {auditBusy ? "Loading…" : "Load / refresh"}
-              </button>
+              <span style={{ display: "flex", gap: 8 }}>
+                <button type="button" disabled={verifyBusy} onClick={() => void runVerify()} style={{ background: "#21262d", border: "1px solid rgba(63,185,80,0.5)", color: "#3fb950", borderRadius: "4px", padding: "4px 12px", cursor: "pointer", fontSize: 12 }}>
+                  {verifyBusy ? "Verifying…" : "Run full verification"}
+                </button>
+                <button type="button" disabled={auditBusy} onClick={() => void loadAudit()} style={{ background: "#21262d", border: "1px solid #30363d", color: "#c9d1d9", borderRadius: "4px", padding: "4px 12px", cursor: "pointer", fontSize: 12 }}>
+                  {auditBusy ? "Loading…" : "Load / refresh"}
+                </button>
+              </span>
             </div>
+            {verify && (
+              <div style={{ marginBottom: 12, padding: "12px 14px", borderRadius: 6, border: `1px solid ${verify.ok ? "rgba(63,185,80,0.5)" : "rgba(248,81,73,0.5)"}`, background: verify.ok ? "rgba(63,185,80,0.07)" : "rgba(248,81,73,0.07)", fontSize: 13 }}>
+                <div style={{ fontWeight: 600, color: verify.ok ? "#3fb950" : "#f85149", marginBottom: 6 }}>
+                  {verify.ok ? "Verification passed — chains intact" : "VERIFICATION FAILED — this is the authoritative result"}
+                </div>
+                <div style={{ color: "#8b949e", fontSize: 12, lineHeight: 1.6 }}>
+                  {verify.security && `security: ${verify.security.ok ? "OK" : "FAIL"} · ${verify.security.entries} entries · ${verify.security.checkpoints} checkpoints`}
+                  {verify.attribution && ` — attribution: ${verify.attribution.ok ? "OK" : "FAIL"} · ${verify.attribution.entries} entries · ${verify.attribution.checkpoints} checkpoints`}
+                  {verify.key_history && ` — keys: ${verify.key_history.keys}`}
+                </div>
+                {(!verify.ok || verify.security?.lines.length) && (
+                  <div style={{ marginTop: 8, background: "#0d1117", border: "1px solid #21262d", borderRadius: 6, padding: 10, fontFamily: "JetBrains Mono, monospace", fontSize: 10, lineHeight: 1.5, color: "#c9d1d9", whiteSpace: "pre-wrap", wordBreak: "break-all", maxHeight: 180, overflowY: "auto" }}>
+                    {[...(verify.security?.lines ?? []), ...(verify.attribution?.lines ?? [])].join("\n")}
+                  </div>
+                )}
+              </div>
+            )}
             <div style={{ background: "#0d1117", border: "1px solid #21262d", borderRadius: "8px", padding: 14, fontFamily: "JetBrains Mono, monospace", fontSize: 11, lineHeight: 1.6, color: "#c9d1d9", whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
               {audit ? audit.lines.join("\n") || "(empty log)" : "Click Load to read the security log tail (admin only, read-only)."}
             </div>
@@ -576,7 +838,7 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
                         {c.is_verified && <span title="Verified" style={{ fontSize: 11, color: "#3fb950" }}>✓</span>}
                       </div>
                       <div style={{ color: "#8b949e", fontSize: 11, marginTop: 2 }}>
-                        {c.member_count.toLocaleString()} member{c.member_count === 1 ? "" : "s"} · {c.works_owned.toLocaleString()} work{c.works_owned === 1 ? "" : "s"}
+                        {(c.member_count ?? 0).toLocaleString()} member{c.member_count === 1 ? "" : "s"} · {(c.works_owned ?? 0).toLocaleString()} work{c.works_owned === 1 ? "" : "s"}
                         {c.is_personal ? " · personal identity" : ""}
                       </div>
                     </div>
@@ -619,6 +881,154 @@ export function AdminDashboard({ onClose, client, isAdmin, works, onNavigateToWo
               {clubs.length === 0 && (
                 <div style={{ color: "#8b949e", fontSize: 13, padding: 24, textAlign: "center" }}>No identities loaded — click Refresh (admin sign-in required).</div>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === "network" && (
+        <div style={{ flex: 1, overflowY: "auto", padding: "20px" }}>
+          <div style={{ maxWidth: 1000, margin: "0 auto" }}>
+            {netStatus && !netStatus.network_enabled && (
+              <div style={{ padding: "14px 16px", background: "rgba(210,153,34,0.08)", border: "1px solid rgba(210,153,34,0.3)", borderRadius: "8px", color: "#d29922", fontSize: 13, marginBottom: 16 }}>
+                Xudanu network is disabled (single-player). Nothing is being fetched from other servers.{" "}
+                <button type="button" onClick={() => setTab("policy")} style={{ background: "none", border: "none", color: "#58a6ff", cursor: "pointer", fontSize: 13, textDecoration: "underline", padding: 0 }}>
+                  Enable in Policy
+                </button>
+              </div>
+            )}
+            {netMsg && <div style={{ padding: "10px 14px", marginBottom: 12, background: "rgba(248,81,73,0.08)", border: "1px solid rgba(248,81,73,0.3)", borderRadius: "6px", fontSize: 13, color: "#f85149" }}>{netMsg}</div>}
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+              <span style={{ color: "#8b949e", fontSize: 13 }}>
+                {netStatus ? `${netStatus.servers.length} server(s) known · ${netStatus.trusted_count} trusted` : "—"}
+              </span>
+              <button type="button" onClick={() => void loadNetwork()} style={{ background: "#21262d", border: "1px solid #30363d", color: "#c9d1d9", borderRadius: "4px", padding: "4px 12px", cursor: "pointer", fontSize: 12 }}>
+                Refresh
+              </button>
+            </div>
+
+            <div style={{ fontSize: 11, color: "#484f58", marginBottom: 10 }}>
+              Identity is verified cryptographically; legitimacy accumulates through evidence. Remote health is the server&apos;s <em>claim</em> — your counters are ground truth.
+            </div>
+
+            <div style={{ display: "grid", gap: 8 }}>
+              {(netStatus?.servers ?? []).map((sv) => {
+                const probe = probes.get(sv.key);
+                return (
+                  <div key={sv.key} style={{ background: "#161b22", border: "1px solid #21262d", borderRadius: "8px", padding: "12px 14px", opacity: sv.quarantined ? 0.6 : 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <span title={sv.trusted ? "Trusted (admin-pinned)" : "Known — not trusted"} style={{ fontSize: 13 }}>
+                        {sv.quarantined ? "⛔" : sv.trusted ? "🛡️" : "⚪"}
+                      </span>
+                      <span style={{ fontSize: 14, fontWeight: 600, color: "#e6edf3", flex: 1 }}>{sv.name || `Server ${sv.server_id}`}</span>
+                      <code style={{ color: "#8b949e", fontSize: 11 }}>{sv.address}{sv.port ? `:${sv.port}` : ""}</code>
+                      <button
+                        type="button"
+                        disabled={!isAdmin || probeBusy === sv.key}
+                        onClick={() => void probeServer(sv.key)}
+                        title={sv.trusted ? "Fetch this server's claimed health" : "Diagnose: fetch claimed health (look before you trust)"}
+                        style={{ background: "#21262d", border: "1px solid #30363d", color: "#58a6ff", borderRadius: "4px", padding: "3px 10px", fontSize: 12, cursor: "pointer", opacity: isAdmin ? 1 : 0.4 }}
+                      >
+                        {probeBusy === sv.key ? "probing…" : "probe"}
+                      </button>
+                    </div>
+                    <div style={{ color: "#8b949e", fontSize: 11, marginTop: 4, display: "flex", gap: 12, flexWrap: "wrap" }}>
+                      <span title="Successful content resolutions we have verified by hash">{sv.successful_resolutions} verified fetches</span>
+                      {sv.consecutive_failures > 0 && <span style={{ color: "#f85149" }}>{sv.consecutive_failures} consecutive failures</span>}
+                      {sv.sig_failures > 0 && <span style={{ color: "#f85149" }} title="Signature verification failures — possible impersonation">{sv.sig_failures} sig failures</span>}
+                      {sv.last_seen && <span>seen {new Date(sv.last_seen * 1000).toISOString().slice(0, 16).replace("T", " ")}</span>}
+                      {sv.first_seen && <span title="Directory entry age — reputation accrues with time">known since {new Date(sv.first_seen * 1000).toISOString().slice(0, 10)}</span>}
+                    </div>
+                    {probe && (
+                      <div style={{ marginTop: 8, padding: "8px 10px", background: "#0d1117", border: "1px solid #21262d", borderRadius: "6px", fontSize: 11, fontFamily: "JetBrains Mono, monospace", color: probe.ok ? "#c9d1d9" : "#f85149" }}>
+                        {probe.ok ? (
+                          <>
+                            <span style={{ color: "#3fb950" }}>reachable</span> in {probe.latency_ms}ms — claimed:{" "}
+                            works {String((probe.claimed_health as { works?: number } | undefined)?.works ?? "?")},
+                            sessions {String((probe.claimed_health as { sessions?: number } | undefined)?.sessions ?? "?")},
+                            status {String((probe.claimed_health as { status?: string } | undefined)?.status ?? "?")}
+                          </>
+                        ) : (
+                          <>probe failed: {probe.error}</>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {netStatus && netStatus.servers.length === 0 && (
+                <div style={{ color: "#8b949e", fontSize: 13, padding: 24, textAlign: "center" }}>
+                  No servers in the directory. Add servers (Servers tab in the right panel) once the network is enabled.
+                </div>
+              )}
+              {!netStatus && (
+                <div style={{ color: "#8b949e", fontSize: 13, padding: 24, textAlign: "center" }}>Click Refresh (admin sign-in required).</div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === "license" && (
+        <div style={{ flex: 1, overflowY: "auto", padding: "20px" }}>
+          <div style={{ maxWidth: 1000, margin: "0 auto" }}>
+            <h3 style={{ color: "#8b949e", fontSize: "12px", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: "12px" }}>
+              License &amp; Opt-ins
+            </h3>
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+              <span style={{ color: "#8b949e", fontSize: 13 }}>
+                {licPosture
+                  ? `${licPosture.entries.filter((e) => e.state === "enabled").length} opted in · ${licPosture.entries.filter((e) => e.state === "available").length} available, not chosen`
+                  : "—"}
+              </span>
+              <button type="button" onClick={() => void loadLicense()} style={{ background: "#21262d", border: "1px solid #30363d", color: "#c9d1d9", borderRadius: "4px", padding: "4px 12px", cursor: "pointer", fontSize: 12 }}>
+                Refresh
+              </button>
+            </div>
+
+            {licMsg && <div style={{ padding: "10px 14px", marginBottom: 12, background: "rgba(248,81,73,0.08)", border: "1px solid rgba(248,81,73,0.3)", borderRadius: "6px", fontSize: 13, color: "#f85149" }}>{licMsg}</div>}
+
+            <div style={{ fontSize: 11, color: "#484f58", marginBottom: 10 }}>
+              What THIS installation opted into — and what it declined. Absence is information too: an unchosen opt-in is listed as available, not hidden.
+            </div>
+
+            <div style={{ display: "grid", gap: 8 }}>
+              {(licPosture?.entries ?? []).map((e) => (
+                <div key={e.id} style={{ background: "#161b22", border: "1px solid #21262d", borderRadius: "8px", padding: "12px 14px" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <span style={{ fontSize: 14, fontWeight: 600, color: "#e6edf3", flex: 1 }}>{e.name}</span>
+                    <code style={{ color: "#8b949e", fontSize: 11 }}>{e.id}</code>
+                    {e.state === "enabled" ? (
+                      <span title="Opted in: carried by this binary" style={{ fontSize: 11, fontWeight: 600, padding: "2px 10px", borderRadius: "12px", background: "rgba(63,185,80,0.12)", border: "1px solid rgba(63,185,80,0.3)", color: "#3fb950" }}>enabled</span>
+                    ) : (
+                      <span title="Available but not chosen in this build" style={{ fontSize: 11, fontWeight: 600, padding: "2px 10px", borderRadius: "12px", background: "rgba(139,148,158,0.08)", border: "1px solid #30363d", color: "#8b949e" }}>available · not chosen</span>
+                    )}
+                  </div>
+                  <div style={{ color: "#8b949e", fontSize: 11, marginTop: 4 }}>
+                    {e.license} · <a href={e.terms_url} target="_blank" rel="noreferrer" style={{ color: "#58a6ff" }}>terms</a>
+                  </div>
+                  <div style={{ color: "#c9d1d9", fontSize: 12, marginTop: 6 }}>{e.blast_radius}</div>
+                  <div style={{ color: "#484f58", fontSize: 11, marginTop: 6 }}>
+                    {e.source === "build_feature"
+                      ? e.state === "enabled"
+                        ? `Build feature "${e.feature ?? e.id}" — compiled into this binary; removing it takes a rebuild.`
+                        : `Build feature "${e.feature ?? e.id}" — not compiled into this binary.`
+                      : "Runtime config — set (with acknowledgment) in server config."}
+                  </div>
+                </div>
+              ))}
+              {licPosture && licPosture.entries.length === 0 && (
+                <div style={{ color: "#8b949e", fontSize: 13, padding: 24, textAlign: "center" }}>No license opt-ins known to this build.</div>
+              )}
+              {!licPosture && !licMsg && (
+                <div style={{ color: "#8b949e", fontSize: 13, padding: 24, textAlign: "center" }}>Loading…</div>
+              )}
+            </div>
+
+            <div style={{ marginTop: 16, padding: "10px 14px", background: "#0d1117", border: "1px solid #21262d", borderRadius: "6px", fontSize: 11, color: "#8b949e" }}>
+              This panel is a <strong>mirror, not a switch</strong>: it reports the choices this installation already made. Changing an opt-in happens in your build or config — the deliberate act — never from this screen.
             </div>
           </div>
         </div>
