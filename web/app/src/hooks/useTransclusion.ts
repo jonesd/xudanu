@@ -1,7 +1,35 @@
 import { useState, useCallback, useRef } from "react";
 import type { CrdtSyncClient, LinkEntry, TransclusionMarker, WorkListEntry, BacklinkEntry, LinkTypeInfo } from "../api/crdt_sync";
 import { resolveMarkerPositions, localEndSetMembers, refSpan } from "../link-markers";
+import { rebaseMarkers as rebaseMarkersImpl } from "../api/span-sync";
+import type { TextDeltaOp } from "../api/text_buffer";
 import { linkEnds } from "../link-ends";
+import type { HyperRefPayload } from "../api/crdt_sync";
+
+/**
+ * Build a marker's navigation target as ONE structurally-paired unit.
+ * Prefers the server's jump_target view (work + span paired
+ * server-side); falls back to assembling the pair from the given ref —
+ * work_context WITH that same ref's positions, never mixed sources.
+ * All-or-nothing: no work, no complete span -> no target (the caller
+ * falls back to plain work navigation).
+ */
+export function markerTarget(
+  link: LinkEntry,
+  pairedRef: HyperRefPayload | null | undefined,
+): { workId: number; span: { start: number; end: number } } | undefined {
+  const jt = link.jump_target;
+  if (jt && jt.end > jt.start) {
+    return { workId: jt.work_id, span: { start: jt.start, end: jt.end } };
+  }
+  const w = pairedRef?.work_context;
+  const s = pairedRef?.start_position;
+  const e = pairedRef?.end_position;
+  if (w != null && s != null && e != null && e > s) {
+    return { workId: w, span: { start: s, end: e } };
+  }
+  return undefined;
+}
 
 export interface PendingTransclusion {
   sourceWorkId: number;
@@ -47,6 +75,10 @@ export interface TransclusionState {
   loadLinkTypes: (client: CrdtSyncClient) => Promise<void>;
   deleteLink: (client: CrdtSyncClient, linkId: number) => Promise<void>;
   clearOnWorkSwitch: () => void;
+  /** Optimistic rebase of marker spans through a text delta; the
+   * next link refresh confirms. target spans (another work's
+   * coordinates) are untouched. */
+  rebaseMarkers: (ops: TextDeltaOp[]) => void;
 }
 
 const MARKER_COLORS = [
@@ -104,6 +136,10 @@ export function useTransclusion(): TransclusionState {
 
   const clearPending = useCallback(() => {
     setPending(null);
+  }, []);
+
+  const rebaseMarkers = useCallback((ops: TextDeltaOp[]) => {
+    setMarkers((prev) => (prev.length ? rebaseMarkersImpl(prev, ops) : prev));
   }, []);
 
   const placeTransclusion = useCallback(
@@ -239,7 +275,13 @@ export function useTransclusion(): TransclusionState {
                 end: span.end,
                 linkId: link.link_id,
                 direction: isOrigin ? "outgoing" : "incoming",
-                otherWorkId: member.ref.work_context ?? otherWorkId,
+                // Navigation target must pair with sourceSpan coordinates:
+                // the remote ref (span below) belongs to the link's far
+                // end. Overriding with member.ref.work_context produced
+                // "same work + foreign span" pairs — clicking a gathered
+                // member highlighted a meaningless span in the CURRENT
+                // document and triggered the 4s highlight canvas war.
+                otherWorkId,
                 otherWorkTitle: isWebLink ? webTitle : title,
                 color: isWebLink ? "#39d2c0" : gatheredColor,
                 excerpt: (member.ref.excerpt || excerpt).slice(0, 120),
@@ -255,8 +297,7 @@ export function useTransclusion(): TransclusionState {
                       contentHash: member.ref.cross_server_ref.content_hash,
                     }
                   : null,
-                sourceSpanStart: remoteRef?.start_position ?? null,
-                sourceSpanEnd: remoteRef?.end_position ?? null,
+                target: markerTarget(link, remoteRef),
                 endSetIndex: member.index,
                 endSetTotal: member.total,
                 descriptorExcerpt,
@@ -285,8 +326,7 @@ export function useTransclusion(): TransclusionState {
               otherWorkIsArchived: !!otherArchived,
               otherWorkOwner: otherOwner ?? null,
               crossServerRef,
-              sourceSpanStart: remoteRef?.start_position ?? null,
-              sourceSpanEnd: remoteRef?.end_position ?? null,
+              target: markerTarget(link, remoteRef),
                 descriptorExcerpt,
                 totalEnds,
                 endLabel,
@@ -316,8 +356,9 @@ export function useTransclusion(): TransclusionState {
                   otherWorkIsArchived: !!otherArchived,
                   otherWorkOwner: otherOwner ?? null,
                   crossServerRef,
-                  sourceSpanStart: localRef?.start_position ?? null,
-                  sourceSpanEnd: localRef?.end_position ?? null,
+                  // The destination marker's landing target is the
+                  // ORIGIN end's span in this same work — one unit.
+                  target: markerTarget(link, localRef),
                   descriptorExcerpt,
                   totalEnds,
                   endLabel,
@@ -329,7 +370,8 @@ export function useTransclusion(): TransclusionState {
         }
         if (stale()) return;
         setMarkers(newMarkers);
-      } catch {
+      } catch (e) {
+        console.error("[loadLinks] marker build failed:", e);
         if (stale()) return;
         setMarkers([]);
       }
@@ -458,5 +500,6 @@ export function useTransclusion(): TransclusionState {
     loadLinkTypes,
     deleteLink,
     clearOnWorkSwitch,
+    rebaseMarkers,
   };
 }

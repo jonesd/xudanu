@@ -6,6 +6,452 @@ GitHub releases: https://github.com/jonesd/xudanu/releases
 
 ---
 
+## [v1.22.6] — 2026-11-25
+
+### Fixed
+- **Classic: browser back destroyed the reading session (PR #283)** — following a connection opened the far end in column B with no history entry (only pane-A opens pushed one), so the browser's back landed on the entry from *before* the session: one tap wiped the panes to the trail view, a second left the app. On a phone this hits the most habitual gesture there is (edge-swipe, bottom-bar back). Every column open — follow, search result, trail stop, beam-panel end — now pushes an entry carrying a layout snapshot (the stack depths before the open, plus the followed connection); restoring truncates to the snapshot and re-opens the work, so back from a follow closes the far column and keeps the reading view, and forward reopens it with its beam. Cold deep links enrich their entry at boot; reconnects no longer re-open the hash's work into column A; popstate/hashchange double-fires are deduped by a nav key and in-flight async restores are superseded by newer navigations. New `e2e/history.spec.ts` (search-open → follow → back/forward; trail → lesson → follow → back keeps reading, back again shows the trail), suite 14/14; WebKit at phone dimensions: back closes card B, the deck re-focuses card A, forward reopens B — zero console errors.
+
+## [v1.22.5] — 2026-11-25
+
+### Added
+- **Classic mobile reading deck (PR #278)** — the 1972 posture translated for the phone rather than squeezed onto it. Below 720px width (or landscape-phone height) the parallel pages become a scroll-snap card deck: portrait cards 86vw, landscape 58vw, the next card peeking at the edge so the spread's promise stays visible. Following a connection names itself in words — a follow-chip ("reference → Lesson Companion") slides up along the bottom edge while the deck swipes to the far passage — because a beam drawn between off-screen pages cannot be honest. The shelf collapses to a scrollable strip with a persisted ☰ toggle; ghost panes and beams are suppressed below the threshold. Desktop is untouched (everything lives in `@media` queries): classic e2e 12/12 and phone-dimension WebKit walks with zero overflow in both orientations.
+- **Phone pass 2 (PR #279)**, from the deck's first real-device session (the author's iPhone over WiFi against a LAN-served build): the windows posture is desktop-first — its satellites park past a phone's edge, leaving content on the left and a dead stage on the right — so phones now boot into the deck regardless of a stored `windows` preference and the posture toggle hides below the deck threshold; the workspace link compacts onto the header's button row (the reading-room label hides on phones; the connect gate already states the posture); symmetric deck spacers plus `safe center` center a lone card instead of it hugging the left edge with dead paper beside it. The same session gave the reconnect machinery its live-fire proof: screen lock → "connection dropped — reconnecting…" → page restored with its open work — and identified an earlier desktop "underline doesn't register" report as a silently-dead socket on a slept tab, not a code path.
+
+### Fixed
+- **Scroll undulation on touch devices (PR #280)** — transclusion identity boxes and search highlights were drawn as overlays *outside* `.pane-scroll` and re-positioned on every scroll tick to chase the text. Discrete wheel steps hide the one-frame lag; continuous touch scrolling exposes it (first seen live: the yellow search highlight wobbling behind the link line in the gallery's Six Voices). Both layers now live inside the scroller (`position: relative`), laid out in content coordinates and moving with the text natively — the drawing code is unchanged, the same rect-minus-layer-origin formula simply yields content coordinates now. Only the beams still chase a scroll, the one overlay that genuinely lives in viewport space (drawn between columns); resize keeps the full redraw, correctly, since reflow changes content coordinates too. e2e asserts the layer's parent is the scroller and that a box stays within 2px of its words at a real 600px scroll offset (suite 12/12); WebKit at phone dimensions: search highlight dx=0/dy=0 at a genuine 86px offset, Nelson boxes within 0.1px of their line tops at offsets 0/80/135 with box positions tracking the scroll deltas exactly.
+
+## [v1.22.4] — 2026-11-22
+
+### Dependencies (security)
+- **First `cargo audit` pass over the workspace lockfile (PR #273)** — cleared all 5 error-level RustSec advisories every other check was green on: ammonia mutation-XSS via embedded SVG/MathML (RUSTSEC-2026-0533, 4.2.4 → 4.2.5), quick-xml `NsReader` unbounded namespace allocation + quadratic duplicate-attribute scan (RUSTSEC-2026-0195/0194, 0.36.2 → 0.41.0), quinn-udp receive-loop spin after truncated datagram (RUSTSEC-2026-0538, 0.5.15 → 0.5.16), url stack overflow on nested `blob:` URLs (RUSTSEC-2026-0592, 2.5.8 → 2.5.9), tokio `AsyncFd` I/O-safety violation (RUSTSEC-2026-0386, 1.53.1 → 1.53.3).
+- **quick-xml 0.36 → 0.41 port** in the EPUB importer (`src/server/epub.rs`): 0.41 emits entities as separate `Event::GeneralRef` events and `decode()` no longer resolves them — `dc:title` text truncated at the first entity (`Cats &amp; Dogs` → `Cats`). Text + entity refs now accumulate until the element's true End (inline markup tolerated), and `extract_text` resolves refs via `quick_xml::escape::unescape` with the `escape-html` XHTML entity set enabled; unknown entity names pass through verbatim rather than failing an import. Regression tests for both paths.
+- **CI**: new `Cargo audit` job (SHA-pinned `taiki-e/install-action`) gates every PR and push to main on RustSec vulnerabilities — a vulnerable lockfile can no longer ride a green CI. The 17 remaining unmaintained/yanked warnings stay non-failing (tracked; the chacha20 yank needs upstream movement).
+
+### Fixed
+- CLI test helpers (`migration_cli`, `recover_cli`) resolved the server binary through a typo'd runtime env var (`CARGO_BIN_EXTR_`, which cargo never sets) and a repo-root-relative fallback path — broken under `CARGO_TARGET_DIR` redirection (all 7 upgrade tests + recover_cli failed with NotFound before spawning). Now a compile-time `option_env!("CARGO_BIN_EXE_xudanu-server")` that cargo guarantees wherever the target dir lives.
+
+## [v1.22.3] — 2026-11-22
+
+### Security
+- **SSRF hardening of the backlink-notify channel (CodeQL #538, Critical).** `/api/backlink-notify` is unauthenticated and accepts an attacker-chosen origin address; the fetch layer already blocked private ranges post-DNS, but (1) **IPv4-mapped IPv6 literals** (`[::ffff:169.254.169.254]`) parsed as V6 and slipped past every check while the OS routed them to the embedded v4 address — `is_ip_blocked`/`is_ssrf_address` now classify mapped literals as their v4 address, and multicast/reserved/documentation ranges are blocked too; (2) the handler now pre-checks the origin before the `.well-known` fetch (mirroring the cross-server-reference path) with a `SECURITY:ssrf_blocked` audit event, keyed off the per-server `allow_loopback_cross_server` field so the decision is deterministic per deployment; (3) `origin_work_id` is hex-validated like `target_work_id`. Correctly-signed notifies naming loopback or mapped-metadata origins now 403 at the guard. Follow-up audit of all fetch call sites: #271.
+
+### Fixed
+- CodeQL cleanups: transpointing docs page `textContent`→`innerHTML` interpolations escaped (#534); accidentally-tracked `web/app/coverage/` untracked and ignored (#535); unused `activeTitle` imports removed from classic e2e specs (#536/#537).
+
+## [v1.22.2] — 2026-11-14
+
+### Fixed
+- **Classic: dead clicks on connections.** Three silent failure modes in the panes reader, all in `follow()`: (1) every underline in **column C** was mis-wired as column A (`closest("#pane-b") ? "b" : "a"` never yields C), so after two reading-stream hops all third-column underlines silently no-opped — now resolved via a `colOf()` that matches the actual pane container; (2) re-following a connection whose far work was already open re-activated it with zero visual change — now reported ("already open in column B"); (3) every early return and fetch failure was swallowed (`void follow(...)` eating throws) — now each path sets a status line, including fetch errors. Found from a live reader report on production (Room 12 / Lobby); server-side fetch path verified healthy (work_get_edition ~130ms) before the client was suspected.
+
+## [v1.22.1] — 2026-11-13
+
+### Fixed
+- **The Docker image now contains the classic reader.** The frontend stage built only `web/app`; the classic→`web/app/dist/classic` merge lived solely in pre-push.sh's local rsync, which the server-side image build never runs (and vite empties `dist/` on build). Production consequences, all verified: no `/classic/` in the image, an empty `/classic/index.html` on disk, and the classic-first landing silently disabled since v1.18.1 — `index_handler` redirects `/` → `/classic/` only when the static tree carries `classic/index.html`. Verified live after deploy: `/` → 307 `/classic/`, classic populated, WS handshake 101.
+
+### Internal
+- AGENTS.md gains the production deploy runbook (topology, binary+dist swap, classic-in-image rule, verify-as-a-reader checks): CI green ≠ production serving.
+
+## [v1.22.0] — 2026-11-12
+
+### Registered
+- **IANA provisional registration of the `xudanu` URI scheme** completed 2026-11-09 (IANA ticket #1496237). The registry entry is live at <https://www.iana.org/assignments/uri-schemes/prov/xudanu> and points at the shipped specification (<https://dgjones.info/xudanu/uri-scheme.html>). The scheme was already emitted and parsed across the MCP surface and the CLI (`xudanu://work/{id}[?rev=N][#span=s,e]`); the registration makes the name official and citable.
+
+### Fixed
+- **Classic client now performs the CSRF handshake.** The classic reader opened its WebSocket bare, so any server started with `--csrf-token` silently 403'd the upgrade — classic showed only "websocket connect failed". Since the overlay ribbon's click-through lands on classic, the entire FR-79 production flow dead-ended at connect on CSRF-enabled servers. Classic now fetches `/csrf-token` first and appends the token, mirroring the main app's `crdt_sync.ts`. Found by the FR-79 Stage 2 manual walkthrough (a real Chrome, a real click), not by any harness.
+- **`deploy.sh` now refreshes the static dist.** The systemd unit serves `--static-dir dist` from the host, but the deploy script only swapped the binary — the frontend tree never updated. Production `/classic/index.html` was an empty file and `/` served a pre-classic-first workspace. The dist is now extracted from the same build image as the binary, swapped with a timestamped backup.
+
+### Added
+- **Web overlay production flow complete (FR-79 Stage 2).** Extension manifest gains icons (16/32/48/128) and `homepage_url`; the options page's Enable runs `permissions.request` inside the click handler (an MV3 user gesture does not survive the `sendMessage` hop to the service worker) with a `permissions.contains` guard on the worker side; store listing and per-permission audit shipped as `STORE.md` (privacy statement verified against the handler: overlay url + page_text are transient, in-memory only, never persisted or logged); 12/12 extension harness including the options flow; full E2E manual walkthrough passed in a real browser — page → ribbon → classic → connect → far work displays.
+
+### Internal
+- FR-167 tumbler residency design notes (docs only).
+- Attribution epoch test deflake (test-only).
+
+## [v1.21.0] — 2026-10-30
+
+The **opt-ins** release: license posture becomes a first-class, inspectable fact — what this installation chose, and what it declined — alongside the editor, offline-editing, and durability work that landed since v1.20.0.
+
+### License posture (FR-156)
+- **License & Opt-ins tab** on the admin screen: what THIS installation opted into, and what it declined. Both states are always listed — absence of surprise is information too
+- One registry (`src/server/license.rs`), three renderings: `admin_license_posture` endpoint (op `0x0f2c`, admin-gated), the boot log line (`license posture: …`), and `docs/dev/FR-156-admin-license-posture.md`
+- **Mirror, not a switch**: the panel confirms choices; changing an opt-in stays in build/config — the deliberate act. A web regression test pins that no state-changing control ever renders
+- First entry: `heif` — MIT libheif-rs bindings link the LGPL-3.0-or-later libheif C library; state computed by `cfg!` so each build reports its own posture
+- Corrected the stale GPL story in `Cargo.toml`: `epub-parser` is MIT and standard in the server feature; the historical `epub-2.x` GPL path is long gone
+- Fixed: the dashboard crashed to a blank screen when `/health` or `admin_clubs_list` omitted a field (unguarded `toLocaleString` on wire data)
+
+### Editor (FR-150)
+- Lexical authoring surface merged **behind a sticky flag** (`?editor=lexical`); classic remains the default until the flag flips
+- One-in-flight delta queue: concurrent `work_revise_delta` raced on the server and produced mirrored text (the iOS bug)
+- Caret-preserving rebuilds (only on genuine text change) + echo guard — no more caret jumps between paragraphs
+- Rich text: `#`/`##`/`###` heading shortcuts with round-trip-safe markers; format-bar ops render through server annotations
+
+### Offline editing
+- Type without a server connection; edits persist to IndexedDB and replay on reconnect
+- Optimistic overlay rebase; offline annotation replay no longer drops ops on transient errors
+- `crdt_sync` decomposed (EditSyncEngine + protocol + position-transform)
+
+### Durability & data plane (FR-154)
+- Checkpoint bookkeeping self-heals; checkpoint health visible in `/health`
+- Annotations no longer lost on work switch; per-work data loads on the work-OPENED event
+- Federation: blob and transclusion data plane respects `read_club` (#224)
+- Work list pagination: no more silent 1,000-work truncation
+
+### Engine (FR-148)
+- Verified document viewer: fetch → wasm blake3 gate → render; tampered/unverifiable content fails closed, never renders as text
+- Engine measurement harness with CI-asserted budgets (blake3 600MB/s, unframe 3.4GB/s, 200-span materialize 0.58ms)
+
+### Mobile
+- Doc header collapses on scroll; panes get a draggable divider (touch + mouse); selection/format toolbars and welcome page tailored for phone screens
+
+### Dependencies & docs
+- zip 2→9 (dev), rustls 0.23.46, rustls-webpki 0.103.16, webpki-roots 1.0.11 (#225); vite 8.3.5, vitest 4.1.12 + undici 7.30.1 — Dependabot alerts closed
+- Essays: 001 — dark-line coverage forensics on the PBFT core (#226); FR-152 recovery guide, FR-153 id-formatting convention
+
+---
+
+## [v1.20.0] — 2026-10-20
+
+The **verified network** release: cross-server exchanges are now authenticated end to end, the federation test bed runs a genesis-pinned BFT mesh, network search is bloom-routed and signature-verified, and the engine compiles for the browser (wasm) — the foundation of the mobile track.
+
+**⚠ Upgrade note:** backlink notifications are now **required to be signed** (Ed25519, key-bound to the origin's published `.well-known`). Mixed-version pairs — an old sender to a new receiver — will be rejected with 401. Upgrade linked servers together.
+
+### Cross-server trust
+- Signed backlink notifications: body signature + `.well-known` key binding; unsigned/foreign-key sends rejected (401/403)
+- Trust ladder for search + backlinks: add-time directory **pin** anchors everything; fetched keys must match the pin or hash to the recorded identity; signed `.well-known` documents (tamper-evident routing filters); stripped-signature detection (signing peers returning unsigned results are rejected, never silently downgraded)
+- Directory pins are the routing endpoints again (public_address is identity, not transport — fixes `host:port:port` URLs); `split_host_port` tolerates repeated ports + IPv6
+- PBFT equivocation detection: conflicting signed votes recorded, voter suspended (CRDT-safe), security event journaled
+- Bounded backlink storage (200/work, 10k total) — forged-notify floods can no longer grow the corpus
+- Genesis-pinned docker test bed: 4-node BFT mesh forms (pool=4, quorum=3), survives restarts; single-node.yml for content-plane joins
+
+### Network search (FR-91a, delta on FR-41 S1)
+- Bloom-routed fan-out: peers publish 4096-bit filters; no-match peers are not queried (1h cache); density-anomaly + audit-sampling defenses against lying filters
+- Signed, freshness-bound search responses (replay/cross-query/forgery rejected); legacy peers degrade to annotated `verified:false`
+- Tumblers in remote results (linkable from search)
+
+### Runtime honesty + liveness
+- `/health` federation section: per-peer connection state, governance liveness (view/sequence/sealed), notify counters
+- Rate-limited connections die with a parseable `rate_limited` error frame (was: silent empty-frame kill)
+- Blackholed receivers surface as reachability errors, not "HTTP 0"; notify outcomes survive sender restart (restore round-trips)
+- Fix: WS request ids wrap at u16 (long sessions no longer self-destruct into protocol violations); security-log checkpointing tolerates legacy seedless deployments
+
+### Wasm engine (FR-88/148a)
+- `engine` feature seam: chunk store, storage traits, and the enfilade core compile for wasm32; browser tests prove bit-identical blake3/framing with native
+- npm `build:engine` (wasm-pack); `engine-wasm-loader` (browser + Node)
+
+### Tooling & docs
+- `deploy.sh` rewritten for the real systemd topology (host binary swap, live-data backup, rollback hint)
+- New docs: join-the-network (public operator guide, live at dgjones.info), FR-91a/148/149/150/151 cards, always-on mobile exploration (crum wake protocol)
+
+## [v1.19.0] — 2026-10-15
+
+The **attribution** release: per-passage authorship identification, detection, and audit — the infrastructure for accountable machine reasoning.
+
+### Added
+- **Agent reasoning chains** (FR-58 extension): `create_reasoning_path` and `create_evidence_set` MCP tools — agents produce structural reasoning objects (ordered paths through sources, unordered evidence collections), each span carrying its own provenance
+- **Stylometric analysis**: probabilistic AI-content detection — burstiness, vocabulary fingerprint, paragraph uniformity — pure statistics, no ML dependency. Returns likelihood score + explainable matched terms.
+- **Self-declaration**: MCP tools accept optional `declared_author_type` and `declared_model` — the submitter's explicit claim, recorded alongside the interface-inferred type. Mismatches are flagged, not blocked.
+- **Paste-match detection** (FR-58 extension): `paste_match_check` wire op — detects when text matches existing docuverse content across authorship boundaries. NFD paste (macOS) matches NFC source (FR-90 bridging).
+- **NFC normalisation** (FR-90): all text entering the model is Unicode NFC — the same visible text always produces the same BLAKE3 hash, regardless of platform. Deployed ASCII corpus unaffected (zero crums changed).
+- **Comprehensive document audit**: `verify_work` MCP tool now returns provenance signatures + declaration + stylometric analysis + paste-match results + transclusion status in a single call
+- **Op-code collision protection**: tests enforce globally unique wire op codes and correct allocation sequence (prevents protocol regressions)
+- **FR-91 distributed docuverse spec** + FR-91-P2 design brief (BeBe protocol, promise layer, Miller lineage)
+- **AI attribution robustness analysis** (docs/dev/ai-attribution-robustness.md)
+
+### Fixed
+- NFC × paste-match bridging: NFD paste from macOS now matches NFC-normalised stored content (both are normalised before comparison)
+
+## [v1.17.3] — 2026-10-06
+
+The **durability** release: four data-loss mechanisms fixed, and the
+test instruments that enforce the fix forever (FR-142).
+
+### Fixed
+- **WAL torn-tail poisoning**: a crash mid-append left a partial
+  line and every later append landed behind it, unreachable — the
+  next crash silently discarded everything written since. `WalLog::
+  open` now sanitizes to the last valid entry boundary before
+  appending. Found by the new chaos harness on its first run.
+- **WAL coverage gaps**: `trail_publish`, `work_license_set`,
+  `work_kind_set` were checkpoint-only; `trail_rename` was WAL'd but
+  never replayed. All four now appended, replayed, crash-tested.
+- **Checkpoint no longer destroys recovery material**: the WAL
+  rotates (`wal.log.1..3`) instead of truncating to zero; rotated
+  manifests are archived (`archive/manifests/`) instead of deleted.
+- **Binary skew guard**: every manifest carries a writer
+  fingerprint (git hash + profile + dirty via new `build.rs`);
+  restore refuses data written by a different build unless
+  `XUDANU_ALLOW_FOREIGN_WRITER=1`.
+- **Trails sidecar restore is a merge** — resurrects trails lost
+  from WAL and manifest, never drops manifest trails (the old
+  replace-if-bigger heuristic could wipe newer trails).
+- Content-index timing test is build-aware (no more debug-build
+  flakes under parallel load).
+
+### Added
+- `tests/durability.rs` — 20 deterministic crash tests; three
+  failure scenarios per op class plus sidecar-rescue and
+  writer-gate tests. **A failure there is a data-loss bug by
+  definition.**
+- `tests/durability_chaos.rs` — seeded, model-checked chaos harness
+  (14 op classes × crash/checkpoint/torn-tail/corrupt-byte).
+- `docs/dev/persistence-map.md` — every data kind: saved, loaded,
+  recovered, failure modes; recovery-manager design.
+- `docs/dev/FR-142-storage-durability.md` — the contract and the
+  test-driven iteration record.
+
+---
+
+## [v1.17.2] — 2026-10-06
+
+The **agents can actually connect** release: MCP over TLS, model
+guidance in the handshake, observability for operators — plus TCo as
+the default license and a batch of UX fixes.
+
+### Added
+- **MCP over `wss://`** (#204): the MCP client previously could not
+  reach any TLS-hosted server. TLS with webpki-root validation,
+  scheme-aware CSRF fetching, and an Origin header derived from the
+  target host (satisfying `--allowed-origin` gates).
+- **MCP instructions** (#208): the initialize handshake now carries
+  the house method for agents — search → read (transclusions
+  resolve) → quote via `read_span` with revision pinning → confirm
+  with `verify_work` → cite `xudanu://` refs — plus the
+  untrusted-corpus warning.
+- **MCP observability** (#209): `xudanu-mcp/<version>` User-Agent,
+  one aggregate WebSocket-connect log line, and an "agents welcome"
+  startup splash naming the on-ramp.
+- **Docs**: the [MCP Guide](https://dgjones.info/xudanu/mcp-guide.html)
+  (client setup for Claude Desktop / Cursor, tool catalog, trust
+  model) and [the pattern-language page](https://dgjones.info/xudanu/pattern-language.html)
+  mapping Maggie Appleton's eleven Xanadu patterns to live
+  implementations (#203, #207).
+
+### Changed
+- **Transcopyright is the default license** (#202): new works are
+  created as TCo — the posture the Xanadu design intended for a
+  transclusion-native medium. Opt out per work at any time; all five
+  licenses unchanged. FR-24 decision record updated (#200).
+
+### Fixed
+- **Web-link pre-fill** (#206): selecting a URL and choosing "Link to
+  a website" now pre-fills the URL field instead of forcing a retype.
+- **Login autofill** (#205): the identity field no longer advertises
+  `autoComplete="username"`, so browsers stop pre-filling stale club
+  names from previous server lifetimes.
+- **Friendlier AI-disabled message** (#210): users clicking Suggest
+  Connections without an LLM configured now get a plain-language
+  note instead of raw env-var instructions.
+
+---
+
+## [v1.17.1] — 2026-10-05
+
+The reliability-and-provenance patch: an intermittent checkpoint
+failure under lazy restore is fixed at the root, the new-user
+walkthrough auto-serves the full UI from release binaries, and the
+demo texts are back on solid provenance ground.
+
+### Fixed
+- **Lazy-restore checkpoint race** (#197): under
+  `XUDANU_LAZY_RESTORE=1`, the background verification thread's
+  `ChunkStore::open` ran `cleanup_tmp_files`, reaping in-flight
+  `.tmp` chunk files of a concurrent checkpoint — the rename then
+  failed with ENOENT (the intermittent
+  `network_toggle_default_off_admin_gated_persists` CI failure, and
+  a real boot-time autosave hazard). Tmp cleanup is now age-gated
+  to a 60s grace window; in-flight files are never touched.
+- **New-user walkthrough** (from v1.17.0 hotfix): plain `run` now
+  auto-detects and serves the built `dist/` beside the binary
+  instead of the spartan embedded page; edit policy persists across
+  restarts; a warning fires when serving the degraded UI.
+
+### Changed
+- **Demo provenance** (#198): the 90-second walkthrough, quickstart,
+  and video script now use our own example sentences (forged
+  titanium vs sintered steel) in place of the pair copied from the
+  Xanadu demo literature, with lineage notes crediting *The Open
+  Society and Its Media* §16.10; the WidgetPerfect saga seed cites
+  its source explicitly.
+
+---
+
+## [v1.17.0] — 2026-10-03
+
+The **agents welcome** release: the docuverse becomes an MCP tool
+source, provenance survives crashes, and FR-80 detectors fire the
+way Gold intended.
+
+### FR-141 — Docuverse MCP server (all four phases)
+- New `xudanu-mcp` binary: MCP (Model Context Protocol) server over
+  stdio JSON-RPC. Agents read, quote, link, and watch the docuverse
+  with every action signed as LLM-authored (`AuthorType::Llm` +
+  model identity).
+- Phase 1 read tools: `search_works`, `read_work` (transclusion-
+  resolved), `read_span` (revision-pinned, BLAKE3-hashed),
+  `find_backlinks`, `who_transcluded`, `get_prov` (W3C PROV-JSON),
+  `get_version_info`. Span references use a new canonical scheme:
+  `xudanu://work/<id>?rev=<n>#span=<s>,<e>`.
+- Phase 2 mutation tools behind `--enable-agent-writes`:
+  `create_work`, `transclude` (quotation as a live window onto its
+  source — hash-pinned, drift-detected), `create_link` (typed),
+  `revise`, `compare_versions` (provenance-labeled hunks).
+- Phase 3 detectors: `watch_work` / `detector_events` /
+  `detector_ack` / `unwatch_work` — the WidgetPerfect loop with
+  agents as the watchers.
+- Phase 4 verification kit: `verify_work` tool and standalone
+  `xudanu-verify` binary — chunk store, chained security +
+  attribution logs, key rotation chain, per-work provenance
+  signatures and transclusion drift (live / drifted / pinned
+  fallback), both legacy and root-chunk storage formats; exit-code
+  contract for CI.
+- Live-server transport: `xudanu-mcp --server ws://host:port`
+  talks to a RUNNING xudanu server (v2 JSON WebSocket with CSRF +
+  origin handling); data-dir mode opens a restored store directly.
+  Verified against a production-configured server.
+
+### Durability — provenance survives the crash window
+- WAL `work_create` entries now carry the full edition snapshot
+  (entries, element structure, span provenance) instead of text
+  only; crash-before-checkpoint no longer loses provenance or
+  transclusion elements. Legacy text-only entries still replay.
+- `xudanu-mcp` flushes a checkpoint at stdin EOF so agent writes
+  are never left WAL-only after a quick session.
+
+### FR-80 fixes (found via FR-141 testing)
+- Link detectors now fire on link **creation**, not only on
+  `link_set_types` — the `HyperLink::make` path previously
+  bypassed the hook entirely.
+- `fire_link` resolves the acting work from the link's origin
+  (LeftEnd) instead of HashMap iteration order — the self-watch
+  suppression was nondeterministic for two-ended links.
+
+### Deep-dive fixes from the Gold comparison
+- `work_delete_admin` now removes deleted works' link ids from
+  every affected work's link set (was keyed by link id in a
+  work-keyed map — stale entries lingered).
+- Transclusion depth limit is fail-visible: chains past
+  `INLINE_MAX_DEPTH` render a `…[transclusion depth limit]…` marker
+  instead of silent truncation; the dead `MAX_TRANSCLUSION_DEPTH`
+  constant is removed and the limit is empirically stack-safe
+  (256 with ~40% headroom; the old 1000 overflowed before firing).
+- Links surface as `"link"` instead of `"unknown"` in transcluder
+  queries.
+- Drift verification checks the pinned-revision original for
+  relocation heal, not the current-range excerpt.
+
+### Docs
+- `docs/FR-141-docuverse-mcp-server.md` — full design record.
+- `docs/demo-bidirectional-links.md` — the 90-second wow demo
+  (one command, seeded Links Course, browser).
+- AGENTS.md corrected: depth-guard semantics documented accurately.
+
+### Tests
+- 3,729 lib tests green (was 3,725 with 3 stale WAL-count failures
+  — updated to the post-b498c9d4 durability contract), 327
+  integration, 32 MCP unit + 2 live-server MCP integration.
+
+---
+
+## [v1.16.0] — 2026-10-01
+
+The **working-together** release: split-document authoring,
+argument structure, and the LLM reader-critic — three views of the
+same idea that documents answer each other.
+
+### FR-86 — LLM reader-critic (end to end)
+- Server: `llm_propose_connections` (0x0f2a) reads the work, its
+  connected works, existing link summaries, and the library
+  catalog (context strategy C — the experiments' winner), then
+  returns typed proposals. No links created — the human decides.
+- Client: "✨ Suggest connections" in the Links panel (75s
+  timeout — the model reads for up to a minute); proposal cards
+  with type badge, far-end work, excerpt, reasoning; dashed
+  borders and "not yet links" keep proposals visually distinct
+  from real links; Confirm = ordinary `link_create` with types in
+  one round trip, excerpt re-anchored against live text first
+  (misanchoring refused loudly); unmatched far-end titles disable
+  confirm
+- Prompt engineering findings: few-shot example with filled
+  `far_end_title` is the single biggest fix; explicit cross-work
+  instruction second. 1.5B model with good prompts outperforms 8B
+  with bad prompts. Best laptop model: mistral-nemo (6.7GB) —
+  produced the first cross-work Disagreement with cited evidence
+- 18 new frontend tests (llm-proposals.ts pure module); 2 server
+  tests (context loading)
+
+### FR-85 Phase 3a — exact argument chains
+- `responds_to` link property: `link_set_responds_to` (0x0f2b) —
+  a rebuttal names the disagreement it answers; persisted on
+  LinkEntry + LinkSnapshot (serde-defaulted, old checkpoints
+  restore unchanged); dangling targets rejected
+- Client chain computation prefers the exact property; the
+  type+direction+origin heuristic remains only for legacy links
+- "↩ respond" affordance on awaiting-response chains: creates the
+  response link from the current work (active selection rides as
+  the excerpt)
+- Phase 3b (Guides) remains
+
+### Federation "regression" — root-caused, was a test bug
+- New trace-capture harness in the integration tests: federation
+  dial/handshake/endorsement exchange was invisible (no tracing
+  subscriber in the test binary) — now captured and dumped on
+  failure
+- The capture showed the protocol working as designed: closed
+  mode with empty `pinned_members` can never converge (a fresh
+  peer's self-endorsement isn't from a known member; the first
+  endorsement would need a member that doesn't exist yet). Fixed
+  by pinning each server as the other's genesis member, as FR-75's
+  genesis-pinning design intends. Test converges instantly and is
+  un-#[ignore]]d after months
+
+### Internal
+- Fixed `llm_propose_connections` dispatch arity error hidden by
+  `server` feature gating (plain `cargo check` skips src/server/* —
+  use `cargo check --features server`)
+- `linkCreate` client method accepts link types (wire supported
+  them; the method didn't)
+- 3,691 lib tests green in BOTH eager and lazy restore modes;
+  325 integration; 969 frontend
+
+---
+
+## [v1.15.0] — 2026-09-30
+
+The **don't-wait** release: migration auto-migrate, lazy restore
+(opt-in), overlay Stage 2, and the abstract rung.
+
+### FR-82 — data migration
+- Auto-migrate at startup: backup → migrate → verify → stamp, with
+  rollback on failure; MIGRATION.lock (PID-keyed, stale-steal)
+  prevents concurrent races; `--no-auto-migrate` /
+  `XUDANU_NO_AUTO_MIGRATE=1` opt-out
+- Multi-revision step chains (MigrationStep registry +
+  apply_steps_with walker); VERSION sidecar stamps format history
+- 38 tests; both suites green in eager AND lazy modes
+
+### FR-83 — lazy restore (opt-in)
+- Metadata-only Works at boot; 74s → 2.82s (release, 499-work
+  corpus). Thaw via the lossless chunk path; debug_assert choke
+  point + full suite under `XUDANU_LAZY_RESTORE=1` enforces the
+  gates mechanically; quarantine-on-thaw preserves the eager-mode
+  corruption contract; post-bind background verification surfaces
+  in /health
+
+### FR-79 — overlay Stage 2
+- POST /api/overlay/marks (public, rate-limited 60/min/IP, CORS,
+  ETag + max-age=30, 2MB cap); overlay_anchor resolver (contiguous
+  → space-joined → collapsed passes, whitespace/case tolerant)
+- MV3 browser extension (web/extension/): highlight tint + margin
+  ribbons, hover tooltip, click-through to `?work=0x…#C…`;
+  Playwright harness green on three fixture pages
+
+### Also
+- Abstract rung: one-line previews in library listings (semantic
+  zoom)
+- CI integration job + lazy lib suite (first time integration
+  tests ran in CI — surfaced the federation test gap and an SSRF
+  test's parallel-unsafe precondition)
+
 ## [v1.13.0] — 2026-09-12
 
 The **tumbler** release: hierarchical universal addresses become

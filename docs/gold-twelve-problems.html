@@ -48,6 +48,7 @@ td{padding:10px 14px;border-bottom:1px solid #21262d;vertical-align:top}
 </style>
 </head>
 <body>
+<div style="background:#161b22;border-bottom:1px solid #30363d;color:#8b949e;font-size:13px;padding:6px 16px;text-align:center">An independent interpretation of the released Udanax Gold source &middot; not Project Xanadu documentation &middot; <a href="provenance.html" style="color:#58a6ff;text-decoration:none">about this documentation</a></div>
 <div class="content-wrap">
 
 <h1>The Twelve Problems</h1>
@@ -265,6 +266,16 @@ purely positional — no span/revision ambiguity). Between-allocation
 <code>region_insert_between</code>. And every work's address carries
 its creating server's cryptographic identity, so addresses survive
 replication: a replica answers for the origin's address.</p>
+
+<div class="note"><strong>A note on scheme names.</strong>
+The IANA-registered citation scheme is
+<code>xudanu://</code> — the work-id form
+<code>xudanu://work/42?rev=3#span=10,150</code>, specified at
+<a href="uri-scheme.html">the xudanu URI scheme page</a>.
+<code>xan://</code> above is the internal tumbler-navigation
+layer: the machinery carrying server identity, positional
+paths, and replication semantics that sits beneath the
+registered scheme.</div>
 
 <div class="summary-box">
 <div class="sb-label">Summary</div>

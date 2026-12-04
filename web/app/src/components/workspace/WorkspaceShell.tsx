@@ -1,14 +1,94 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { storageGet, storageSet, storageRemove, storageClear } from "../../safe-storage";
+
+// Trim a long reference for display (head…tail); the full value is
+// one click away on the clipboard.
+function trimReference(s: string, head = 20, tail = 8): string {
+  return s.length <= head + tail + 1 ? s : `${s.slice(0, head)}…${s.slice(-tail)}`;
+}
+
+// Custom link type colors: mirrors CollaborativeEditor's palette so
+// custom types (Gathers, Requirement, etc.) get consistent coloring.
+const WS_LINK_TYPE_STYLES: Record<number, string> = {
+  1: "#58a6ff", 2: "#3fb950", 3: "#f85149", 4: "#a371f7", 5: "#d29922", 6: "#39d2c0", 8: "#f0883e",
+};
+const WS_CUSTOM_PALETTE = ["#f0883e", "#ff7b72", "#79c0ff", "#d2a8ff", "#7ee787", "#56d4dd", "#ffa657", "#ff9bce"];
+
 import type { ReactNode } from "react";
 import { useCrdtSync } from "../../hooks/useCrdtSync";
 import { useWorkStore } from "../../store/work-store";
 import { useTransclusion, DEFAULT_LINK_TYPES } from "../../hooks/useTransclusion";
+// FR-84 split authoring: N panes + the two-ended connection bar.
+import { WorkPane, type WorkPaneSelection } from "../WorkPane";
+import {
+  addPane,
+  removePane,
+  setPaneScroll,
+  setPaneHeld,
+  heldEnds,
+  type PaneState,
+} from "../../pane-registry";
+import { canConnect, buildLinkRefs, chipExcerpt, type PaneEnd } from "../../split-authoring";
+// FR-85 argument structure: dispute status, chains, best-against sorting.
+import {
+  disputeStatus as computeDisputeStatus,
+  sortChainsBestFirst,
+  linkWeight as chainLinkWeight,
+  isUncontested,
+} from "../../argument-structure";
+// FR-85 Phase 3b: the argument map — derived view over the link graph.
+import { ArgumentMap } from "../ArgumentMap";
+import type { MapNode } from "../../argument-map";
+// FR-86 LLM reader-critic: proposal cards, far-end resolution,
+// confirm-time re-anchoring. The LLM proposes; the human confirms.
+import {
+  toCard,
+  resolveFarEndWork,
+  anchorExcerpt,
+  dedupeProposals,
+  linkTypeName,
+  linkTypeColor,
+  type ProposalCard,
+} from "../../llm-proposals";
+// System-wide font preference: one knob, every surface scales.
+import {
+  readUiFontSize,
+  writeUiFontSize,
+  nextUiFontSize,
+} from "../../ui-font";
 import { linkEnds, isMultiEnded, multiEndWorkIds, notifyStatus, gatherableEnds } from "../../link-ends";
 import { MultiEndCompare } from "../MultiEndCompare";
 import { useCompoundEdition } from "../../hooks/useCompoundEdition";
-import { authorColorPair } from "../../author-color";
+import { authorColorPair, authorOrderedPair, pairedAuthorColors, setPairedAuthorColors } from "../../author-color";
+import { getLastCopiedSpan, clearCopiedSpan } from "../../clipboard-span";
 import { CollaborativeEditor } from "../CollaborativeEditor";
+// FR-150: Lexical authoring-surface spike — enabled per-session via
+// ?editor=lexical or localStorage xudanu:editor=lexical. Core contract
+// only; advanced overlays stay on the contentEditable path.
+import { LexicalSpikeEditor } from "../LexicalSpikeEditor";
+const LEXICAL_SPIKE = (() => {
+  if (typeof window === "undefined") return false;
+  try {
+    // Sticky: visiting ONCE with ?editor=lexical (or ?editor=classic
+    // to revert) sets the preference — the param survives no longer
+    // than the URL, the localStorage choice does.
+    const param = new URLSearchParams(window.location.search).get("editor");
+    if (param === "lexical" || param === "classic") {
+      try {
+        window.localStorage.setItem("xudanu:editor", param);
+      } catch {
+        // Blocked storage: the param below still wins.
+      }
+      // The explicit URL param ALWAYS wins — even where storage is
+      // blocked (the write above throws and the read below would
+      // too, which previously fell back to the OLD editor).
+      return param === "lexical";
+    }
+    return window.localStorage.getItem("xudanu:editor") === "lexical";
+  } catch {
+    return false; // Safari private mode / blocked storage (v1.8.0 lesson)
+  }
+})();
 import { EasyMDEEditor } from "../EasyMDEEditor";
 import { TransclusionBadge } from "../TransclusionBadge";
 import { SuggestionCardList } from "../SuggestionCardList";
@@ -20,10 +100,12 @@ import { RevisionTimeline } from "../RevisionTimeline";
 import { LinkCreator } from "../LinkCreator";
 import { ImportWizard } from "../ImportWizard";
 import { AttributionPanel } from "../AttributionPanel";
+import { ErrorBoundary } from "../ErrorBoundary";
 import { ServerDirectoryPanel } from "../ServerDirectoryPanel";
+import { SkillsPanel } from "../SkillsPanel";
 import { loadThemeState, saveThemeState, activePalette } from "../../theme";
 import type { ThemeMode } from "../../theme";
-import type { WorkListEntry, TrailPayload, AgainHop } from "../../api/crdt_sync";
+import type { WorkListEntry, TrailPayload, AgainHop, DetectorInfo, GlobalSearchResultItem } from "../../api/crdt_sync";
 import type { License } from "../../api/crdt_sync";
 import { LICENSES } from "../../api/crdt_sync";
 import { HomeLanding } from "../HomeLanding";
@@ -35,6 +117,7 @@ import type { WorkKind } from "../../graph-scoring";
 import { KIND_ICON, KIND_COLOR, KIND_ICON_COLOR } from "../../graph-scoring";
 import { DataIntegrityBanner } from "../DataIntegrityBanner";
 import { WelcomeScreen } from "../WelcomeScreen";
+import type { ShowcaseEntry } from "../WelcomeScreen";
 import { DocumentOutlinePanel } from "../DocumentOutline";
 import { useIsTablet, useIsPhone } from "../../hooks/useMediaQuery";
 import { MobileBottomNav } from "./MobileBottomNav";
@@ -46,12 +129,14 @@ import { CompoundBuilder } from "../CompoundBuilder";
 import { MergePanel } from "../MergePanel";
 import { AdminDashboard } from "../AdminDashboard";
 import { DocumentSettings, loadDocPreferences } from "../DocumentSettings";
+import { buildExportHtml, downloadHtml, printHtml } from "../../export-document";
 import type { DocPreferences } from "../DocumentSettings";
 import type { CrossServerBacklinkPayload } from "../../api/crdt_sync";
 import { getCursorOffset, setCaretModel, detectLineBlock, planBlockToggle } from "../../styled-text";
 import { SEED_CONCEPTS } from "../../concepts-seed";
 import { WorkspaceTopBar } from "./WorkspaceTopBar";
 import type { WorkspaceNavTab } from "./WorkspaceTopBar";
+import { checkExhibitionCrossing } from "../../exhibition";
 import "../../app.css";
 import "../../theme.css";
 import "../../workspace.css";
@@ -59,7 +144,7 @@ import "../../workspace.css";
 const WS_URL = `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/xudanu`;
 
 type LeftRailMode = "documents" | "outline";
-type RightPanelTab = "provenance" | "connections" | "trails" | "timeline" | "servers" | "compare" | "more";
+type RightPanelTab = "provenance" | "connections" | "trails" | "skills" | "timeline" | "servers" | "compare" | "map" | "more";
 
 interface WorkMeta {
   title: string;
@@ -162,6 +247,23 @@ export function WorkspaceShell() {
     return null;
   });
   const [selectionRange, setSelectionRange] = useState<{ start: number; end: number } | null>(null);
+  // FR-84 split authoring: the pane registry — N pinned works, each
+  // with scroll memory and a held connection end. No cap: layout is
+  // the user's call.
+  const [panes, setPanes] = useState<PaneState[]>([]);
+  // Live (un-held) selection in the most recently selected pane —
+  // lets the connect bar wake on select+select without requiring
+  // Hold-as-end for the common two-document case.
+  const [paneLive, setPaneLive] = useState<{
+    key: string;
+    workId: number;
+    sel: WorkPaneSelection;
+  } | null>(null);
+  // The MAIN document's held end. The browser allows exactly ONE
+  // selection — selecting in a pane clears the main doc's selection,
+  // so a main-document end must be HELD to survive (symmetric with
+  // the pane's Hold-as-end).
+  const [mainHeld, setMainHeld] = useState<PaneEnd | null>(null);
   const [annotationTarget, setAnnotationTarget] = useState<{ start: number; end: number } | null>(null);
   const [themeState, setThemeState] = useState(() => loadThemeState());
   const [themePickerOpen, setThemePickerOpen] = useState(false);
@@ -169,6 +271,31 @@ export function WorkspaceShell() {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [showUndoToast, setShowUndoToast] = useState(false);
   const [editorMode, setEditorMode] = useState<"authoring" | "reading">("authoring");
+
+  // Phone space reclaim: collapse the doc header while scrolling DOWN
+  // into content, reveal on scroll UP or near the top. Phone widths
+  // only (matchMedia keeps desktop unaffected).
+  const [docHeaderCollapsed, setDocHeaderCollapsed] = useState(false);
+  // Capture-phase listener: scroll events don't bubble, but they DO
+  // pass through ancestors in the capture phase — so whichever
+  // element actually scrolls on the phone (the doc column or an
+  // ancestor tab container), this sees it.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let last = 0;
+    const onScroll = (e: Event) => {
+      if (!window.matchMedia("(max-width: 767px)").matches) return;
+      const t = e.target as HTMLElement | Document;
+      if (!(t instanceof HTMLElement)) return;
+      const y = t.scrollTop;
+      if (y < 24) setDocHeaderCollapsed(false);
+      else if (y - last > 8) setDocHeaderCollapsed(true);
+      else if (last - y > 8) setDocHeaderCollapsed(false);
+      last = y;
+    };
+    window.addEventListener("scroll", onScroll, true);
+    return () => window.removeEventListener("scroll", onScroll, true);
+  }, []);
   // FR-74 Phase A: bumps after every structural operation — forces
   // the editor to rebuild its DOM from the model text
   const [structuralVersion, setStructuralVersion] = useState(0);
@@ -176,6 +303,15 @@ export function WorkspaceShell() {
   const [highlightRange, setHighlightRange] = useState<{ start: number; end: number } | null>(null);
   const [pendingImage, setPendingImage] = useState<{ hash: string; mime: string; byte_size: number; width?: number; height?: number } | null>(null);
   const useMDE = new URLSearchParams(window.location.search).has("mde");
+  const [pairedAuthorColorsOn, setPairedAuthorColorsOn] = useState(() => pairedAuthorColors());
+  const [archivedWorks, setArchivedWorks] = useState<WorkListEntry[]>([]);
+  const [showArchivedWorks, setShowArchivedWorks] = useState(false);
+  const togglePairedAuthorColors = useCallback(() => {
+    setPairedAuthorColorsOn((prev) => {
+      setPairedAuthorColors(!prev);
+      return !prev;
+    });
+  }, []);
   const [followState, setFollowState] = useState<{ following: boolean; busy: boolean; error: string | null }>({
     following: false,
     busy: false,
@@ -229,7 +365,29 @@ export function WorkspaceShell() {
     return domain.slice(0, 6) + "..." + domain.slice(-4);
   };
   const [viewingRevision, setViewingRevision] = useState<{ id: number; text: string } | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [shadowRefreshing, setShadowRefreshing] = useState(false);
+
+  // FR-79: when the current work is a web shadow, derive the honest
+  // banner info from the works entry (kind + source_edition_info).
+  const webShadowInfo = useMemo(() => {
+    if (workBeId === null) return null;
+    const entry = works.find((w) => w.work_id === workBeId);
+    if (!entry || entry.kind !== "web-shadow") return null;
+    const sourceUrl = entry.source_edition_info?.replace(/^web-shadow:/, "") ?? "";
+    const fetchedAt = entry.updated_at
+      ? new Date((entry.updated_at as number) * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" })
+      : "recently";
+    return { sourceUrl, fetchedAt, hash8: "" };
+  }, [works, workBeId]);
+  const [toast, setToast] = useState<{ msg: string; action?: { label: string; run: () => void } } | null>(null);
+  const showToast = useCallback((msgOrToast: string | { msg: string; action?: { label: string; run: () => void } }) => {
+    const t = typeof msgOrToast === "string" ? { msg: msgOrToast } : msgOrToast;
+    setToast(t);
+    if (t.msg.toLowerCase().includes("fail") || t.msg.toLowerCase().includes("error")) {
+      console.error("[TOAST ERROR]", t.msg);
+    }
+    setTimeout(() => setToast(null), t.action ? 8000 : 5000);
+  }, []);
   // FR-40 L3: the in-editor gather picker (span-level "add to this
   // end" from the selection actions bar).
   const [gatherOpen, setGatherOpen] = useState(false);
@@ -303,8 +461,11 @@ export function WorkspaceShell() {
     try { return storageGet("xudanu_showProv") !== "false"; } catch { return true; }
   });
   const [showLinkDesc, setShowLinkDesc] = useState(() => {
-    try { return storageGet("xudanu_showLinkDesc") !== "false"; }
-    catch { return true; }
+    // Design decision (Sep 30): type chips OFF by default — the margin
+    // bars carry the color (kind), hover reveals the detail. Users can
+    // opt back in via the More menu.
+    try { return storageGet("xudanu_showLinkDesc") === "true"; }
+    catch { return false; }
   });
   const [showPerspective, setShowPerspective] = useState(false);
   const [showCompoundBuilder, setShowCompoundBuilder] = useState(false);
@@ -315,34 +476,47 @@ export function WorkspaceShell() {
   // like "Folksonomy" for empty works) out of the way.
   useEffect(() => {
     if (navTab === "compose") {
+      // Museum mode: composition is a real feature, disabled on this
+      // read-only demo. Show the placeholder instead of attaching the
+      // builder to a document that cannot accept inserts.
+      if (demoReadOnly) {
+        setShowCompoundBuilder(false);
+        return;
+      }
       // Compose into the current document only when it is editable;
       // opening someone else's (read-only) work and tapping Compose
       // otherwise attaches the builder to a document that cannot
       // accept inserts. In that case, start a fresh composition.
       const shouldCreateNew = workBeId === null || !canEdit;
       if (shouldCreateNew && createWork) {
-        createWork().then((id) => {
-          if (typeof id === "number") {
-            selectWork(id);
-            if (clientRef.current) {
-              clientRef.current
-                .sendRequest("work_set_title", {
-                  work_id: id,
-                  title: "Untitled composition",
-                })
-                .then(() => {
-                  setWorks((prev) =>
-                    prev.map((w) =>
-                      w.work_id === id
-                        ? { ...w, title: "Untitled composition" }
-                        : w,
-                    ),
-                  );
-                })
-                .catch(() => {});
+        createWork()
+          .then((id) => {
+            if (typeof id === "number") {
+              selectWork(id);
+              if (clientRef.current) {
+                clientRef.current
+                  .sendRequest("work_set_title", {
+                    work_id: id,
+                    title: "Untitled composition",
+                  })
+                  .then(() => {
+                    setWorks((prev) =>
+                      prev.map((w) =>
+                        w.work_id === id
+                          ? { ...w, title: "Untitled composition" }
+                          : w,
+                      ),
+                    );
+                  })
+                  .catch(() => {});
+              }
             }
-          }
-        });
+          })
+          .catch((e: unknown) => {
+            showToast(
+              `Couldn't create the composition: ${e instanceof Error ? e.message : String(e)}`,
+            );
+          });
       }
       setShowCompoundBuilder(true);
     } else {
@@ -433,8 +607,54 @@ export function WorkspaceShell() {
     logout,
     reconnectAttempt,
     switchingWork,
+    switchError,
     publicClubId,
   } = crdt;
+
+  // The edit ticker: every server-acknowledged edit announces its
+  // size in the document meta bar. Cuts, undo restores, and stray
+  // deletions become visible the moment they commit.
+  const [editTicker, setEditTicker] = useState<{ inserted: number; deleted: number; net: number; total: number; at: number } | null>(null);
+  useEffect(() => {
+    const client = clientRef.current;
+    if (!client) return;
+    let clearTimer: ReturnType<typeof setTimeout> | null = null;
+    const off = client.onEditCommit((info) => {
+      setEditTicker({ ...info, at: Date.now() });
+      if (clearTimer) clearTimeout(clearTimer);
+      clearTimer = setTimeout(() => setEditTicker(null), 4000);
+      // Large destructive edits get an explicit, undoable callout —
+      // a miskeyed cut must never read as mysterious loss.
+      if (info.deleted >= 20 && info.deleted > info.inserted * 2) {
+        showToast({
+          msg: `Removed ${info.deleted} characters`,
+          action: {
+            label: "Undo",
+            run: () => document.dispatchEvent(new CustomEvent("xudanu:request-undo")),
+          },
+        });
+      }
+    });
+    return () => {
+      off();
+      if (clearTimer) clearTimeout(clearTimer);
+    };
+  }, [clientRef, connected, showToast]);
+
+  useEffect(() => {
+    if (!connected || !clientRef.current) return;
+    let cancelled = false;
+    clientRef.current
+      .listArchivedWorks()
+      .then((list) => {
+        if (!cancelled) setArchivedWorks(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected, works]);
   const [suggestBusy, setSuggestBusy] = useState(false);
   const [suggestionsEnabled, setSuggestionsEnabled] = useState(false);
   const reuse = useReuseSuggestions(
@@ -568,6 +788,23 @@ export function WorkspaceShell() {
 
   const transclusion = useTransclusion();
 
+  // Optimistic marker rebase: link underlines follow the text the
+  // instant it moves; the next link refresh confirms positions.
+  useEffect(() => {
+    const client = clientRef.current;
+    if (!client) return;
+    return client.onTextDeltaApplied((ops) => transclusion.rebaseMarkers(ops));
+  }, [clientRef, connected, transclusion.rebaseMarkers]);
+
+  // Clear link/markers/backlinks the moment the work changes — stale
+  // markers from the previous work rendered against the new document
+  // (clamped to its bottom when shorter) until the debounced reload
+  // landed. Mirrors the per-work clears in useCrdtSync.
+  const clearLinksOnSwitch = transclusion.clearOnWorkSwitch;
+  useEffect(() => {
+    clearLinksOnSwitch();
+  }, [workBeId, clearLinksOnSwitch]);
+
   const blobEntries = useMemo(() => imageEntries.filter(e => e.charPos != null && !e.loading).map(e => ({
     charPos: e.charPos!,
     hash: e.hash,
@@ -594,7 +831,6 @@ export function WorkspaceShell() {
   );
 
   const recentWorkIds = useRef<number[]>([]);
-  const [prevWork, setPrevWork] = useState<{ id: number; title: string } | null>(null);
 
   const prevSaveState = useRef(saveState);
 
@@ -610,12 +846,64 @@ export function WorkspaceShell() {
 
   const getSourceText = useCallback(() => compound.resolvedText || text, [compound.resolvedText, text]);
 
-  const selectWork = useCallback((id: number) => {
-    if (workBeId !== null && workBeId !== id) {
-      setPrevWork({
-        id: workBeId,
-        title: works.find(w => w.work_id === workBeId)?.title || `work 0x${workBeId.toString(16)}`,
-      });
+  // ── Back-path history ────────────────────────────────────────────
+  // A stack of {work, scroll} for the Back affordance. Links land at
+  // SPANS in other works, so back must restore work + position, never
+  // just the work. The path a reader walks is also, implicitly, a
+  // trail being written — save-as-trail is one button away someday.
+  const navBackRef = useRef<Array<{ workId: number; scrollTop: number }>>([]);
+  const [navDepth, setNavDepth] = useState(0);
+  // Forward history (the › twin of the back stack): populated by
+  // going back, cleared by any new forward navigation.
+  const navForwardRef = useRef<Array<{ workId: number; scrollTop: number }>>([]);
+  const [navFwdDepth, setNavFwdDepth] = useState(0);
+  const pendingRestoreRef = useRef<{ workId: number; scrollTop: number } | null>(null);
+  // The scroll container depends on the editor mode: short works scroll
+  // the editor container, long (virtualized) works scroll the editor
+  // root itself — and the container can carry a few px of canvas-padding
+  // overflow even when it is NOT the real scroller, so a mere
+  // "is scrollable" check picks the wrong one. Take the candidate with
+  // the GREATEST scroll overflow.
+  const navScrollEl = (): HTMLElement | null => {
+    const candidates = [
+      document.querySelector(".collaborative-editor"),
+      document.querySelector(".editor-container"),
+    ].filter((e): e is HTMLElement => e instanceof HTMLElement && e.isConnected);
+    let best: HTMLElement | null = null;
+    let bestOverflow = 0;
+    for (const c of candidates) {
+      const overflow = c.scrollHeight - c.clientHeight;
+      if (overflow > bestOverflow) {
+        best = c;
+        bestOverflow = overflow;
+      }
+    }
+    return best;
+  };
+  const navScrollTop = () => navScrollEl()?.scrollTop ?? 0;
+
+  const selectWork = useCallback((id: number, opts?: { back?: boolean }) => {
+    // Back-path history: every FORWARD navigation pushes where the
+    // reader is standing (work + scroll position) so Back can return
+    // them to the exact place — a link lands at a SPAN in another
+    // work, so restoring merely the work is not enough.
+    if (!opts?.back && prevWorkRef.current != null && prevWorkRef.current !== id) {
+      navBackRef.current.push({ workId: prevWorkRef.current, scrollTop: navScrollTop() });
+      if (navBackRef.current.length > 50) navBackRef.current.shift();
+      setNavDepth(navBackRef.current.length);
+      // New forward navigation invalidates the redo stack.
+      if (navForwardRef.current.length > 0) {
+        navForwardRef.current = [];
+        setNavFwdDepth(0);
+      }
+      // Opening a document starts at its TOP: the scroll container
+      // persists across work switches and would otherwise inherit the
+      // previous document's offset (clamped wherever content allows).
+      // EXCEPT span landings — a #C<char> hash (cross-doc link jumps)
+      // owns the scroll and the editor honors it on text arrival.
+      if (!window.location.hash.startsWith("#C")) {
+        pendingRestoreRef.current = { workId: id, scrollTop: 0 };
+      }
     }
     setWorkBeId(id);
     setImageEntries([]);
@@ -636,19 +924,48 @@ export function WorkspaceShell() {
     [works],
   );
 
-  // First-visit onboarding: when the Links Course is present and this
-  // browser hasn't seen the intro, open Lesson 1 directly — a fresh
-  // server (course seeded, few works) shouldn't wait for the click.
-  // Once per browser; explicit deep links always win.
+  // FR-77 gallery showcase: the seeded gallery's marquee rooms, offered
+  // as one-click entries on the welcome screen. Present only when the
+  // gallery is seeded — same convention as the course detection.
+  const galleryShowcase = useMemo(() => {
+    const find = (prefix: string) =>
+      works.find((w) => (w.title || "").startsWith(prefix))?.work_id;
+    const lobby = find("Gallery — Lobby");
+    const spectrum = find("Gallery — Wing I · Room 1");
+    const liveWindow = find("Gallery — The Fabric · Room 9");
+    const fiveWay = find("Gallery — Wing III · Room 7");
+    if (lobby == null || spectrum == null) return undefined;
+    const entries: ShowcaseEntry[] = [
+      { id: lobby, label: "Enter the Lobby", title: "The Gallery of Unusual Connections" },
+      { id: spectrum, label: "Spectrum Sentence", title: "All six link types on one sentence" },
+    ];
+    if (liveWindow != null) entries.push({ id: liveWindow, label: "Live Window", title: "Transclusions: windows, not copies" });
+    if (fiveWay != null) entries.push({ id: fiveWay, label: "Five-Way Compare", title: "One connection, five named ends" });
+    return entries;
+  }, [works]);
+
+  // First-visit onboarding: with the gallery showcase present (FR-77),
+  // the welcome screen IS the onboarding — the showcase card funnels to
+  // the lobby and the marquee rooms, so stay put. Only on showcase-less
+  // servers fall back to auto-opening Lesson 1 of the Links Course.
   useEffect(() => {
     if (works.length === 0) return;
     const params = new URLSearchParams(window.location.search);
     if (params.get("work") || params.get("tumbler")) return;
-    if (localStorage.getItem("xudanu_intro_done") === "1") return;
+    // Guarded (v1.8.0 lesson): blocked-storage Safari contexts throw
+    // SecurityError on access — the intro must not crash the app.
+    let introDone = false;
+    try {
+      introDone = localStorage.getItem("xudanu_intro_done") === "1";
+      localStorage.setItem("xudanu_intro_done", "1");
+    } catch {
+      introDone = false;
+    }
+    if (introDone) return;
+    if (galleryShowcase) return; // welcome + showcase is the landing
     if (courseEntryId === null) return; // flag only counts once opened
-    localStorage.setItem("xudanu_intro_done", "1");
     selectWork(courseEntryId);
-  }, [works.length, courseEntryId, selectWork]);
+  }, [works.length, courseEntryId, galleryShowcase, selectWork]);
 
   // Phase B deep link: ?tumbler=xan://server/5.3[?rev=N] resolves on
   // mount and navigates to the work (a ?work= param takes precedence).
@@ -704,10 +1021,17 @@ export function WorkspaceShell() {
   }, [selectWork]);
 
   const createAndSelectWork = useCallback(async (): Promise<number | null> => {
-    const id = await createWork();
-    if (typeof id === "number") selectWork(id);
-    return id ?? null;
-  }, [createWork, selectWork]);
+    try {
+      const id = await createWork();
+      selectWork(id);
+      return id;
+    } catch (e) {
+      showToast(
+        `Couldn't create the document: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return null;
+    }
+  }, [createWork, selectWork, showToast]);
 
   /** FR-71: complete an open-ended link by creating its target —
    *  the reserved connection resolves to the new document and we
@@ -715,8 +1039,15 @@ export function WorkspaceShell() {
   const completeOpenLink = useCallback(async (linkId: number): Promise<void> => {
     const client = clientRef.current;
     if (!client) return;
-    const id = await createWork();
-    if (typeof id !== "number") return;
+    let id: number;
+    try {
+      id = await createWork();
+    } catch (e) {
+      showToast(
+        `Couldn't create the linked document: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return;
+    }
     try {
       await client.linkAddEnd(linkId, "RightEnd", { workContext: id, excerpt: "" });
     } catch {
@@ -899,19 +1230,29 @@ export function WorkspaceShell() {
 
   const handleCreateWork = useCallback(async () => {
     if (!createWork) return;
-    const newId = await createWork();
-    if (typeof newId === "number") {
-      selectWork(newId);
-    } else if (!identity) {
-      // Creation was denied and we have no identity — the silent no-op
-      // on the welcome screen was a reported bug. Open the identity
-      // dialog instead so the click always goes somewhere.
-      setShowIdentity(true);
+    let newId: number;
+    try {
+      newId = await createWork();
+    } catch (e) {
+      // Creation failed loudly at the transport level. The click must
+      // always go somewhere: no identity yet → open the identity
+      // dialog; otherwise say what happened. Never a silent no-op —
+      // the editor must not keep the previous work under the
+      // impression a new document was created.
+      if (!identity) {
+        setShowIdentity(true);
+      } else {
+        showToast(
+          `Couldn't create the document: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
+      return;
     }
+    selectWork(newId);
     if (fetchWorkList) {
       try {
         const entries = await fetchWorkList();
-        if (typeof newId === "number" && !entries.some((w) => w.work_id === newId)) {
+        if (!entries.some((w) => w.work_id === newId)) {
           entries.unshift({
             work_id: newId, title: "", is_starred: false, is_source: false,
             revision_count: 0, updated_at: Math.floor(Date.now() / 1000),
@@ -920,22 +1261,20 @@ export function WorkspaceShell() {
         }
         setWorks(entries);
       } catch {
-        if (typeof newId === "number") {
-          setWorks((prev) => prev.some((w) => w.work_id === newId) ? prev : [{
-            work_id: newId, title: "", is_starred: false, is_source: false,
-            revision_count: 0, updated_at: Math.floor(Date.now() / 1000),
-            owner: 0, is_grabbed: false, read_club: 0,
-          } as WorkListEntry, ...prev]);
-        }
+        setWorks((prev) => prev.some((w) => w.work_id === newId) ? prev : [{
+          work_id: newId, title: "", is_starred: false, is_source: false,
+          revision_count: 0, updated_at: Math.floor(Date.now() / 1000),
+          owner: 0, is_grabbed: false, read_club: 0,
+        } as WorkListEntry, ...prev]);
       }
-    } else if (typeof newId === "number") {
+    } else {
       setWorks((prev) => prev.some((w) => w.work_id === newId) ? prev : [{
         work_id: newId, title: "", is_starred: false, is_source: false,
         revision_count: 0, updated_at: Math.floor(Date.now() / 1000),
         owner: 0, is_grabbed: false, read_club: 0,
       } as WorkListEntry, ...prev]);
     }
-  }, [createWork, selectWork, fetchWorkList]);
+  }, [createWork, selectWork, fetchWorkList, identity, showToast]);
 
   const handleTranscludeSelection = useCallback(() => {
     if (!selectionRange || workBeId === null) return;
@@ -990,13 +1329,214 @@ export function WorkspaceShell() {
     [selectionRange, workBeId, text, clientRef, transclusion, linkDescription],
   );
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    if (msg.toLowerCase().includes("fail") || msg.toLowerCase().includes("error")) {
-      console.error("[TOAST ERROR]", msg);
+  // A failed work switch must never be silent — the editor would
+  // keep showing the previous document under the new one's identity.
+  useEffect(() => {
+    if (switchError) {
+      showToast(`Couldn't open the document: ${switchError}`);
     }
-    setTimeout(() => setToast(null), 5000);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [switchError]);
+
+  // FR-79: re-fetch the shadow's source URL and append a revision if the
+  // live page changed. Toast tells the honest outcome either way.
+  // ── FR-80: detectors (persistent watches on works) ──────────────
+  const [detectors, setDetectors] = useState<DetectorInfo[]>([]);
+  const detectorUnread = useMemo(
+    () => detectors.reduce((s, d) => s + (d.unread ?? 0), 0),
+    [detectors],
+  );
+  // ── Scale-readiness: corpus-wide content search ─────────────────
+  // Uses the server's inverted index — debounced, shown alongside
+  // title matches in the library picker.
+  const [contentResults, setContentResults] = useState<GlobalSearchResultItem[]>([]);
+  const [contentSearching, setContentSearching] = useState(false);
+  const contentSearchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (contentSearchTimer.current) clearTimeout(contentSearchTimer.current);
+    const q = searchQuery.trim();
+    if (q.length < 3) {
+      setContentResults([]);
+      setContentSearching(false);
+      return;
+    }
+    setContentSearching(true);
+    contentSearchTimer.current = setTimeout(() => {
+      clientRef.current
+        ?.globalTextSearch(q, 10)
+        .then((r) => setContentResults(r.results))
+        .catch(() => setContentResults([]))
+        .finally(() => setContentSearching(false));
+    }, 350);
+    return () => {
+      if (contentSearchTimer.current) clearTimeout(contentSearchTimer.current);
+    };
+  }, [searchQuery, clientRef]);
+
+  const refreshDetectors = useCallback(() => {
+    clientRef.current?.detectorList().then((list) => setDetectors(list)).catch(() => {});
+  }, [clientRef]);
+  useEffect(() => {
+    refreshDetectors();
+    const t = setInterval(refreshDetectors, 30_000); // pull model — the collection is the contract
+    return () => clearInterval(t);
+  }, [refreshDetectors]);
+
+  const watchWork = useCallback(
+    (kind: "links" | "revisions") => {
+      if (workBeId === null || !clientRef.current) return;
+      clientRef.current.detectorCreate(workBeId, kind, kind === "links" ? { direction: "in" } : undefined).then((d) => {
+        if (d) {
+          showToast(kind === "links" ? "Watching — new links to this work will be collected" : "Watching — new revisions will be collected");
+          refreshDetectors();
+        } else {
+          showToast("Could not plant the watch (are you signed in?)");
+        }
+      });
+    },
+    [workBeId, clientRef, showToast, refreshDetectors],
+  );
+
+  const refreshShadow = useCallback(async () => {
+    if (workBeId === null || !clientRef.current) return;
+    const entry = works.find((w) => w.work_id === workBeId);
+    const sourceUrl = entry?.source_edition_info?.replace(/^web-shadow:/, "");
+    if (!sourceUrl) return;
+    setShadowRefreshing(true);
+    try {
+      const resp = await clientRef.current.sendRequest("web_shadow", { url: sourceUrl, refresh: true });
+      const val = (resp as { value?: { value?: { revised?: boolean } } })?.value?.value ?? {};
+      if (val.revised) {
+        showToast("Shadow refreshed — page changed, revision appended");
+      } else {
+        showToast("Shadow refreshed — page unchanged");
+      }
+    } catch {
+      showToast("Shadow refetch failed");
+    } finally {
+      setShadowRefreshing(false);
+    }
+  }, [workBeId, works, showToast]);
+
+  // Exhibition boundary: an INDICATION when a work switch crosses in
+  // or out of a grouped exhibition (cover + gathers links). Never
+  // blocks navigation — the crossing notice is informational only.
+  const prevWorkRef = useRef<number | null>(null);
+  useEffect(() => {
+    const prev = prevWorkRef.current;
+    prevWorkRef.current = workBeId;
+    if (prev == null || workBeId == null || prev === workBeId) return;
+    const client = clientRef.current;
+    if (!client) return;
+    void checkExhibitionCrossing(client, prev, workBeId).then((note) => {
+      if (note) showToast(note);
+    });
+  }, [workBeId, showToast]);
+
+  // Back: pop the path entry and land where the reader stood. Same-
+  // work entries (same-doc span jumps) restore scroll directly;
+  // cross-work entries navigate without pushing (back must not grow
+  // the stack). Position restore waits for the text to arrive.
+  const handleNavBack = useCallback(() => {
+    const entry = navBackRef.current.pop();
+    setNavDepth(navBackRef.current.length);
+    if (!entry) return;
+    // Forward stack: leaving this page makes it reachable via ›.
+    if (prevWorkRef.current != null) {
+      navForwardRef.current.push({ workId: prevWorkRef.current, scrollTop: navScrollTop() });
+      setNavFwdDepth(navForwardRef.current.length);
+    }
+    if (entry.workId === prevWorkRef.current) {
+      const scroller = navScrollEl();
+      if (scroller) scroller.scrollTop = entry.scrollTop;
+      return;
+    }
+    pendingRestoreRef.current = entry;
+    selectWork(entry.workId, { back: true });
+  }, [selectWork]);
+
+  const handleNavForward = useCallback(() => {
+    const entry = navForwardRef.current.pop();
+    setNavFwdDepth(navForwardRef.current.length);
+    if (!entry) return;
+    if (prevWorkRef.current != null) {
+      navBackRef.current.push({ workId: prevWorkRef.current, scrollTop: navScrollTop() });
+      setNavDepth(navBackRef.current.length);
+    }
+    if (entry.workId === prevWorkRef.current) {
+      const scroller = navScrollEl();
+      if (scroller) scroller.scrollTop = entry.scrollTop;
+      return;
+    }
+    pendingRestoreRef.current = entry;
+    selectWork(entry.workId, { back: true });
+  }, [selectWork]);
+
+  // Apply a pending position restore once the target work's text has
+  // rendered. Long (virtualized) works grow their scrollHeight
+  // progressively — a single set clamps to 0 while content is short —
+  // so apply-and-verify on frames until the position actually takes
+  // (bounded by a time budget).
+  useEffect(() => {
+    const pending = pendingRestoreRef.current;
+    if (!pending || pending.workId !== workBeId || text.length === 0) return;
+    // Progressive virtualized rendering settles late (spacer rebuilds
+    // can reset scroll seconds after arrival): apply until the
+    // position takes, then DEFEND it for a short window.
+    const deadline = performance.now() + 4000;
+    const defendUntil = performance.now() + 6000;
+    let raf = 0;
+    const apply = () => {
+      const scroller = navScrollEl();
+      const now = performance.now();
+      if (scroller && scroller.isConnected) {
+        scroller.scrollTop = pending.scrollTop;
+        const took = Math.abs(scroller.scrollTop - pending.scrollTop) < 2;
+        if (took) {
+          if (now >= defendUntil) {
+            pendingRestoreRef.current = null;
+            return;
+          }
+          // taken — but keep defending against late resets
+          raf = requestAnimationFrame(apply);
+          return;
+        }
+      }
+      if (now > deadline && scroller && scroller.isConnected) {
+        // gave up taking; leave whatever the layout allows
+        pendingRestoreRef.current = null;
+        return;
+      }
+      if (now > defendUntil) {
+        pendingRestoreRef.current = null;
+        return;
+      }
+      raf = requestAnimationFrame(apply);
+    };
+    raf = requestAnimationFrame(apply);
+    return () => cancelAnimationFrame(raf);
+  }, [workBeId, text]);
+
+  // Read-only demo awareness: when the server runs the Frozen edit
+  // policy (museum mode — HN/demo deployments), the UI says so
+  // gracefully instead of leaving refused buttons lying around.
+  const [demoReadOnly, setDemoReadOnly] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/health")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { edit_policy?: string } | null) => {
+        if (!cancelled && d?.edit_policy === "frozen") setDemoReadOnly(true);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
   }, []);
+  useEffect(() => {
+    if (demoReadOnly) {
+      showToast("This demo server is read-only — everything you see is live data");
+    }
+  }, [demoReadOnly, showToast]);
 
   const handleCreateAnnotation = useCallback(() => {
     if (!selectionRange) {
@@ -1079,7 +1619,7 @@ export function WorkspaceShell() {
       if (editorEl) {
         const sel = window.getSelection();
         if (sel && sel.rangeCount > 0 && editorEl.contains(sel.anchorNode)) {
-          pos = getCursorOffset(editorEl);
+          pos = getCursorOffset(editorEl) ?? 0;
           haveLiveCaret = true;
         }
       }
@@ -1109,7 +1649,9 @@ export function WorkspaceShell() {
         if (plan.create) {
           await createAnnotation(plan.create.kind, plan.create.payload, plan.create.char_start, plan.create.char_end, false);
         }
-        refreshAnnotations();
+        // createAnnotation/deleteAnnotation each refresh annotations
+        // on commit (useCrdtSync) — a second fire here raced the first
+        // with a stale list and flickered the style away and back.
         bumpStructuralVersion();
         return;
       }
@@ -1185,6 +1727,9 @@ export function WorkspaceShell() {
   }
 
   useEffect(() => {
+    // Canonical previous-value ref: the write below is the intended
+    // mutation (track the last-seen save state).
+    // eslint-disable-next-line react-hooks/immutability
     if (saveState === "error" && prevSaveState.current !== "error") {
       showToast("Save error — changes may not be saved. Check connection.");
     }
@@ -1604,6 +2149,8 @@ export function WorkspaceShell() {
             ],
           });
         } catch {
+          // Best-effort padding insert; the plain-position path below
+          // recovers.
         }
         insertPos = text.length + padding.length;
       } else {
@@ -1636,7 +2183,17 @@ export function WorkspaceShell() {
   const handleNavigateToSource = useCallback(
     (workId: number, spanStart: number | null, spanEnd: number | null) => {
       if (workId === workBeId && spanStart != null && spanEnd != null && spanEnd > spanStart) {
-        // Same document: highlight + smooth-scroll to the quoted span.
+        // Same document: remember where the reader stood (Back must
+        // undo this jump), then highlight + smooth-scroll to the span.
+        if (workBeId != null) {
+          navBackRef.current.push({ workId, scrollTop: navScrollTop() });
+          if (navForwardRef.current.length > 0) {
+            navForwardRef.current = [];
+            setNavFwdDepth(0);
+          }
+          if (navBackRef.current.length > 50) navBackRef.current.shift();
+          setNavDepth(navBackRef.current.length);
+        }
         setHighlightRange({ start: spanStart, end: spanEnd });
         setTimeout(() => setHighlightRange(null), 4000);
       } else {
@@ -1691,7 +2248,7 @@ export function WorkspaceShell() {
       try {
         await doInsert();
         showToast(`✓ Image placed (${pendingImage.byte_size.toLocaleString()} bytes)`);
-      } catch (e) {
+      } catch {
         try {
           await new Promise(r => setTimeout(r, 2000));
           await doInsert();
@@ -1716,10 +2273,12 @@ export function WorkspaceShell() {
         await clientRef.current.workUnstar(workBeId);
         setFollowState({ following: false, busy: false, error: null });
         useWorkStore.getState().applyWorkUpdate(workBeId, { is_starred: false });
+        setWorks((prev) => prev.map((w) => (w.work_id === workBeId ? { ...w, is_starred: false } : w)));
       } else {
         await clientRef.current.workStar(workBeId);
         setFollowState({ following: true, busy: false, error: null });
         useWorkStore.getState().applyWorkUpdate(workBeId, { is_starred: true });
+        setWorks((prev) => prev.map((w) => (w.work_id === workBeId ? { ...w, is_starred: true } : w)));
       }
     } catch (e) {
       setFollowState({
@@ -1873,8 +2432,11 @@ export function WorkspaceShell() {
     // lost them too. The ticket-redeem window is a timing concern, not
     // a permission one; a redundant early fetch is harmless.
     if (!connected || workBeId === null || switchingWork) return;
-    refreshAttribution();
-    refreshAnnotations();
+    // Attribution + annotations load AFTER the open resolves (the
+    // hook's post-open path) — never from here, where stale effect
+    // ordering let the fetches race crdt_sync_open. Attribution also
+    // has the debounced text-keyed refresher below. Links keep their
+    // own epoch guards + delay.
     const linkTimer = setTimeout(() => {
       if (clientRef.current) {
         void loadLinks(clientRef.current, workBeId, works);
@@ -1882,7 +2444,23 @@ export function WorkspaceShell() {
       }
     }, 200);
     return () => clearTimeout(linkTimer);
-  }, [connected, workBeId, switchingWork, clientRef, works, loadLinks, loadBacklinks, refreshAttribution, refreshAnnotations]);
+  }, [connected, workBeId, switchingWork, clientRef, works, loadLinks, loadBacklinks]);
+
+  // Markers track text: the server migrates every link span on each
+  // edit, but the client's marker data was computed once at load —
+  // after enough typing, excerpt re-anchoring degraded (duplicates
+  // grabbed the first occurrence, edited-away excerpts dropped their
+  // markers) and bars drifted off their lines. Re-resolve from the
+  // server's authoritative spans once typing settles.
+  useEffect(() => {
+    if (!connected || workBeId === null || switchingWork || !text) return;
+    const t = setTimeout(() => {
+      if (clientRef.current) {
+        void loadLinks(clientRef.current, workBeId, works);
+      }
+    }, 1200);
+    return () => clearTimeout(t);
+  }, [text, connected, workBeId, switchingWork, clientRef, works, loadLinks]);
 
   // FR-38 S3: tumbler-stable permalink span (?span=2.4.1) — resolve
   // to current offsets and highlight, regardless of later edits.
@@ -1984,7 +2562,11 @@ export function WorkspaceShell() {
     fetch("/.well-known/xudanu-server.json")
       .then((r) => r.json())
       .then((data) => {
-        if (data.public_address) {
+        if (data.tumbler_identity) {
+          // canonical form (ns-… or domain) — the string the tumbler
+          // machinery itself stamps into addresses
+          setServerDomain(data.tumbler_identity);
+        } else if (data.public_address) {
           setServerDomain(data.public_address);
         } else if (data.server_id) {
           // Fall back to globally unique server ID (Ed25519 verifying key hash)
@@ -2007,9 +2589,12 @@ export function WorkspaceShell() {
         .then((g) => {
         if (cancelled) return;
         useWorkStore.getState().setGraph(g.nodes, g.edges);
-        // Compute inbound link count per concept
+        // Compute inbound link count per concept (FR-164: only real
+        // link edges count — reuse and similarity edges are separate
+        // connection systems, not citations)
         const linkCounts = new Map<number, number>();
         for (const edge of g.edges) {
+          if (edge.edge_type !== "link") continue;
           linkCounts.set(edge.target, (linkCounts.get(edge.target) || 0) + 1);
         }
         const conceptList = g.nodes
@@ -2040,6 +2625,7 @@ export function WorkspaceShell() {
       useWorkStore.getState().setGraph(g.nodes, g.edges);
       const linkCounts = new Map<number, number>();
       for (const edge of g.edges) {
+        if (edge.edge_type !== "link") continue;
         linkCounts.set(edge.target, (linkCounts.get(edge.target) || 0) + 1);
       }
       const conceptList = g.nodes
@@ -2312,7 +2898,7 @@ export function WorkspaceShell() {
                     padding: "2px 8px", borderRadius: 3, textTransform: "uppercase",
                     letterSpacing: 0.5, userSelect: "none",
                   }}>Remote</span>
-                  <span style={{ fontSize: 12, fontWeight: 600 }}>
+                  <span style={{ fontSize: "var(--ws-font, 14px)", fontWeight: 600 }}>
                     From {remoteView.originServerName}
                   </span>
                   <span style={{ fontSize: 10, color: "var(--text-dim)" }}>
@@ -2322,7 +2908,7 @@ export function WorkspaceShell() {
                     type="button"
                     onClick={() => setRemoteView(null)}
                     style={{
-                      marginLeft: "auto", fontSize: 11, padding: "4px 12px",
+                      marginLeft: "auto", fontSize: "calc(var(--ws-font, 14px) - 1px)", padding: "4px 12px",
                       border: "1px solid var(--border)", borderRadius: 4,
                       background: "var(--bg-surface)", cursor: "pointer",
                     }}
@@ -2335,7 +2921,7 @@ export function WorkspaceShell() {
                   display: "flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap",
                   background: "var(--bg-elevated)",
                 }}>
-                  <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text)" }}>
+                  <span style={{ fontSize: "calc(var(--ws-font, 14px) - 1px)", fontWeight: 600, color: "var(--text)" }}>
                     Actions:
                   </span>
                   <button
@@ -2348,12 +2934,17 @@ export function WorkspaceShell() {
                       const citation = `\n\n> ${excerpt.split("\n").join("\n> ")}\n> — From "${remoteView.title}" via ${remoteView.originServerName} (${remoteView.tumbler})\n`;
                       const newText = text + citation;
                       if (clientRef.current && workBeId !== null) {
-                        void clientRef.current.workSetText(workBeId, newText);
+                        // CRDT text path, not work_set_text: an
+                        // out-of-band replace diverges the live editor
+                        // session (next keystroke merges against the
+                        // old state) and bypasses span migration for
+                        // the client's view of annotations.
+                        setText(newText);
                       }
                       setRemoteView(null);
                     }}
                     style={{
-                      marginLeft: "auto", fontSize: 12, padding: "6px 14px",
+                      marginLeft: "auto", fontSize: "var(--ws-font, 14px)", padding: "6px 14px",
                       border: "2px solid var(--green)", borderRadius: 6,
                       background: "var(--green)", color: "#fff",
                       cursor: canEdit ? "pointer" : "not-allowed",
@@ -2385,7 +2976,7 @@ export function WorkspaceShell() {
                       }
                     }}
                     style={{
-                      marginLeft: "auto", fontSize: 11, padding: "4px 12px",
+                      marginLeft: "auto", fontSize: "calc(var(--ws-font, 14px) - 1px)", padding: "4px 12px",
                       border: "1px solid var(--green)", borderRadius: 4,
                       background: "var(--green)", color: "#fff", cursor: canEdit ? "pointer" : "not-allowed",
                       opacity: canEdit ? 1 : 0.5,
@@ -2441,7 +3032,7 @@ export function WorkspaceShell() {
                       }
                     }}
                     style={{
-                      fontSize: 12, padding: "6px 14px",
+                      fontSize: "var(--ws-font, 14px)", padding: "6px 14px",
                       border: "2px solid var(--amber)", borderRadius: 6,
                       background: "var(--amber)", color: "#111",
                       cursor: canEdit && workBeId !== null ? "pointer" : "not-allowed",
@@ -2452,7 +3043,7 @@ export function WorkspaceShell() {
                   </button>
                 </div>
                 {remoteActionError && (
-                  <div style={{ padding: "4px 16px", fontSize: 11, color: "var(--red)", background: "var(--bg-elevated)" }}>
+                  <div style={{ padding: "4px 16px", fontSize: "calc(var(--ws-font, 14px) - 1px)", color: "var(--red)", background: "var(--bg-elevated)" }}>
                     {remoteActionError}
                   </div>
                 )}
@@ -2481,41 +3072,261 @@ export function WorkspaceShell() {
               </div>
   ) : null;
 
+  // FR-86 LLM reader-critic: proposals live in panel state — they
+  // are never links until a human confirms one, and confirmed cards
+  // become ordinary link_create calls. Provenance (model id) shows
+  // in the section header; after confirm, the link competes in the
+  // endorsement marketplace like any other.
+  const [llmProps, setLlmProps] = useState<{
+    status: "idle" | "loading" | "ready" | "error";
+    model: string;
+    backend: string;
+    cards: ProposalCard[];
+    error: string | null;
+  }>({ status: "idle", model: "", backend: "", cards: [], error: null });
+
+  const suggestConnections = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client || workBeId == null) return;
+    setLlmProps((s) => ({ ...s, status: "loading", error: null }));
+    try {
+      const result = await client.llmProposeConnections(workBeId);
+      // Belt-and-braces dedupe against links that already exist:
+      // each existing link contributes its excerpt on THIS work and
+      // the far end's title.
+      const titleFor = (wid: number | null | undefined) =>
+        wid == null ? null : (works.find((w) => w.work_id === wid)?.title ?? null);
+      const existing = transclusion.links.flatMap((l) => {
+        const ours = l.origin === workBeId ? l.origin_ref : l.destination === workBeId ? l.destination_ref : null;
+        const farWid = l.origin === workBeId ? l.destination : l.origin;
+        return ours?.excerpt ? [{ excerpt: ours.excerpt, farTitle: titleFor(farWid) }] : [];
+      });
+      const cards = dedupeProposals(
+        result.proposals.map(toCard),
+        existing,
+      );
+      setLlmProps({
+        status: "ready",
+        model: result.model,
+        backend: result.backend,
+        cards,
+        error: null,
+      });
+    } catch (e) {
+      setLlmProps((s) => ({
+        ...s,
+        status: "error",
+        error: e instanceof Error ? e.message : String(e),
+      }));
+    }
+  }, [clientRef, workBeId, works, transclusion.links]);
+
+  const confirmProposal = useCallback(
+    async (key: string) => {
+      const client = clientRef.current;
+      const card = llmProps.cards.find((c) => c.key === key);
+      if (!client || !card || workBeId == null) return;
+      setLlmProps((s) => ({
+        ...s,
+        cards: s.cards.map((c) => (c.key === key ? { ...c, status: "confirming" } : c)),
+      }));
+      try {
+        // Re-anchor the excerpt in the live text — the server's
+        // offsets were resolved against its snapshot and the work
+        // may have moved since the proposal arrived.
+        const span = anchorExcerpt(card.excerpt, text, card.start);
+        if (!span) {
+          throw new Error("passage no longer in the work — link would misanchor");
+        }
+        const farEndId = resolveFarEndWork(card.farEndTitle, works, workBeId);
+        if (card.farEndTitle && farEndId == null) {
+          throw new Error(`no work titled “${card.farEndTitle}” in the library`);
+        }
+        const linkId = await client.linkCreate(
+          workBeId,
+          farEndId ?? workBeId,
+          { excerpt: card.excerpt, start: span.start, end: span.end },
+          undefined,
+          undefined,
+          [card.typeId],
+        );
+        setLlmProps((s) => ({
+          ...s,
+          cards: s.cards.map((c) =>
+            c.key === key ? { ...c, status: "confirmed", linkId } : c,
+          ),
+        }));
+        // Refresh the links list so the new link shows immediately.
+        void transclusion.loadLinks(client, workBeId, works);
+      } catch (e) {
+        setLlmProps((s) => ({
+          ...s,
+          cards: s.cards.map((c) =>
+            c.key === key
+              ? { ...c, status: "error", error: e instanceof Error ? e.message : String(e) }
+              : c,
+          ),
+        }));
+      }
+    },
+    [clientRef, llmProps.cards, workBeId, text, works, transclusion],
+  );
+
+  const rejectProposal = useCallback((key: string) => {
+    setLlmProps((s) => ({
+      ...s,
+      cards: s.cards.map((c) => (c.key === key ? { ...c, status: "rejected" } : c)),
+    }));
+  }, []);
+
+  // ── FR-85 Phase 3b: the argument map ──────────────────────────────
+  // Selection is UI state only — the map itself derives from the
+  // link graph on every render and never persists.
+  const [argMapSelected, setArgMapSelected] = useState<string | null>(null);
+  const [argMapBusy, setArgMapBusy] = useState(false);
+
+  // Growing the map writes through the substrate: create the child
+  // work with the draft text (no focus switch — the map stays put),
+  // link it (Disagreement for objections, Reference for responses),
+  // and stamp responds_to so the tree nests exactly.
+  const addMapChild = useCallback(
+    async (parent: MapNode, kind: "objection" | "reason", text: string) => {
+      const client = clientRef.current;
+      if (!client || workBeId == null) return;
+      const parentWorkId = parent.workId ?? workBeId;
+      setArgMapBusy(true);
+      try {
+        const resp = (await client.sendRequest("work_create", {
+          edition: { text },
+        })) as Record<string, unknown>;
+        const val =
+          resp && typeof resp === "object" && "value" in resp ? resp.value : resp;
+        const childId =
+          typeof val === "number"
+            ? val
+            : val && typeof val === "object" && "work_id" in val
+              ? ((val as Record<string, unknown>).work_id as number)
+              : null;
+        if (childId == null) return;
+        await client.sendRequest("work_set_title", {
+          work_id: childId,
+          title: text.length > 80 ? text.slice(0, 80) : text,
+        });
+        const linkId = await client.linkCreate(
+          childId,
+          parentWorkId,
+          undefined,
+          undefined,
+          undefined,
+          [kind === "objection" ? 3 : 2],
+        );
+        if (parent.entryLinkId != null) {
+          await client.linkSetRespondsTo(linkId, parent.entryLinkId);
+        }
+        void transclusion.loadLinks(client, workBeId, works);
+      } finally {
+        setArgMapBusy(false);
+      }
+    },
+    [clientRef, workBeId, transclusion, works],
+  );
+
+
+  // FR-85 Phase 3: respond to a disagreement chain from the current
+  // work. Creates a Reference link to the criticism work carrying
+  // responds_to = <disagreement link id> — exact chain semantics.
+  // The current selection (if any) rides as the excerpt.
+  const respondToChain = useCallback(
+    async (rootLinkId: number, criticismWork: number) => {
+      const client = clientRef.current;
+      if (!client || workBeId == null) return;
+      if (criticismWork === workBeId) return;
+      try {
+        const sel =
+          selectionRange && selectionRange.end > selectionRange.start ? selectionRange : null;
+        const excerpt = sel ? text.slice(sel.start, sel.end) : undefined;
+        const linkId = await client.linkCreate(
+          workBeId,
+          criticismWork,
+          excerpt && sel ? { excerpt, start: sel.start, end: sel.end } : undefined,
+          undefined,
+          undefined,
+          [2], // Reference — a response references what it answers
+        );
+        await client.linkSetRespondsTo(linkId, rootLinkId);
+        void transclusion.loadLinks(client, workBeId, works);
+      } catch {
+        /* the chain row stays actionable — transient errors retry */
+      }
+    },
+    [clientRef, workBeId, selectionRange, text, works, transclusion],
+  );
+
+
   const rightPanelBody = (
     <>
             {rightPanelTab === "provenance" && (
               <div className="ws-provenance-full">
                 {/* Compact summary */}
                 <div className="ws-provenance-summary">
-                  <h4>Authorship</h4>
+                  <h4 style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    Authorship
+                    <button
+                      onClick={togglePairedAuthorColors}
+                      title="Paired colours: two ordered hues per author (distinguishes hundreds of authors; a single hue saturates at 25)"
+                      style={{
+                        fontSize: 9,
+                        padding: "1px 8px",
+                        borderRadius: 8,
+                        border: `1px solid ${pairedAuthorColorsOn ? "var(--accent, #58a6ff)" : "var(--border, #333)"}`,
+                        background: pairedAuthorColorsOn
+                          ? "linear-gradient(110deg, rgba(210,153,34,0.35) 0 50%, rgba(86,180,233,0.35) 50%)"
+                          : "transparent",
+                        color: "var(--text-dim, #999)",
+                        cursor: "pointer",
+                      }}
+                    >
+                      pair
+                    </button>
+                  </h4>
                   {authorStats.length === 0 ? (
                     <div className="ws-placeholder-sublabel">No attribution data</div>
                   ) : (
                     <ul className="ws-author-list">
-                      {authorStats.map((a) => (
-                        <li key={a.name} className="ws-author-row">
-                          <span className="ws-author-name">{a.name}</span>
-                          <span className="ws-author-bar">
-                            <span
-                              className="ws-author-bar-fill"
-                              style={{ width: `${Math.max(2, a.pct)}%`, background: authorColorPair(a.name).primary }}
-                            />
-                          </span>
-                          <span className="ws-author-pct">{a.pct.toFixed(0)}%</span>
-                        </li>
-                      ))}
+                      {authorStats.map((a) => {
+                        const [hueA, hueB] = authorOrderedPair(a.name);
+                        return (
+                          <li key={a.name} className="ws-author-row">
+                            <span className="ws-author-name">{a.name}</span>
+                            <span className="ws-author-bar">
+                              <span
+                                className="ws-author-bar-fill"
+                                style={{
+                                  width: `${Math.max(2, a.pct)}%`,
+                                  background: pairedAuthorColorsOn
+                                    ? `linear-gradient(110deg, ${hueA} 0 50%, ${hueB} 50%)`
+                                    : authorColorPair(a.name).primary,
+                                }}
+                              />
+                            </span>
+                            <span className="ws-author-pct">{a.pct.toFixed(0)}%</span>
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </div>
 
                 {/* Full detailed attribution — security-critical view */}
-                <AttributionPanel
-                  spans={resolvedAttributionSpans}
-                  logStatus={attributionLogStatus}
-                  documentLength={text.length}
-                  visible={true}
-                  workId={workBeId ?? undefined}
-                />
+                <ErrorBoundary label="attribution panel">
+                  <AttributionPanel
+                    spans={resolvedAttributionSpans}
+                    logStatus={attributionLogStatus}
+                    documentLength={text.length}
+                    visible={true}
+                    workId={workBeId ?? undefined}
+                  />
+                </ErrorBoundary>
 
                 <div className="ws-provenance-details">
                   <h4>Details</h4>
@@ -2560,6 +3371,174 @@ export function WorkspaceShell() {
                     + Add Link
                   </button>
                 )}
+                 {workBeId !== null && (
+                   <button
+                     type="button"
+                     className="ws-action-btn"
+                     style={{ width: "100%", marginBottom: 8, justifyContent: "center" }}
+                     onClick={() => void watchWork("links")}
+                     title="FR-80 detector: collect new links that land on this work (see More ▸ Detectors)"
+                   >
+                     ◉ Watch for Links
+                   </button>
+                 )}
+                 {/* FR-86: LLM reader-critic. The model reads the
+                     work, its connected works, and the library, then
+                     proposes typed connections. Proposals are NOT
+                     links — each needs a human confirm, and confirmed
+                     proposals become ordinary links. */}
+                 {workBeId !== null && (
+                   <>
+                     <button
+                       type="button"
+                       className="ws-action-btn"
+                       style={{
+                         width: "100%", marginBottom: 8, justifyContent: "center",
+                         borderColor: "var(--amber)",
+                         color: !crdt.llmEnabled || llmProps.status === "loading" ? "var(--text-dim)" : "var(--amber)",
+                       }}
+                       disabled={llmProps.status === "loading" || !crdt.llmEnabled}
+                       title={crdt.llmEnabled
+                         ? "Ask the server's LLM to read this work and propose connections — you confirm, edit, or reject each one"
+                         : "AI suggestions are not enabled on this server — an operator can enable them (OLLAMA_BASE_URL for local models, or OPENROUTER_API_KEY / GITHUB_TOKEN for hosted)"}
+                       onClick={() => void suggestConnections()}
+                     >
+                       {llmProps.status === "loading"
+                         ? "✨ reading… (may take a few minutes on a local model)"
+                         : "✨ Suggest connections"}
+                     </button>
+                     {!crdt.llmEnabled && (
+                       <div
+                         className="ws-conn-empty"
+                         style={{ marginBottom: 8, whiteSpace: "pre-wrap" }}
+                       >
+                         AI suggestions are not enabled on this server. An operator can
+                         enable them by starting it with OLLAMA_BASE_URL (local models)
+                         or OPENROUTER_API_KEY / GITHUB_TOKEN (hosted). Everything else
+                         works without AI.
+                       </div>
+                     )}
+                     {llmProps.status === "error" && (
+                       <div
+                         className="ws-conn-empty"
+                         style={{ marginBottom: 8, whiteSpace: "pre-wrap" }}
+                       >
+                         {llmProps.error}
+                       </div>
+                     )}
+                     {llmProps.cards.length > 0 && (
+                       <div className="ws-llm-proposals" style={{ marginBottom: 12 }}>
+                         <div
+                           style={{
+                             display: "flex", justifyContent: "space-between",
+                             alignItems: "baseline", padding: "4px 0",
+                           }}
+                         >
+                           <span
+                             style={{
+                               fontSize: 9, fontWeight: 600, textTransform: "uppercase",
+                               letterSpacing: 0.5, color: "var(--amber)",
+                             }}
+                           >
+                             Proposals ({llmProps.cards.filter((c) => c.status !== "rejected" && c.status !== "confirmed").length})
+                           </span>
+                           <span
+                             className="ws-placeholder-sublabel"
+                             style={{ fontSize: 9 }}
+                             title="Proposals are not links until you confirm them"
+                           >
+                             not yet links · {llmProps.model}
+                           </span>
+                         </div>
+                         {llmProps.cards.map((card) => {
+                           if (card.status === "rejected") return null;
+                           const farEndId = resolveFarEndWork(card.farEndTitle, works, workBeId);
+                           const color = linkTypeColor(card.typeId);
+                           return (
+                             <div
+                               key={card.key}
+                               style={{
+                                 border: `1px dashed ${card.status === "confirmed" ? "var(--green)" : color + "80"}`,
+                                 borderRadius: 6, padding: "6px 8px", marginBottom: 6,
+                                 opacity: card.status === "confirmed" ? 0.65 : 1,
+                               }}
+                             >
+                               <div style={{ display: "flex", gap: 6, alignItems: "baseline" }}>
+                                 <span
+                                   style={{
+                                     fontSize: 9, fontWeight: 700, color,
+                                     border: `1px solid ${color}60`, borderRadius: 4,
+                                     padding: "0 4px", flexShrink: 0,
+                                   }}
+                                 >
+                                   {linkTypeName(card.typeId)}
+                                 </span>
+                                 {card.farEndTitle ? (
+                                   <span style={{ fontSize: 10, color: "var(--text)" }}>
+                                     → {card.farEndTitle}
+                                     {farEndId == null && (
+                                       <span style={{ color: "var(--red, #f85149)" }} title="No matching work in the library — confirm disabled">
+                                         {" "}⚠ unmatched
+                                       </span>
+                                     )}
+                                   </span>
+                                 ) : (
+                                   <span style={{ fontSize: 10, color: "var(--text-dim)" }}>same document</span>
+                                 )}
+                               </div>
+                               <div style={{ fontSize: 10, margin: "4px 0", color: "var(--text)" }}>
+                                 “{card.excerpt.length > 90 ? card.excerpt.slice(0, 90) + "…" : card.excerpt}”
+                               </div>
+                               {card.reasoning && (
+                                 <div style={{ fontSize: 9, color: "var(--text-dim)", fontStyle: "italic", marginBottom: 4 }}>
+                                   {card.reasoning.length > 140 ? card.reasoning.slice(0, 140) + "…" : card.reasoning}
+                                 </div>
+                               )}
+                               {card.status === "error" && card.error && (
+                                 <div style={{ fontSize: 9, color: "var(--red, #f85149)" }}>✗ {card.error}</div>
+                               )}
+                               {card.status === "confirmed" ? (
+                                 <div style={{ fontSize: 9, color: "var(--green)" }}>
+                                   ✓ confirmed — link #{card.linkId}
+                                 </div>
+                               ) : card.status === "confirming" ? (
+                                 <div style={{ fontSize: 9, color: "var(--text-dim)" }}>creating…</div>
+                               ) : (
+                                 <div style={{ display: "flex", gap: 6 }}>
+                                   <button
+                                     type="button"
+                                      disabled={card.farEndTitle != null && farEndId == null}
+                                     onClick={() => void confirmProposal(card.key)}
+                                     style={{
+                                       fontSize: 9, background: "none",
+                                       border: "1px solid var(--green)", borderRadius: 4,
+                                       color: "var(--green)", padding: "1px 8px", cursor: "pointer",
+                                     }}
+                                     title="Create this link (you can adjust it afterwards like any link)"
+                                   >
+                                     ✓ Confirm
+                                   </button>
+                                   <button
+                                     type="button"
+                                     onClick={() => rejectProposal(card.key)}
+                                     style={{
+                                       fontSize: 9, background: "none",
+                                       border: "1px solid var(--border)", borderRadius: 4,
+                                       color: "var(--text-dim)", padding: "1px 8px", cursor: "pointer",
+                                     }}
+                                     title="Dismiss this proposal — nothing is created"
+                                   >
+                                     ✕ Dismiss
+                                   </button>
+                                 </div>
+                               )}
+                             </div>
+                           );
+                         })}
+                       </div>
+                     )}
+                   </>
+                 )}
                 {/* Link type filter */}
                 {transclusion.links.length > 0 && (
                   <div className="ws-link-filters">
@@ -2665,66 +3644,309 @@ export function WorkspaceShell() {
                       </div>
                     ) : null;
 
-                    return filteredLinks.length === 0 ? (
-                      <div>
-                        {openEndsBlock}
-                        <div className="ws-conn-empty">
-                        {transclusion.links.length === 0 ? (
-                          <>
-                            {"No outbound links. Select text and click \u201cLink\u201d to create one."}
-                            {courseEntryId !== null && (
-                              <>
-                                {" New here? "}
-                                <a
-                                  onClick={() => selectWork(courseEntryId)}
-                                  style={{ color: "var(--accent-blue, #58a6ff)", cursor: "pointer", textDecoration: "underline" }}
-                                >
-                                  Learn in five lessons {"\u2192"}
-                                </a>
-                              </>
-                            )}
-                          </>
-                        ) : (
-                          "No links match the active filter."
-                        )}
-                        </div>
-                      </div>
-                    ) : (
-                      <div>
-                        {openEndsBlock}
-                        {filteredLinks.map((link) => {
+                     return filteredLinks.length === 0 ? (
+                       <div>
+                         {openEndsBlock}
+                         <div className="ws-conn-empty">
+                         {transclusion.links.length === 0 ? (
+                           <>
+                             {"No outbound links. Select text and click \u201cLink\u201d to create one."}
+                             {courseEntryId !== null && (
+                               <>
+                                 {" New here? "}
+                                 <a
+                                   onClick={() => selectWork(courseEntryId)}
+                                   style={{ color: "var(--accent-blue, #58a6ff)", cursor: "pointer", textDecoration: "underline" }}
+                                 >
+                                   Learn in five lessons {"\u2192"}
+                                 </a>
+                               </>
+                             )}
+                           </>
+                         ) : (
+                           "No links match the active filter."
+                         )}
+                         </div>
+                       </div>
+                     ) : (
+                       <div>
+                         {openEndsBlock}
+                         {/* FR-85: Argument chains — Disagreements render as
+                             threaded argument trees (dispute → response →
+                             counter), sorted by endorsement weight
+                             (best-against first), with dispute status. */}
+                         {(() => {
+                           if (workBeId == null) return null;
+                           const { status, chains } = computeDisputeStatus(workBeId, transclusion.links);
+                           if (chains.length === 0) return null;
+                           const sorted = sortChainsBestFirst(chains);
+                           return (
+                             <div className="ws-argument-chains" style={{ marginBottom: 12 }}>
+                               <div style={{ fontSize: 9, fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5, color: "var(--red, #f85149)", padding: "4px 0" }}>
+                                 Arguments ({sorted.length}) — {status}
+                               </div>
+                               {sorted.map((chain) => (
+                                 <div key={`chain-${chain.root.link_id}`} style={{ marginBottom: 8, paddingLeft: 8, borderLeft: "2px solid var(--red, #f85149)" }}>
+                                   {/* Root: the Disagreement */}
+                                   <div className="ws-conn-item" style={{ cursor: "pointer" }} onClick={() => chain.root.jump_target && selectWork(chain.root.jump_target.work_id)}>
+                                     <div className="ws-conn-title-row">
+                                       <span style={{ fontSize: 10, fontWeight: 700, color: "var(--red, #f85149)" }}>{"\u2691"}</span>
+                                       <span className="ws-conn-title" style={{ fontSize: 11 }}>
+                                         {"\u2190 "}{chain.root.origin_title || `Work 0x${chain.root.origin.toString(16)}`}
+                                       </span>
+                                       {chain.root.author_name && (
+                                         <span style={{ fontSize: 9, color: "var(--green)" }}>· {chain.root.author_name}</span>
+                                       )}
+                                        <span style={{ fontSize: 9, color: "var(--text-dim)" }}>· {chain.weight} endorse{chain.weight === 1 ? "" : "s"}</span>
+                                        {chain.status === "disputed" && (
+                                          <span style={{ fontSize: 9, color: "var(--amber)", fontWeight: 600 }}>· awaiting response</span>
+                                        )}
+                                        {chain.status === "disputed" && chain.root.origin !== workBeId && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void respondToChain(chain.root.link_id, chain.root.origin);
+                                            }}
+                                            style={{
+                                              fontSize: 9, background: "none",
+                                              border: "1px solid var(--amber)", borderRadius: 4,
+                                              color: "var(--amber)", padding: "0 6px", cursor: "pointer",
+                                              marginLeft: 4,
+                                            }}
+                                            title={`Respond from this work${selectionRange && selectionRange.end > selectionRange.start ? " — your selection rides as the excerpt" : " — select text first to anchor an excerpt"}`}
+                                          >
+                                            {"\u21a9 respond"}
+                                          </button>
+                                        )}
+                                     </div>
+                                     {chain.root.origin_ref?.excerpt && (
+                                       <div className="ws-conn-excerpt" style={{ fontSize: 10 }}>
+                                         {"\u201c"}{chain.root.origin_ref.excerpt.slice(0, 60)}{"\u201d"}
+                                       </div>
+                                     )}
+                                   </div>
+                                   {/* Responses */}
+                                   {chain.responses.map((resp) => (
+                                     <div key={`resp-${resp.link_id}`} className="ws-conn-item" style={{ paddingLeft: 14, cursor: "pointer" }} onClick={() => resp.jump_target && selectWork(resp.jump_target.work_id)}>
+                                       <div className="ws-conn-title-row">
+                                         <span style={{ fontSize: 10, color: "var(--accent-blue, #58a6ff)" }}>{"\u21b3"}</span>
+                                         <span className="ws-conn-title" style={{ fontSize: 11 }}>
+                                           {resp.origin_title || `Work 0x${resp.origin.toString(16)}`}
+                                         </span>
+                                         {resp.author_name && (
+                                           <span style={{ fontSize: 9, color: "var(--green)" }}>· {resp.author_name}</span>
+                                         )}
+                                         <span style={{ fontSize: 9, color: "var(--text-dim)" }}>· {chainLinkWeight(resp)}</span>
+                                       </div>
+                                       {resp.origin_ref?.excerpt && (
+                                         <div className="ws-conn-excerpt" style={{ fontSize: 10 }}>
+                                           {"\u201c"}{resp.origin_ref.excerpt.slice(0, 60)}{"\u201d"}
+                                         </div>
+                                       )}
+                                     </div>
+                                   ))}
+                                 </div>
+                               ))}
+                             </div>
+                           );
+                         })()}
+                         {/* Grouped by far-end work: sort links by the
+                             work on the other end, render a group header
+                             when it changes, then show each connection
+                             with its type badge and excerpt underneath.
+                             Replaces the old flat list that repeated the
+                             work title for every link. */}
+                         {[...filteredLinks]
+                           .sort((a, b) => {
+                             const aEnd = (a.link_types || []).includes(6) ? -1 : (a.destination ?? a.origin);
+                             const bEnd = (b.link_types || []).includes(6) ? -1 : (b.destination ?? b.origin);
+                             return aEnd - bEnd;
+                           })
+                           .map((link, sortedIndex, sortedArr) => {
                       const isWebLink = (link.link_types || []).includes(6);
                       const destUrl = link.destination_ref?.excerpt;
                       const ends = linkEnds(link);
                       const extraEnds = ends.filter((e) => e.name !== "origin" && e.name !== "destination" && e.workId !== null && e.workId !== workBeId);
                       const multi = isMultiEnded(link);
+                      const comparable =
+                        multi ||
+                        (link.destination != null && link.destination !== link.origin);
                       const destTitle = isWebLink && destUrl
                         ? destUrl
                         : (link.destination_title || `Work 0x${link.destination.toString(16)}`);
-                      const typeNames = (link.link_types || []).map(
-                        (tid) => DEFAULT_LINK_TYPES.find((t) => t.type_id === tid)?.name || `type ${tid}`
-                      );
+                       const typeNames = (link.link_types || []).map(
+                         (tid) =>
+                           transclusion.linkTypes.find((t) => t.type_id === tid)?.name ||
+                           DEFAULT_LINK_TYPES.find((t) => t.type_id === tid)?.name ||
+                           `type ${tid}`
+                       );
                       const notif = notifyStatus(link);
                       const reload = () => {
                         if (clientRef.current && workBeId !== null) {
                           void loadLinks(clientRef.current, workBeId, works);
                         }
                       };
+                      // Grouping: detect if this link's far-end differs
+                      // from the previous one → render a group header
+                      const farEnd = isWebLink ? -1 : (link.destination ?? link.origin);
+                      const prevLink = sortedIndex > 0 ? sortedArr[sortedIndex - 1] : null;
+                      const prevFarEnd = prevLink
+                        ? ((prevLink.link_types || []).includes(6) ? -1 : (prevLink.destination ?? prevLink.origin))
+                        : null;
+                      const isNewGroup = sortedIndex === 0 || farEnd !== prevFarEnd;
+                      // Count links in this group (for the header)
+                      const groupCount = isNewGroup
+                        ? sortedArr.filter(l => {
+                            const lEnd = (l.link_types || []).includes(6) ? -1 : (l.destination ?? l.origin);
+                            return lEnd === farEnd;
+                          }).length
+                        : 0;
+                      // The excerpt for this connection
+                      const connExcerpt = link.origin === workBeId
+                        ? (link.origin_ref?.excerpt || link.destination_ref?.excerpt || "")
+                        : (link.destination_ref?.excerpt || link.origin_ref?.excerpt || "");
+                      const direction = link.origin === workBeId ? "→" : "←";
+                       const typeColor = (link.link_types ?? []).length > 0
+                         ? (WS_LINK_TYPE_STYLES[link.link_types![0]] ??
+                            WS_CUSTOM_PALETTE[link.link_types![0] % WS_CUSTOM_PALETTE.length] ??
+                            "#8b949e")
+                         : "#8b949e";
                       return (
-                        <div
-                          key={link.link_id}
-                          className="ws-conn-item"
-                          onClick={() => !isWebLink && !multi && selectWork(link.destination)}
-                          title={isWebLink && destUrl ? destUrl : undefined}
-                        >
-                          <div className="ws-conn-title-row">
-                            <div className="ws-conn-title">
+                        <React.Fragment key={link.link_id}>
+                          {isNewGroup && (
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 6,
+                                padding: "5px 10px",
+                                marginTop: 6,
+                                background: "rgba(88,166,255,0.06)",
+                                borderBottom: "1px solid var(--border, #30363d)",
+                                borderRadius: "4px 4px 0 0",
+                                cursor: isWebLink ? "default" : "pointer",
+                                fontSize: "var(--ws-font, 14px)",
+                                fontWeight: 600,
+                                color: "var(--text, #e6edf3)",
+                              }}
+                              onClick={() => !isWebLink && farEnd > 0 && selectWork(farEnd)}
+                              title={isWebLink ? destTitle : `Open "${destTitle}"`}
+                            >
                               {isWebLink ? "🔗 " : ""}{destTitle}
                               {!isWebLink && (() => {
-                                const dl = licenseCache.get(link.destination);
+                                const dl = licenseCache.get(farEnd);
                                 const di = dl ? LICENSES.find((l) => l.value === dl) : null;
                                 return di && dl !== "all-rights-reserved" ? <span className="ws-work-license-badge" title={di.label}>{di.short}</span> : null;
                               })()}
+                              <span style={{ fontSize: 10, fontWeight: 400, color: "var(--text-dim, #8b949e)" }}>
+                                {groupCount} {groupCount === 1 ? "connection" : "connections"}
+                              </span>
+                            </div>
+                          )}
+                        <div
+                          className="ws-conn-item"
+                          onClick={() => !isWebLink && !multi && selectWork(link.destination)}
+                          title={isWebLink && destUrl ? destUrl : undefined}
+                          style={{ paddingLeft: 14, borderLeft: `2px solid ${typeColor}60` }}
+                        >
+                          <div className="ws-conn-title-row">
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1 }}>
+                              <span style={{ fontSize: 10, color: "#8b949e", flexShrink: 0 }} title={direction === "→" ? "outgoing" : "incoming (backlink)"}>
+                                {direction}
+                              </span>
+                              {/* Type display: editable sessions get ONE colored
+                                  select (badge + picker merged — no duplicate
+                                  "Comment Comment ▾"); read-only keeps plain
+                                  badges. Extra types beyond the first render as
+                                  trailing badges either way. */}
+                              {(() => {
+                                const firstType = link.link_types?.[0] ?? 0;
+                                const firstColor =
+                                  WS_LINK_TYPE_STYLES[firstType] ??
+                                  WS_CUSTOM_PALETTE[firstType % WS_CUSTOM_PALETTE.length];
+                                const extraBadges = typeNames.slice(1).map((tn, i) => {
+                                  const t = link.link_types?.[i + 1] ?? 0;
+                                  const c = WS_LINK_TYPE_STYLES[t] ?? WS_CUSTOM_PALETTE[t % WS_CUSTOM_PALETTE.length];
+                                  return (
+                                    <span
+                                      key={`x-${i}`}
+                                      className="ws-conn-type-badge"
+                                      style={{ background: c + "20", color: c, borderColor: c + "60" }}
+                                    >
+                                      {tn}
+                                    </span>
+                                  );
+                                });
+                                if (!canEdit) {
+                                  return (
+                                    <>
+                                      <span
+                                        className="ws-conn-type-badge"
+                                        style={{ background: firstColor + "20", color: firstColor, borderColor: firstColor + "60", flexShrink: 0 }}
+                                      >
+                                        {typeNames[0] ?? "link"}
+                                      </span>
+                                      {extraBadges}
+                                    </>
+                                  );
+                                }
+                                return (
+                                  <>
+                                    <select
+                                      className="ws-conn-type-badge"
+                                      value={firstType}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onChange={async (e) => {
+                                        e.stopPropagation();
+                                        const client = clientRef.current;
+                                        if (!client) return;
+                                        try {
+                                          await client.linkSetTypes(link.link_id, [parseInt(e.target.value, 10)]);
+                                          if (workBeId !== null) {
+                                            void loadLinks(client, workBeId, works);
+                                          }
+                                        } catch { /* best-effort */ }
+                                      }}
+                                      title="Change link type"
+                                      style={{
+                                        background: firstColor + "20",
+                                        border: `1px solid ${firstColor}60`,
+                                        color: firstColor,
+                                        fontSize: 10,
+                                        padding: "1px 18px 1px 6px",
+                                        cursor: "pointer",
+                                        borderRadius: 4,
+                                        flexShrink: 0,
+                                        /* The badge sits in a minWidth:0 flex row —
+                                           without these the native select overflows
+                                           its box and paints over the endorsement
+                                           badge / author beside it. */
+                                        appearance: "none",
+                                        WebkitAppearance: "none",
+                                        backgroundImage:
+                                          "linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%)",
+                                        backgroundPosition:
+                                          "calc(100% - 9px) calc(50% - 1px), calc(100% - 5px) calc(50% - 1px)",
+                                        backgroundSize: "4px 4px, 4px 4px",
+                                        backgroundRepeat: "no-repeat",
+                                      }}
+                                    >
+                                      <option value={1}>Comment</option>
+                                      <option value={2}>Reference</option>
+                                      <option value={3}>Disagreement</option>
+                                      <option value={4}>Quotation</option>
+                                      <option value={5}>See Also</option>
+                                    </select>
+                                    {extraBadges}
+                                  </>
+                                );
+                              })()}
+                              {connExcerpt && (
+                                <span style={{ fontSize: "calc(var(--ws-font, 14px) - 1px)", color: "var(--text-dim, #8b949e)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: "1 1 0%", minWidth: 0 }}>
+                                  &ldquo;{connExcerpt.slice(0, 50)}{connExcerpt.length > 50 ? "…" : ""}&rdquo;
+                                </span>
+                              )}
                               {link.home_document != null && link.home_document !== workBeId && (
                                 <span
                                   style={{ fontSize: 10, marginLeft: 4, color: "#8b949e", cursor: "pointer" }}
@@ -2734,12 +3956,33 @@ export function WorkspaceShell() {
                                     if (link.home_document != null) selectWork(link.home_document);
                                   }}
                                 >
-                                  ⌂ home
+                                  ⌂
                                 </span>
                               )}
                             </div>
-                            <div style={{ display: "flex", gap: 4 }}>
-                              {(link.endorsement_count ?? 0) > 1 && (
+                            <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                              {(link.endorsements?.length ?? 0) > 0 ? (
+                                <span
+                                  className="ws-conn-type-badge"
+                                  style={{ background: "#3fb95015", color: "#3fb950", borderColor: "#3fb95040", display: "inline-flex", gap: 4, alignItems: "center" }}
+                                  title={link.endorsements!.map((e) => `${e.kind === "author" ? "author" : "vouch"}: ${e.name ?? "club 0x" + e.club_id.toString(16)}`).join("\n")}
+                                >
+                                  {(() => {
+                                    // Named-first: the trust claim is WHO vouched.
+                                    // Sybils can mint identities; they cannot become
+                                    // someone the viewer already trusts.
+                                    const vouchers = link.endorsements!.filter((e) => e.kind !== "author");
+                                    const shown = vouchers.slice(0, 2).map((e) => e.name ?? "0x" + e.club_id.toString(16));
+                                    const rest = vouchers.length - shown.length;
+                                    return (
+                                      <>
+                                        {shown.length > 0 && <span>✓ {shown.join(", ")}{rest > 0 ? ` +${rest}` : ""}</span>}
+                                        {shown.length === 0 && <span>✓ author</span>}
+                                      </>
+                                    );
+                                  })()}
+                                </span>
+                              ) : (link.endorsement_count ?? 0) > 1 ? (
                                 <span
                                   className="ws-conn-type-badge"
                                   style={{ background: "#3fb95015", color: "#3fb950", borderColor: "#3fb95040" }}
@@ -2747,51 +3990,20 @@ export function WorkspaceShell() {
                                 >
                                   ✓ {(link.endorsement_count ?? 1) - 1}
                                 </span>
-                              )}
-                              {link.link_contested && (
-                                <span
-                                  className="ws-conn-type-badge"
-                                  style={{ background: "#f8514915", color: "#f85149", borderColor: "#f8514940" }}
-                                  title="Contested — endorsements withdrawn"
-                                >
-                                  ⚠ contested
-                                </span>
-                              )}
-                              {canEdit && (
-                                <select
-                                  className="ws-conn-type-badge"
-                                  value={link.link_types?.[0] ?? 0}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onChange={async (e) => {
-                                    e.stopPropagation();
-                                    const client = clientRef.current;
-                                    if (!client) return;
-                                    try {
-                                      await client.linkSetTypes(link.link_id, [parseInt(e.target.value, 10)]);
-                                      if (workBeId !== null) {
-                                        void loadLinks(client, workBeId, works);
-                                      }
-                                    } catch { /* best-effort */ }
-                                  }}
-                                  title="Change link type"
-                                  style={{
-                                    background: "var(--bg, #161b22)",
-                                    border: "1px solid var(--border, #30363d)",
-                                    color: "var(--text, #e6edf3)",
-                                    fontSize: 10,
-                                    padding: "1px 4px",
-                                    cursor: "pointer",
-                                    borderRadius: 4,
-                                  }}
-                                >
-                                  <option value={1}>Comment</option>
-                                  <option value={2}>Reference</option>
-                                  <option value={3}>Disagreement</option>
-                                  <option value={4}>Quotation</option>
-                                  <option value={5}>See Also</option>
-                                </select>
-                              )}
-                              {canEdit && (
+                              ) : null}
+                               {link.link_contested && (
+                                 <span
+                                   className="ws-conn-type-badge"
+                                   style={{ background: "#f8514915", color: "#f85149", borderColor: "#f8514940" }}
+                                   title="Contested — endorsements withdrawn"
+                                 >
+                                   ⚠ contested
+                                 </span>
+                               )}
+                               {/* Type picker lives in the title row now —
+                                   badge and dropdown merged (was
+                                   "Comment [Comment ▾]"). */}
+                               {canEdit && (
                                 <button
                                   className="ws-conn-delete"
                                   title="Vouch for this connection (endorse)"
@@ -2811,7 +4023,7 @@ export function WorkspaceShell() {
                                   ✓
                                 </button>
                               )}
-                              {multi && (
+                              {comparable && (
                                 <button
                                   className="ws-conn-delete"
                                   title="Compare all ends side by side"
@@ -2851,7 +4063,7 @@ export function WorkspaceShell() {
                             </div>
                           </div>
                           {extraEnds.length > 0 && (
-                            <div style={{ fontSize: 11, color: "#8b949e", marginTop: 2 }}>
+                            <div style={{ fontSize: "calc(var(--ws-font, 14px) - 1px)", color: "#8b949e", marginTop: 2 }}>
                               {"+ "}
                               {extraEnds.map((e, i) => {
                                 const w = works.find((x) => x.work_id === e.workId);
@@ -2883,20 +4095,12 @@ export function WorkspaceShell() {
                               })}
                             </div>
                           )}
-                          {typeNames.length > 0 && (
-                            <div className="ws-conn-types">
-                              {typeNames.map((tn, i) => {
-                                const lt = DEFAULT_LINK_TYPES.find((t) => t.name === tn);
-                                return (
-                                  <span
-                                    key={i}
-                                    className="ws-conn-type-badge"
-                                    style={lt ? { background: lt.color + "20", color: lt.color, borderColor: lt.color + "60" } : {}}
-                                  >
-                                    {tn}
-                                  </span>
-                                );
-                              })}
+                           {/* Type badges are now shown inline in the title
+                               row (direction + type + excerpt). This section
+                               only renders clickable type-definition links
+                               (type_ends) — no duplicate badges. */}
+                           {(link.type_ends ?? []).length > 0 && (
+                             <div className="ws-conn-types">
                               {(link.type_ends ?? []).map(([tid, defWork], i) => {
                                 const t = DEFAULT_LINK_TYPES.find((x) => x.type_id === tid);
                                 if (!t) return null;
@@ -2925,9 +4129,10 @@ export function WorkspaceShell() {
                             </div>
                           )}
                           </div>
-                        );
+                        </React.Fragment>
+                      );
                       })}
-                      </div>
+                       </div>
                     );
                   })()}
                   </div>
@@ -3007,7 +4212,7 @@ export function WorkspaceShell() {
                           <div className="ws-conn-title">
                             ↗ {sourceTitle}
                             {sr.source_changed && (
-                              <span style={{ color: "#d29922", fontSize: 11, marginLeft: 4 }} title="Source was edited after this transclusion was created">
+                              <span style={{ color: "#d29922", fontSize: "calc(var(--ws-font, 14px) - 1px)", marginLeft: 4 }} title="Source was edited after this transclusion was created">
                                 ⚠ changed
                               </span>
                             )}
@@ -3057,8 +4262,29 @@ export function WorkspaceShell() {
                   )}
                 </div>
               </div>
-            )}
-            {rightPanelTab === "trails" && (
+             )}
+             {rightPanelTab === "map" && (
+               <div className="ws-map-tab">
+                 {/* FR-85 Phase 3b: the argument map — derived from
+                     the same link graph the Links panel renders, so
+                     the two surfaces can never disagree. */}
+                 {workBeId != null ? (
+                   <ArgumentMap
+                     rootWorkId={workBeId}
+                     links={transclusion.links}
+                     rootLabel={workMeta?.title || undefined}
+                     selectedId={argMapSelected}
+                     onSelect={setArgMapSelected}
+                     onJump={(wid) => selectWork(wid)}
+                     onAddChild={canEdit ? (parent, kind, text) => void addMapChild(parent, kind, text) : undefined}
+                     busy={argMapBusy}
+                   />
+                 ) : (
+                   <div className="ws-placeholder-sublabel">Open a work to map its argument.</div>
+                 )}
+               </div>
+             )}
+             {rightPanelTab === "trails" && (
               <div className="ws-trails-tab">
                 <div className="ws-trails-tab-header">
                   <span>Trails through this work</span>
@@ -3190,6 +4416,15 @@ export function WorkspaceShell() {
                 />
               </div>
             )}
+            {rightPanelTab === "skills" && (
+              <SkillsPanel
+                client={connected ? clientRef.current : null}
+                identity={identity}
+                currentWorkId={workBeId}
+                works={works}
+                onSelectWork={selectWork}
+              />
+            )}
             {rightPanelTab === "servers" && (
               <ServerDirectoryPanel
                 client={connected ? clientRef.current : null}
@@ -3216,6 +4451,88 @@ export function WorkspaceShell() {
             )}
             {rightPanelTab === "more" && (
               <div className="ws-more-tab">
+                {/* FR-80: detectors — the collection is the record */}
+                <div className="ws-conn-header" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span>Detectors</span>
+                  {detectorUnread > 0 && (
+                    <span style={{ background: "#39d2c0", color: "#0d1117", borderRadius: 8, fontSize: 10, fontWeight: 700, padding: "1px 6px" }}>
+                      {detectorUnread} new
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: "calc(var(--ws-font, 14px) - 1px)", color: "var(--text-dim)", margin: "4px 0 8px" }}>
+                  Persistent watches: link detectors collect new links landing on a work; revision detectors collect new revisions.
+                </div>
+                {workBeId !== null && (
+                  <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+                    <button type="button" className="ws-action-btn" style={{ flex: 1, justifyContent: "center" }} onClick={() => void watchWork("links")}>
+                      ◉ Watch this work (links)
+                    </button>
+                    <button type="button" className="ws-action-btn" style={{ flex: 1, justifyContent: "center" }} onClick={() => void watchWork("revisions")}>
+                      ◉ Watch (revisions)
+                    </button>
+                  </div>
+                )}
+                {detectors.length === 0 ? (
+                  <div style={{ fontSize: "var(--ws-font, 14px)", color: "var(--text-dim)", marginBottom: 10 }}>
+                    No watches yet. Plant one from the Links panel or the buttons above.
+                  </div>
+                ) : (
+                  detectors.map((d) => {
+                    const title = works.find((w) => w.work_id === d.work_id)?.title ?? `0x${d.work_id.toString(16)}`;
+                    const typeNames = (d.match?.link_types ?? [])
+                      .map((t) => DEFAULT_LINK_TYPES.find((dt) => dt.type_id === t)?.name ?? `type ${t}`)
+                      .join(", ");
+                    return (
+                      <div key={d.detector_id} style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "8px 10px", marginBottom: 8, fontSize: 12 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span style={{ fontWeight: 600 }}>{d.kind === "links" ? "Links" : "Revisions"}</span>
+                          <span style={{ color: "var(--text-dim)" }}>on</span>
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }} title={title}>{title}</span>
+                          {d.unread > 0 && (
+                            <span style={{ background: "#39d2c0", color: "#0d1117", borderRadius: 8, fontSize: 10, fontWeight: 700, padding: "1px 6px" }}>
+                              {d.unread}
+                            </span>
+                          )}
+                        </div>
+                        {typeNames && <div style={{ fontSize: "calc(var(--ws-font, 14px) - 1px)", color: "var(--text-dim)", marginTop: 2 }}>types: {typeNames}</div>}
+                        {d.hits.length > 0 && (
+                          <div style={{ fontSize: "calc(var(--ws-font, 14px) - 1px)", color: "var(--text-dim)", marginTop: 4 }}>
+                            {d.hits.slice(-3).map((h, i) => (
+                              <div key={i}>
+                                {h.link_id ? `link 0x${h.link_id.toString(16)}` : `revision ${h.revision}`} · {new Date(h.at * 1000).toLocaleDateString()}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                          {d.unread > 0 && (
+                            <button
+                              type="button"
+                              className="ws-action-btn"
+                              style={{ padding: "2px 10px", fontSize: 11 }}
+                              onClick={() => {
+                                clientRef.current?.detectorAck(d.detector_id).then(() => refreshDetectors());
+                              }}
+                            >
+                              Ack {d.unread}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="ws-action-btn"
+                            style={{ padding: "2px 10px", fontSize: 11 }}
+                            onClick={() => {
+                              clientRef.current?.detectorDelete(d.detector_id).then(() => refreshDetectors());
+                            }}
+                          >
+                            Stop watching
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
                 {imageEntries.length > 0 && (
                   <div className="ws-image-gallery">
                     <div className="ws-conn-header">Images ({imageEntries.length})</div>
@@ -3265,15 +4582,134 @@ export function WorkspaceShell() {
                   className="ws-more-tab-btn"
                   onClick={() => window.open(`/?work=${workIdDisplay}`, "_blank")}
                 >
-                  Open in classic editor
+                  Open in Parallel view
                 </button>
               </div>
             )}
     </>
   );
 
+  // ── FR-84 split authoring: derived ends + handlers ──────────────
+  const openBeside = useCallback((id: number) => {
+    setPanes((prev) => addPane(prev, id));
+  }, []);
+
+  const closePane = useCallback((key: string) => {
+    setPanes((prev) => removePane(prev, key));
+  }, []);
+
+  const rememberPaneScroll = useCallback((key: string, top: number) => {
+    setPanes((prev) => setPaneScroll(prev, key, top));
+  }, []);
+
+  const holdFromPane = useCallback((key: string, sel: WorkPaneSelection) => {
+    setPanes((prev) => setPaneHeld(prev, key, sel));
+  }, []);
+
+  // Promotion: this pane's work takes the editing focus; the old
+  // primary stays visible by becoming a pane (no lost context).
+  const promotePane = useCallback(
+    (paneWorkId: number) => {
+      if (paneWorkId === workBeId) return;
+      setPanes((prev) => {
+        let next = prev;
+        if (workBeId != null) next = addPane(next, workBeId);
+        return removePane(next, panes.find((p) => p.workId === paneWorkId)?.key ?? "");
+      });
+      selectWork(paneWorkId);
+    },
+    [workBeId, panes, selectWork],
+  );
+
+  const mainEnd: PaneEnd | null = useMemo(() => {
+    if (workBeId == null || !selectionRange || selectionRange.end <= selectionRange.start) {
+      return null;
+    }
+    const src = getSourceText();
+    return {
+      workId: workBeId,
+      start: selectionRange.start,
+      end: selectionRange.end,
+      text: src.slice(selectionRange.start, selectionRange.end),
+    };
+  }, [workBeId, selectionRange, getSourceText]);
+
+  const heldFromPanes = useMemo<PaneEnd[]>(
+    () =>
+      heldEnds(panes).map((e) => ({
+        workId: e.workId,
+        start: e.start,
+        end: e.end,
+        text: e.text,
+      })),
+    [panes],
+  );
+
+  // The two-ended create: held ends pair first (they survive
+  // selection moves — the browser has one selection), falling back
+  // to live selections (main selection or pane selection) for the
+  // select+select fast path. More than two held = slice 4's gather.
+  const connectPair: [PaneEnd, PaneEnd] | null = useMemo(() => {
+    const liveEnd: PaneEnd | null =
+      paneLive && paneLive.sel.end > paneLive.sel.start
+        ? {
+            workId: paneLive.workId,
+            start: paneLive.sel.start,
+            end: paneLive.sel.end,
+            text: paneLive.sel.text,
+          }
+        : null;
+    const farCandidates = heldFromPanes.length > 0 ? heldFromPanes : liveEnd ? [liveEnd] : [];
+    const nearCandidates = mainHeld ?? mainEnd;
+    const candidates = nearCandidates ? [nearCandidates, ...farCandidates] : farCandidates;
+    if (candidates.length >= 2 && canConnect(candidates[0], candidates[1])) {
+      return [candidates[0], candidates[1]];
+    }
+    return null;
+  }, [mainEnd, mainHeld, heldFromPanes, paneLive]);
+
+  const [paneConnectType, setPaneConnectType] = useState(2); // Reference
+  const createPaneConnection = useCallback(async () => {
+    const c = clientRef.current;
+    if (!c || !connectPair) return;
+    const [a, b] = connectPair;
+    const { originRef, destinationRef } = buildLinkRefs(a, b);
+    try {
+      const linkId = await c.linkCreate(a.workId, b.workId, originRef, destinationRef);
+      if (paneConnectType) {
+        await c.linkSetTypes(linkId, [paneConnectType]);
+      }
+      showToast(`✓ Connected “${chipExcerpt(a.text, 20)}” → “${chipExcerpt(b.text, 20)}”`);
+      setPanes((prev) => prev.map((p) => (p.held ? { ...p, held: null } : p)));
+      setPaneLive(null);
+      setMainHeld(null);
+      setSelectionRange(null);
+      if (workBeId != null) loadLinks(c, workBeId, works);
+    } catch (e) {
+      showToast("Connection failed: " + String(e));
+    }
+  }, [connectPair, paneConnectType, workBeId, works, loadLinks, showToast]);
+
+  // FR-84: panes area width — auto by count, user-draggable once
+  // adjusted (pointer events: one implementation for mouse + touch).
+  const [paneVwOverride, setPaneVwOverride] = useState<number | null>(null);
+  const paneAreaVw = paneVwOverride ?? Math.min(panes.length * 30, 78);
+
+  // System font: persisted preference → CSS var for all chrome
+  // surfaces (--ws-font) + the editor's content size directly.
+  const [uiFontSize, setUiFontSize] = useState(readUiFontSize);
+  const cycleFontSize = useCallback(() => {
+    setUiFontSize((prev) => {
+      const next = nextUiFontSize(prev);
+      writeUiFontSize(next);
+      return next;
+    });
+  }, []);
+
   return (
-    <div className={`ws-shell ${activeCssClass} ${navTab === "compose" ? "ws-mode-compose" : ""} ${navTab === "library" ? "ws-mode-library" : ""} ${workBeId !== null ? "ws-mode-doc" : ""} ${workBeId === null && navTab !== "library" ? "ws-mode-welcome" : ""}`}>
+    <div className={`ws-shell ${activeCssClass} ${navTab === "compose" ? "ws-mode-compose" : ""} ${navTab === "library" ? "ws-mode-library" : ""} ${workBeId !== null ? "ws-mode-doc" : ""} ${workBeId === null && navTab !== "library" ? "ws-mode-welcome" : ""}`}
+      style={{ ["--ws-font" as string]: `${uiFontSize}px` }}
+    >
       {connected && !worksLoading && works.length === 0 && !landingDismissed && workBeId === null && (
         <HomeLanding
           onCreate={createAndSelectWork}
@@ -3297,10 +4733,23 @@ export function WorkspaceShell() {
         identityColor={identityColor}
         activeNav={navTab}
         onNavChange={setNavTab}
-        onGoBack={prevWork && workBeId !== prevWork.id ? () => {
-          if (prevWork) selectWork(prevWork.id);
-        } : undefined}
-        backToTitle={prevWork && workBeId !== prevWork.id ? prevWork.title : null}
+        readOnlyDemo={demoReadOnly}
+        onGoBack={handleNavBack}
+        canGoBack={navDepth > 0}
+        backToTitle={
+          navDepth > 0
+            ? works.find((w) => w.work_id === navBackRef.current[navBackRef.current.length - 1]?.workId)
+                ?.title ?? null
+            : null
+        }
+        onGoForward={handleNavForward}
+        canGoForward={navFwdDepth > 0}
+        fwdTitle={
+          navFwdDepth > 0
+            ? works.find((w) => w.work_id === navForwardRef.current[navForwardRef.current.length - 1]?.workId)
+                ?.title ?? null
+            : null
+        }
         onHome={() => {
           setWorkBeId(null);
           setImageEntries([]);
@@ -3312,6 +4761,7 @@ export function WorkspaceShell() {
           url.searchParams.delete("demo");
           window.history.replaceState({}, "", url.toString());
         }}
+        classicWorkId={workBeId}
         searchQuery={searchQuery}
         onSearchChange={(q) => {
           setSearchQuery(q);
@@ -3482,21 +4932,114 @@ export function WorkspaceShell() {
                                 }
                               } catch { /* network error — will retry */ }
                             }}
-                            style={{ cursor: "pointer", color: w.is_starred ? "#d29922" : "#6e7681", fontSize: 11, flexShrink: 0 }}
+                            style={{ cursor: "pointer", color: w.is_starred ? "#d29922" : "#6e7681", fontSize: "calc(var(--ws-font, 14px) - 1px)", flexShrink: 0 }}
                             title={w.is_starred ? "Unpin" : "Pin to top"}
                           >
                             {w.is_starred ? "\u2605" : "\u2606"}
                           </span>
-                          {w.is_source && <span style={{ fontSize: 11, marginRight: 2 }}>{"\u{1F4D6}"}</span>}
-                          <span style={{ color: KIND_COLOR[kind], fontSize: 11, marginRight: 4 }}>{KIND_ICON[kind]}</span>
-                          <span className="ws-concept-name">{title.length > 22 ? title.slice(0, 20) + "…" : title}</span>
+                          {w.is_source && <span style={{ fontSize: "calc(var(--ws-font, 14px) - 1px)", marginRight: 2 }}>{"\u{1F4D6}"}</span>}
+                          <span style={{ color: KIND_COLOR[kind], fontSize: "calc(var(--ws-font, 14px) - 1px)", marginRight: 4 }}>{KIND_ICON[kind]}</span>
+                          <span className="ws-concept-name" title={title}>{title.length > 22 ? title.slice(0, 20) + "…" : title}</span>
                           <span style={{ color: "#6e7681", fontSize: 10, marginLeft: "auto", fontFamily: "monospace", flexShrink: 0 }}>0x{w.work_id.toString(16)}</span>
+                          <button
+                            type="button"
+                            title="Open beside — pin this work in a pane (FR-84)"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openBeside(w.work_id);
+                            }}
+                            style={{
+                              fontSize: 10,
+                              padding: "0 4px",
+                              marginLeft: 4,
+                              borderRadius: 4,
+                              border: "1px solid #30363d",
+                              background: "transparent",
+                              color: "#8b949e",
+                              cursor: "pointer",
+                              flexShrink: 0,
+                            }}
+                          >
+                            ⧉
+                          </button>
                         </li>
                       );
                     })}
                   </ul>
                 );
               })()}
+              {archivedWorks.length > 0 && (
+                <div style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowArchivedWorks((s) => !s)}
+                    style={{
+                      fontSize: 10,
+                      padding: "2px 8px",
+                      borderRadius: 4,
+                      border: "1px solid #30363d",
+                      background: "transparent",
+                      color: "#8b949e",
+                      cursor: "pointer",
+                      width: "100%",
+                      textAlign: "left",
+                    }}
+                    title="Xanadu permanence: archived works keep their content, history, and links — nothing is deleted"
+                  >
+                    {showArchivedWorks ? "▾" : "▸"} Archived ({archivedWorks.length}) — nothing is deleted
+                  </button>
+                  {showArchivedWorks && (
+                    <ul className="ws-concepts-list" style={{ marginTop: 4 }}>
+                      {archivedWorks.map((w) => (
+                        <li
+                          key={w.work_id}
+                          className="ws-concept-item"
+                          style={{ opacity: 0.75 }}
+                          onClick={() => selectWork(w.work_id)}
+                          title="Archived — content and history intact"
+                        >
+                          <span style={{ color: "#6e7681", fontSize: "calc(var(--ws-font, 14px) - 1px)", flexShrink: 0 }}>🗄</span>
+                          <span className="ws-concept-name" style={{ fontStyle: "italic" }} title={w.title || "Untitled"}>
+                            {(w.title || "Untitled").length > 22 ? (w.title || "Untitled").slice(0, 20) + "…" : (w.title || "Untitled")}
+                          </span>
+                          <span style={{ color: "#6e7681", fontSize: 10, marginLeft: "auto", fontFamily: "monospace", flexShrink: 0 }}>
+                            0x{w.work_id.toString(16)}
+                          </span>
+                          <button
+                            type="button"
+                            title="Restore from archive"
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              if (!clientRef.current) return;
+                              try {
+                                await clientRef.current.workUnarchive(w.work_id);
+                                const refreshed = await clientRef.current.listArchivedWorks();
+                                setArchivedWorks(refreshed);
+                                showToast(`Restored "${w.title || "Untitled"}"`);
+                              } catch (err) {
+                                showToast(`Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+                              }
+                            }}
+                            style={{
+                              fontSize: 10,
+                              padding: "0 6px",
+                              marginLeft: 4,
+                              borderRadius: 4,
+                              border: "1px solid #30363d",
+                              background: "transparent",
+                              color: "#8b949e",
+                              cursor: "pointer",
+                              flexShrink: 0,
+                            }}
+                          >
+                            ↩
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
               </div>
             )}
           </div>
@@ -3521,7 +5064,8 @@ export function WorkspaceShell() {
         )}
 
         {/* Document surface */}
-        <main className={`ws-doc-surface ${canEdit ? "editable" : "readonly"} ${editorMode === "reading" ? "reading-mode" : ""} ${studioActive ? "ws-studio-paper" : ""}`}>
+<div className="ws-doc-columns" style={{ display: "flex", flex: 1, minWidth: 0 }}>
+                <main className={`ws-doc-surface ${canEdit ? "editable" : "readonly"} ${editorMode === "reading" ? "reading-mode" : ""} ${studioActive ? "ws-studio-paper" : ""}`}>
           {invalidWorkId !== null ? (
             <div className="ws-empty-doc">
               <h2>Work 0x{invalidWorkId.toString(16)} not found</h2>
@@ -3574,6 +5118,9 @@ export function WorkspaceShell() {
               hasIdentity={!!identity}
               hasCourse={courseEntryId !== null}
               onLearnLinks={() => courseEntryId !== null && selectWork(courseEntryId)}
+              showcase={galleryShowcase}
+              onOpenShowcaseWork={(id) => selectWork(id)}
+              readOnlyDemo={demoReadOnly}
               onNewDocument={() => (identity ? handleCreateWork() : setShowIdentity(true))}
               onBrowseLibrary={() => setNavTab("library")}
               onImport={() => setShowImport(true)}
@@ -3584,7 +5131,27 @@ export function WorkspaceShell() {
                 setDemoTrigger(true);
               }}
             />
-          ) : workBeId === null || navTab === "library" ? (
+           ) : navTab === "compose" && demoReadOnly ? (
+             <div className="ws-compose-placeholder" style={{ maxWidth: 620, margin: "80px auto", textAlign: "center", padding: "0 24px" }}>
+               <div style={{ fontSize: 44, marginBottom: 18 }}>▤</div>
+               <h2 style={{ fontSize: 22, fontWeight: 700, marginBottom: 10 }}>The Compound Builder</h2>
+               <p style={{ color: "var(--text-dim)", fontSize: 15, lineHeight: 1.6, marginBottom: 8 }}>
+                 Compose new documents from passages of existing works — transcluded live, with every
+                 source credited and every quotation still a window onto its original.
+               </p>
+               <p style={{ color: "var(--text-dim)", fontSize: 14, marginBottom: 20 }}>
+                 Composition is disabled on this read-only demo.
+               </p>
+               <a
+                 href="https://github.com/jonesd/xudanu"
+                 target="_blank"
+                 rel="noopener noreferrer"
+                 style={{ color: "var(--accent-blue)", fontSize: "calc(var(--ws-font, 14px) + 1px)" }}
+               >
+                 Run your own server — one binary or docker compose, two minutes →
+               </a>
+             </div>
+           ) : workBeId === null || navTab === "library" ? (
             <div className="ws-work-picker">
               <div className="ws-picker-header">
                 <h2>{navTab === "library" ? "Library" : "Xudanu workspace"}</h2>
@@ -3627,12 +5194,50 @@ export function WorkspaceShell() {
               {worksError && <div className="ws-picker-error">Failed to load: {worksError}</div>}
               {worksLoading ? (
                 <div className="ws-placeholder"><div className="ws-placeholder-label">Loading works…</div></div>
-              ) : filteredWorks.length === 0 ? (
+              ) : filteredWorks.length === 0 && contentResults.length === 0 && !contentSearching ? (
                 <div className="ws-placeholder">
                   <div className="ws-placeholder-label">{works.length === 0 ? "No works yet" : "No matches"}</div>
                   <div className="ws-placeholder-sublabel">{works.length === 0 ? "Create your first work" : "Try a different search"}</div>
                 </div>
               ) : (
+                <>
+              {contentResults.length > 0 && (
+                <div style={{ padding: "8px 14px", borderBottom: "1px solid var(--border, #30363d)" }}>
+                  <div style={{ fontSize: 10, fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5, color: "var(--accent-blue, #58a6ff)", marginBottom: 6 }}>
+                    Content matches ({contentResults.length} {contentResults.length === 1 ? "work" : "works"})
+                  </div>
+                  {contentResults.slice(0, 5).map((r) => {
+                    const work = works.find((w) => w.work_id === r.work_id);
+                    const title = work?.title ?? r.title ?? `work 0x${r.work_id.toString(16)}`;
+                    return (
+                      <div
+                        key={r.work_id}
+                        className="ws-work-item"
+                        style={{ cursor: "pointer", borderLeft: "3px solid var(--accent-blue, #58a6ff)", marginBottom: 4, padding: "4px 8px", borderRadius: 4 }}
+                        onClick={() => selectWork(r.work_id)}
+                        title={`Open "${title}" — ${r.matches?.length ?? 0} matches in content`}
+                      >
+                        <div style={{ fontSize: "var(--ws-font, 14px)", fontWeight: 600, color: "var(--text, #e6edf3)" }}>{title}</div>
+                        {r.matches?.[0] && (
+                          <div style={{ fontSize: "calc(var(--ws-font, 14px) - 1px)", color: "var(--text-dim, #8b949e)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            …{r.matches[0].context}…
+                          </div>
+                        )}
+                        {r.matches && r.matches.length > 1 && (
+                          <div style={{ fontSize: 10, color: "var(--text-dim, #8b949e)" }}>
+                            +{r.matches.length - 1} more match{r.matches.length > 2 ? "es" : ""}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {contentSearching && (
+                <div style={{ padding: "6px 14px", fontSize: "calc(var(--ws-font, 14px) - 1px)", color: "var(--text-dim, #8b949e)" }}>
+                  Searching content…
+                </div>
+              )}
                 <ul className="ws-work-list">
                    {filteredWorks.map((w) => {
                      const kind = kindCache.get(w.work_id) || "document";
@@ -3645,6 +5250,17 @@ export function WorkspaceShell() {
                         onClick={() => selectWork(w.work_id)}
                       >
                         <div className="ws-work-title">
+                          {/* FR-85: absence indicator — uncontested works
+                              are quietly marked; the ABSENCE of criticism
+                              is itself a signal (Miller 1995). */}
+                          {workBeId != null && isUncontested(transclusion.links, w.work_id) && w.work_id !== workBeId && (
+                            <span
+                              title="Uncontested — no Disagreement links to this work"
+                              style={{ fontSize: 9, color: "#3fb95060", marginRight: 3 }}
+                            >
+                              {"\u2713"}
+                            </span>
+                          )}
                           <span
                             className="ws-work-kind-badge"
                             onClick={(e) => {
@@ -3658,8 +5274,46 @@ export function WorkspaceShell() {
                           </span>
                           {w.is_starred && <span className="ws-star">★</span>}
                           {w.is_source && <span title="Imported source work" style={{ marginRight: 2 }}>{"\u{1F4D6}"}</span>}
-                          {w.title || `Work 0x${w.work_id.toString(16)}`}
+                          <span title={w.title || `Work 0x${w.work_id.toString(16)}`}>{w.title || `Work 0x${w.work_id.toString(16)}`}</span>
                         </div>
+                        <button
+                          type="button"
+                          className="ws-open-beside"
+                          title="Open beside — pin this work in a pane next to the current document (FR-84)"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openBeside(w.work_id);
+                          }}
+                          style={{
+                            fontSize: 10,
+                            padding: "1px 6px",
+                            marginLeft: 6,
+                            borderRadius: 5,
+                            border: "1px solid #30363d",
+                            background: "transparent",
+                            color: "#8b949e",
+                            cursor: "pointer",
+                          }}
+                        >
+                          ⧉ beside
+                        </button>
+                        {w.preview && (
+                          <div
+                            className="ws-work-preview"
+                            title={w.preview}
+                            style={{
+                              fontSize: "calc(var(--ws-font, 14px) - 1px)",
+                              color: "#7d8590",
+                              marginTop: 1,
+                              marginBottom: 1,
+                              whiteSpace: "nowrap",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                            }}
+                          >
+                            {w.preview}
+                          </div>
+                        )}
                         <div className="ws-work-meta">
                           <code>0x{w.work_id.toString(16)}</code>
                           {w.updated_at && <span>· updated {new Date(w.updated_at * 1000).toISOString().slice(0, 10)}</span>}
@@ -3699,11 +5353,12 @@ export function WorkspaceShell() {
                     );
                   })}
                 </ul>
+                </>
               )}
             </div>
                 ) : docMode === "layout" && imageEntries.length > 0 ? null : (
                   <>
-              <header className="ws-doc-header">
+              <header className={`ws-doc-header${docHeaderCollapsed ? " ws-doc-header-collapsed" : ""}`}>
                 {!authenticated && !identity && (
                   <div className="ws-auth-warning" onClick={() => setShowIdentity(true)}>
                     ⚠ You're browsing anonymously. Sign in to save links, edits, and revisions.
@@ -3861,7 +5516,7 @@ export function WorkspaceShell() {
                             onClick={async () => {
                               setMoreMenuOpen(false);
                               try { await crdt.shareWork(); showToast("Work published — now accessible from other servers"); }
-                              catch (e) { showToast("Publish failed"); }
+                              catch { showToast("Publish failed"); }
                             }}
                           >
                             Publish to network
@@ -3925,7 +5580,7 @@ export function WorkspaceShell() {
                             setMoreMenuOpen(false);
                           }}
                         >
-                          Open in classic editor
+                          Open in Parallel view
                         </button>
                         <div className="ws-more-sep" />
                         <button
@@ -3985,7 +5640,7 @@ export function WorkspaceShell() {
                     <button
                       className={`ws-action-btn ${editorMode === "reading" ? "active" : ""}`}
                       onClick={() => setEditorMode(editorMode === "authoring" ? "reading" : "authoring")}
-                      title={editorMode === "authoring" ? "Switch to reading mode (hides markers)" : "Switch to authoring mode (shows markers)"}
+                      title={editorMode === "authoring" ? "Switch to READING mode — clean text, click an underline to follow its link" : "Switch to AUTHORING mode — full markers (⌘-click a link to follow it)"}
                     >
                       {editorMode === "authoring" ? "📖" : "✏️"}
                     </button>
@@ -4056,6 +5711,17 @@ export function WorkspaceShell() {
                     }}
                     title={saveState === "error" ? "Save error — changes may not be saved. Check your connection." : saveState === "saving" ? "Saving..." : "All changes saved"}
                   />
+                  {editTicker && (
+                    <span
+                      title={`committed edit: +${editTicker.inserted} −${editTicker.deleted} chars (${editTicker.total} total)`}
+                      style={{ fontVariantNumeric: "tabular-nums", fontSize: 11 }}
+                    >
+                      · {editTicker.net >= 0 ? "+" : "−"}{Math.abs(editTicker.net)}{" "}
+                      <span style={{ opacity: 0.7, color: editTicker.net >= 0 ? "#3fb950" : "#f85149" }}>
+                        {editTicker.net >= 0 ? "chars" : "chars removed"}
+                      </span>
+                    </span>
+                  )}
                   {workMeta?.author && <span>{workMeta.author}</span>}
                   {workMeta?.collection && <span>· {workMeta.collection}</span>}
                   {workMeta?.publishedAt && <span>· {workMeta.publishedAt}</span>}
@@ -4135,6 +5801,81 @@ export function WorkspaceShell() {
               </header>
 
               <div className="ws-doc-scroll">
+                 {webShadowInfo && (
+                   <div
+                     style={{
+                       display: "flex",
+                       alignItems: "center",
+                       gap: 10,
+                       flexWrap: "wrap",
+                       padding: "8px 14px",
+                       marginBottom: 10,
+                       background: "rgba(63,185,80,0.06)",
+                       border: "1px solid rgba(63,185,80,0.3)",
+                       borderRadius: 6,
+                       fontSize: "var(--ws-font, 14px)",
+                       color: "var(--text-dim)",
+                     }}
+                   >
+                     <span style={{ fontSize: "calc(var(--ws-font, 14px) + 1px)" }}>▤</span>
+                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                       Live window onto{" "}
+                       <button
+                         type="button"
+                         title={`${webShadowInfo.sourceUrl} — click to copy`}
+                         onClick={() => {
+                           navigator.clipboard
+                             .writeText(webShadowInfo.sourceUrl)
+                             .then(() => showToast("Reference copied"))
+                             .catch(() => showToast("Copy failed"));
+                         }}
+                         style={{
+                           background: "none",
+                           border: "none",
+                           padding: 0,
+                           color: "var(--accent-blue)",
+                           fontFamily: "monospace",
+                           fontSize: "calc(var(--ws-font, 14px) - 1px)",
+                           cursor: "pointer",
+                           textDecoration: "underline dotted",
+                         }}
+                       >
+                         {trimReference(webShadowInfo.sourceUrl)}
+                       </button>
+                       <a
+                         href={webShadowInfo.sourceUrl}
+                         target="_blank"
+                         rel="noopener noreferrer"
+                         title="open the source page"
+                         style={{ color: "var(--accent-blue)", fontSize: "calc(var(--ws-font, 14px) - 1px)", textDecoration: "none" }}
+                       >
+                         ↗
+                       </a>
+                     </span>
+                     <span>· fetched {webShadowInfo.fetchedAt}</span>
+                    <span style={{ fontFamily: "monospace", fontSize: 10 }}>
+                      #{webShadowInfo.hash8}…
+                    </span>
+                    <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        disabled={shadowRefreshing}
+                        onClick={() => void refreshShadow()}
+                        style={{
+                          background: "transparent",
+                          border: "1px solid rgba(63,185,80,0.5)",
+                          color: "#3fb950",
+                          borderRadius: 4,
+                          padding: "2px 10px",
+                          fontSize: "calc(var(--ws-font, 14px) - 1px)",
+                          cursor: shadowRefreshing ? "default" : "pointer",
+                        }}
+                      >
+                        {shadowRefreshing ? "Refetching…" : "Refetch"}
+                      </button>
+                    </span>
+                  </div>
+                )}
                 {viewingRevision && (
                   <div className="ws-revision-banner">
                     <span>Viewing revision v{viewingRevision.id} (read-only)</span>
@@ -4144,6 +5885,7 @@ export function WorkspaceShell() {
                 {viewingRevision ? (
                   <div style={{ padding: "16px 0", maxWidth: "38em", margin: "0 auto", fontFamily: "Source Serif 4, Georgia, serif", fontSize: 16, lineHeight: 1.7, color: "#000", whiteSpace: "pre-wrap" }}>
                     {viewingRevision.text
+                      // eslint-disable-next-line no-control-regex -- strips display-hostile control chars while preserving \t\n\r
                       .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
                       .replace(/\ufffc/g, "[image]")
                       .replace(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]{50,}/g, "[image]")
@@ -4203,7 +5945,7 @@ export function WorkspaceShell() {
                           setRemoteView(null);
                         }}
                         style={{
-                          fontSize: 11, padding: "4px 12px",
+                          fontSize: "calc(var(--ws-font, 14px) - 1px)", padding: "4px 12px",
                           border: "1px solid var(--accent-blue)", borderRadius: 4,
                           background: "transparent", color: "var(--accent-blue)",
                           cursor: canEdit ? "pointer" : "not-allowed",
@@ -4409,10 +6151,10 @@ export function WorkspaceShell() {
                                   end: selectionRange.end,
                                 });
                                 setGatherOpen(false);
-                                setToast(`Gathered into ${end.localName} — now ${end.memberCount + 1} passages`);
+                                setToast({ msg: `Gathered into ${end.localName} — now ${end.memberCount + 1} passages` });
                                 void loadLinks(clientRef.current, workBeId, works);
                               } catch (e) {
-                                setToast(e instanceof Error ? e.message : "Gather failed");
+                                setToast({ msg: e instanceof Error ? e.message : "Gather failed" });
                               } finally {
                                 setGatherBusy(false);
                               }
@@ -4447,7 +6189,7 @@ export function WorkspaceShell() {
                         onChange={(e) => setCommentOn((c) => (c ? { ...c, text: e.target.value } : c))}
                         placeholder="What do you want to say about this connection?"
                         rows={3}
-                        style={{ width: "100%", background: "var(--bg-secondary)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 4, padding: 6, fontSize: 12, resize: "vertical" }}
+                        style={{ width: "100%", background: "var(--bg-secondary)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 4, padding: 6, fontSize: "var(--ws-font, 14px)", resize: "vertical" }}
                       />
                       <button
                         type="button"
@@ -4545,17 +6287,17 @@ export function WorkspaceShell() {
                       <button type="button" className="ws-sel-btn" style={{ fontSize: 10, padding: "2px 12px", color: "var(--green)" }} onClick={() => setTagResult(null)}>OK</button>
                     </div>
                     {tagResult.new.length > 0 && (
-                      <p style={{ fontSize: 12, color: "var(--green)" }}>
+                      <p style={{ fontSize: "var(--ws-font, 14px)", color: "var(--green)" }}>
                         Created: {tagResult.new.map(t => t.name).join(", ")}
                       </p>
                     )}
                     {tagResult.linked.length > 0 && (
-                      <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      <p style={{ fontSize: "var(--ws-font, 14px)", color: "var(--text-muted)" }}>
                         Linked: {tagResult.linked.map(t => t.name).join(", ")}
                       </p>
                     )}
                     {tagResult.new.length === 0 && tagResult.linked.length === 0 && (
-                      <p style={{ fontSize: 12, color: "var(--text-muted)" }}>(No concepts suggested)</p>
+                      <p style={{ fontSize: "var(--ws-font, 14px)", color: "var(--text-muted)" }}>(No concepts suggested)</p>
                     )}
                   </div>
                 )}
@@ -4579,7 +6321,7 @@ export function WorkspaceShell() {
                             border: "1px solid #30363d",
                             borderRadius: 4,
                             color: "#c9d1d9",
-                            fontSize: 12,
+                            fontSize: "var(--ws-font, 14px)",
                             padding: "3px 8px",
                             width: 260,
                             flexShrink: 0,
@@ -4634,8 +6376,86 @@ export function WorkspaceShell() {
                   editable={canEdit && editorMode === "authoring"}
                   />
                 ) : (
+                  <ErrorBoundary label="editor">
+                  {LEXICAL_SPIKE ? (
+                  <LexicalSpikeEditor
+                  text={text}
+                  structuralVersion={structuralVersion}
+                  workId={workBeId ?? undefined}
+                  onTextChange={canEdit ? setText : undefined}
+                  onCursorChange={(idx) => {
+                    sendCursor(idx);
+                    setCursorPos(idx);
+                  }}
+                  onSelectionChange={(s, e) => {
+                    sendSelection(s, e);
+                    if (s !== null && e !== null && s !== e) setSelectionRange({ start: s, end: e });
+                    else setSelectionRange(null);
+                  }}
+                  connected={connected}
+                  attributionSpans={resolvedAttributionSpans}
+                  styleAnnotations={annotations}
+                  editable={canEdit}
+                  />
+                  ) : (
                   <CollaborativeEditor
                   structuralVersion={structuralVersion}
+                  attributionPaired={pairedAuthorColorsOn}
+                  onPasteText={(pastedText, pasteStart) => {
+                    // Paste-as-transclusion offer: a paste that matches
+                    // a span copied from ANOTHER document can become a
+                    // live reference instead of a frozen copy.
+                    const cp = getLastCopiedSpan();
+                    if (!cp || workBeId === null || cp.workId === workBeId) return;
+                    if (Date.now() - cp.at > 5 * 60_000) return;
+                    if (cp.text.trim() !== pastedText.trim()) return;
+                    showToast({
+                      msg: `Pasted from another document — keep as a copy, or make it a live transclusion?`,
+                      action: {
+                        label: "Transclude",
+                        run: () => {
+                          const client = clientRef.current;
+                          if (!client || workBeId === null) return;
+                          (async () => {
+                            try {
+                              // CURRENT text from the client — the `text`
+                              // prop in this closure predates the paste.
+                              const cur = client.getText() || text;
+                              const pos = Math.min(pasteStart, cur.length);
+                              const removed =
+                                cur.slice(0, pos) +
+                                cur.slice(pos + pastedText.length);
+                              setText(removed);
+                              await new Promise((r) => setTimeout(r, 200));
+                              // THE VISIBLE ELEMENT: without this the pasted
+                              // text was removed and nothing rendered (the
+                              // connection alone draws no quotation).
+                              const at = Math.min(pos, removed.length);
+                              await client.elementInsert(workBeId, at, {
+                                type: "transclusion",
+                                transclusion_source: cp.workId,
+                                transclusion_start: cp.start,
+                                transclusion_end: cp.end,
+                              });
+                              const linkId = await client.linkCreate(
+                                cp.workId,
+                                workBeId,
+                                { excerpt: cp.text, start: cp.start, end: cp.end },
+                                { excerpt: "", start: at, end: at },
+                              );
+                              try { await client.applyTransclusionAttribution(linkId); } catch { /* attribution optional */ }
+                              bumpStructuralVersion();
+                              clearCopiedSpan();
+                              void loadLinks(client, workBeId, works);
+                              showToast("Live transclusion placed — edits to the source will flow");
+                            } catch (e) {
+                              showToast(`Transclusion failed: ${e instanceof Error ? e.message : String(e)}`);
+                            }
+                          })();
+                        },
+                      },
+                    });
+                  }}
                   text={text}
                   workId={workBeId ?? undefined}
                   onTextChange={canEdit ? setText : undefined}
@@ -4728,7 +6548,7 @@ export function WorkspaceShell() {
                   editable={canEdit}
                   externalLinksEnabled={externalLinksEnabled}
                   readingMode={editorMode === "reading"}
-                  fontSize={14}
+                  fontSize={uiFontSize}
                   lineHeight={1.6}
                   transclusionMarkers={transclusion.markers}
                   pendingTransclusion={transclusion.pending}
@@ -4767,9 +6587,10 @@ export function WorkspaceShell() {
                     onResolveLinkDescription={handleResolveLinkDescription}
                     onEditLinkDescription={handleEditLinkDescription}
                   />
+                  )}
+                  </ErrorBoundary>
                 )}
-                  </>
-                 )}
+                  </>                 )}
 
                 {/* Layout mode: inline images at their char positions */}
                 {docMode === "layout" && imageEntries.length > 0 ? (
@@ -5123,29 +6944,104 @@ export function WorkspaceShell() {
               onNavigateToWork={selectWork}
             />
           )}
-        </main>
+</main>
+        {panes.length > 0 && (
+          <div
+            className="ws-pane-divider"
+            title="Drag to resize the pinned panes"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              const el = e.currentTarget as HTMLElement;
+              el.setPointerCapture(e.pointerId);
+              const onMove = (ev: PointerEvent) => {
+                const vw =
+                  ((window.innerWidth - ev.clientX) / window.innerWidth) * 100;
+                setPaneVwOverride(Math.max(25, Math.min(85, vw)));
+              };
+              const onUp = (ev: PointerEvent) => {
+                el.releasePointerCapture(ev.pointerId);
+                el.removeEventListener("pointermove", onMove);
+                el.removeEventListener("pointerup", onUp);
+                el.removeEventListener("pointercancel", onUp);
+              };
+              el.addEventListener("pointermove", onMove);
+              el.addEventListener("pointerup", onUp);
+              el.addEventListener("pointercancel", onUp);
+            }}
+          />
+        )}
+        {panes.length > 0 && (
+          <div
+            className="ws-panes"
+            style={{
+              display: "flex",
+              flex: `0 0 ${paneAreaVw}vw`,
+              minWidth: 0,
+              borderLeft: "1px solid #21262d",
+            }}
+          >
+            {panes.map((p) => (
+              <div key={p.key} style={{ flex: 1, minWidth: 240, display: "flex" }}>
+                <WorkPane
+                  client={clientRef.current}
+                  connected={connected}
+                  workId={p.workId}
+                  held={p.held}
+                  initialScrollTop={p.scrollTop}
+                  onScrollRemember={(top) => rememberPaneScroll(p.key, top)}
+                  onSelectionChange={(s) =>
+                    setPaneLive(s ? { key: p.key, workId: p.workId, sel: s } : null)
+                  }
+                  onHoldEnd={(sel) => holdFromPane(p.key, sel)}
+                  onPromote={p.workId === workBeId ? undefined : () => promotePane(p.workId)}
+                  onClose={() => closePane(p.key)}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+        </div>
 
         {/* Right panel */}
         <aside
           className={`ws-right-panel ${rightPanelHidden ? "hidden" : ""} ${isTablet && openDrawer === "right" ? "drawer-open" : ""}`}
           data-drawer="right"
         >
-          <div className="ws-tabs">
-            {([
-              ["provenance", "Attribution"],
-              ["connections", "Links"],
-              ["trails", "Trails"],
-              ["timeline", "History"],
-              ["servers", "Servers"],
-              ["compare", "Compare"],
-              ["more", "More"],
-            ] as const).map(([id, label]) => (
+           <div className="ws-tabs">
+             {([
+               ["provenance", "Attribution"],
+               ["connections", "Links"],
+               ["map", "Map"],
+               ["trails", "Trails"],
+               ["skills", "Skills"],
+               ["timeline", "History"],
+               ["servers", "Servers"],
+               ["compare", "Compare"],
+               ["more", "More"],
+             ] as const).map(([id, label]) => (
               <button
                 key={id}
                 className={`ws-tab ${rightPanelTab === id ? "active" : ""}`}
                 onClick={() => setRightPanelTab(id)}
               >
                 {label}
+                {id === "more" && detectorUnread > 0 && (
+                  <span
+                    title={`${detectorUnread} collected — open More ▸ Detectors`}
+                    style={{
+                      marginLeft: 5,
+                      background: "#39d2c0",
+                      color: "#0d1117",
+                      borderRadius: 8,
+                      fontSize: 9,
+                      fontWeight: 700,
+                      padding: "1px 5px",
+                      verticalAlign: "middle",
+                    }}
+                  >
+                    {detectorUnread}
+                  </span>
+                )}
               </button>
             ))}
             {isTablet && (
@@ -5158,7 +7054,7 @@ export function WorkspaceShell() {
               </button>
             )}
           </div>
-          <div className="ws-tab-content">
+          <div className="ws-tab-content" style={{ overflowY: "auto", minHeight: 0, flex: 1, maxHeight: "calc(100vh - 120px)" }}>
             {rightPanelBody}
           </div>
           <button
@@ -5377,10 +7273,10 @@ export function WorkspaceShell() {
           <div style={{ fontSize: 13, color: "var(--text)", marginBottom: 8, fontWeight: 600 }}>
             Create same-document link
           </div>
-          <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 4 }}>
+          <div style={{ fontSize: "var(--ws-font, 14px)", color: "var(--text-dim)", marginBottom: 4 }}>
             <strong>From:</strong> "{sameDocDestCaptured.sourceText.slice(0, 50)}{sameDocDestCaptured.sourceText.length > 50 ? "…" : ""}"
           </div>
-          <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 12 }}>
+          <div style={{ fontSize: "var(--ws-font, 14px)", color: "var(--text-dim)", marginBottom: 12 }}>
             <strong>To:</strong> "{sameDocDestCaptured.destText.slice(0, 50)}{sameDocDestCaptured.destText.length > 50 ? "…" : ""}"
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
@@ -5399,7 +7295,7 @@ export function WorkspaceShell() {
                   borderRadius: 6,
                   background: "transparent",
                   color: t.color,
-                  fontSize: 12,
+                  fontSize: "var(--ws-font, 14px)",
                   fontWeight: 600,
                   cursor: "pointer",
                 }}
@@ -5444,7 +7340,7 @@ export function WorkspaceShell() {
               background: "transparent",
               border: "none",
               color: "var(--text-dim)",
-              fontSize: 12,
+              fontSize: "var(--ws-font, 14px)",
               cursor: "pointer",
               textDecoration: "underline",
             }}
@@ -5474,15 +7370,15 @@ export function WorkspaceShell() {
           <div style={{ fontSize: 13, color: "var(--text)", marginBottom: 8, fontWeight: 600 }}>
             Gathered {gatherPending.gathered.length + 1} passages
           </div>
-          <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 4 }}>
+          <div style={{ fontSize: "var(--ws-font, 14px)", color: "var(--text-dim)", marginBottom: 4 }}>
             <strong>1:</strong> "{gatherPending.sourceText.slice(0, 50)}{gatherPending.sourceText.length > 50 ? "\u2026" : ""}"
           </div>
           {gatherPending.gathered.map((g, i) => (
-            <div key={i} style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 4 }}>
+            <div key={i} style={{ fontSize: "var(--ws-font, 14px)", color: "var(--text-dim)", marginBottom: 4 }}>
               <strong>{i + 2}:</strong> "{g.text.slice(0, 50)}{g.text.length > 50 ? "\u2026" : ""}"
             </div>
           ))}
-          <div style={{ fontSize: 11, color: "var(--text-dim)", margin: "8px 0", fontStyle: "italic" }}>
+          <div style={{ fontSize: "calc(var(--ws-font, 14px) - 1px)", color: "var(--text-dim)", margin: "8px 0", fontStyle: "italic" }}>
             Together these form one end of a single link to {gatherPending.destWorkTitle}.
           </div>
           <div style={{ display: "flex", gap: 8 }}>
@@ -5494,7 +7390,7 @@ export function WorkspaceShell() {
                 borderRadius: 6,
                 background: "transparent",
                 color: "var(--text-dim)",
-                fontSize: 12,
+                fontSize: "var(--ws-font, 14px)",
                 cursor: "pointer",
               }}
               onClick={() => {
@@ -5511,7 +7407,7 @@ export function WorkspaceShell() {
                 borderRadius: 6,
                 background: "var(--accent-blue, #58a6ff)",
                 color: "#fff",
-                fontSize: 12,
+                fontSize: "var(--ws-font, 14px)",
                 fontWeight: 600,
                 cursor: "pointer",
               }}
@@ -5556,7 +7452,7 @@ export function WorkspaceShell() {
                 background: "transparent",
                 border: "none",
                 color: "var(--text-dim)",
-                fontSize: 12,
+                fontSize: "var(--ws-font, 14px)",
                 cursor: "pointer",
                 textDecoration: "underline",
                 marginLeft: "auto",
@@ -5571,7 +7467,29 @@ export function WorkspaceShell() {
 
       {toast && (
         <div className="ws-toast" onClick={() => setToast(null)}>
-          {toast}
+          {toast.msg}
+          {toast.action && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toast.action!.run();
+                setToast(null);
+              }}
+              style={{
+                marginLeft: 10,
+                padding: "1px 10px",
+                borderRadius: 6,
+                border: "1px solid var(--border)",
+                background: "var(--bg-elevated)",
+                color: "var(--text)",
+                fontSize: 11,
+                cursor: "pointer",
+              }}
+            >
+              {toast.action.label}
+            </button>
+          )}
           <span className="ws-toast-close">×</span>
         </div>
       )}
@@ -5592,7 +7510,7 @@ export function WorkspaceShell() {
               borderRadius: 4,
               padding: "2px 10px",
               color: "#fff",
-              fontSize: 12,
+              fontSize: "var(--ws-font, 14px)",
               cursor: "pointer",
               marginLeft: 8,
             }}
@@ -5657,11 +7575,11 @@ export function WorkspaceShell() {
           <span style={{ fontWeight: 600, fontSize: 13 }}>
             {followTrail.name}
           </span>
-          <span style={{ fontSize: 11, opacity: 0.75 }}>
+          <span style={{ fontSize: "calc(var(--ws-font, 14px) - 1px)", opacity: 0.75 }}>
             stop {followIndex + 1} / {followTrail.stops.length}
           </span>
           {followTrail.stops[followIndex]?.note && (
-            <span style={{ fontSize: 11, opacity: 0.9, maxWidth: 300, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={followTrail.stops[followIndex].note ?? undefined}>
+            <span style={{ fontSize: "calc(var(--ws-font, 14px) - 1px)", opacity: 0.9, maxWidth: 300, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={followTrail.stops[followIndex].note ?? undefined}>
               {followTrail.stops[followIndex].note}
             </span>
           )}
@@ -5826,6 +7744,55 @@ export function WorkspaceShell() {
               : undefined
           }
           onPrefsChange={setDocPrefs}
+          onExportHtml={
+            workBeId != null && clientRef.current
+              ? () => {
+                  const client = clientRef.current!;
+                  client
+                    .resolveInlineTransclusions(workBeId)
+                    .then((resolved) => {
+                      const html = buildExportHtml(
+                        {
+                          title: workMeta?.title || `Work 0x${workBeId.toString(16)}`,
+                          serverDomain,
+                          workId: workBeId,
+                        },
+                        resolved,
+                      );
+                      const safe = (workMeta?.title || `work-${workBeId.toString(16)}`)
+                        .replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-").slice(0, 60) || "document";
+                      downloadHtml(html, `${safe}.html`);
+                      showToast("Exported — quotations carry their source citations");
+                    })
+                    .catch((e) =>
+                      showToast(`Export failed: ${e instanceof Error ? e.message : String(e)}`),
+                    );
+                }
+              : undefined
+          }
+          onPrint={
+            workBeId != null && clientRef.current
+              ? () => {
+                  const client = clientRef.current!;
+                  client
+                    .resolveInlineTransclusions(workBeId)
+                    .then((resolved) => {
+                      const html = buildExportHtml(
+                        {
+                          title: workMeta?.title || `Work 0x${workBeId.toString(16)}`,
+                          serverDomain,
+                          workId: workBeId,
+                        },
+                        resolved,
+                      );
+                      printHtml(html);
+                    })
+                    .catch((e) =>
+                      showToast(`Print failed: ${e instanceof Error ? e.message : String(e)}`),
+                    );
+                }
+              : undefined
+          }
           onClose={() => setShowSettings(false)}
            networkEnabled={networkEnabled}
            externalLinksEnabled={externalLinksEnabled}
@@ -5916,6 +7883,21 @@ export function WorkspaceShell() {
           }}
           onReloadCompound={() => compound.reload()}
           onRemoveSpan={compound.removeTransclusion}
+          onPrint={
+            workBeId != null && clientRef.current
+              ? () => {
+                  clientRef
+                    .current!.resolveInlineTransclusions(workBeId)
+                    .then((resolved) => {
+                      printHtml(buildExportHtml(
+                        { title: workMeta?.title || `Work 0x${workBeId.toString(16)}`, serverDomain, workId: workBeId },
+                        resolved,
+                      ));
+                    })
+                    .catch((e) => showToast(`Print failed: ${e instanceof Error ? e.message : String(e)}`));
+                }
+              : undefined
+          }
         />
       )}
       {showMerge && workBeId !== null && (
@@ -5951,7 +7933,9 @@ export function WorkspaceShell() {
                 {([
                   ["provenance", "Attribution"],
                   ["connections", "Links"],
+                  ["map", "Map"],
                   ["trails", "Trails"],
+                  ["skills", "Skills"],
                   ["timeline", "History"],
                   ["compare", "Compare"],
                   ["more", "More"],
@@ -5988,9 +7972,32 @@ export function WorkspaceShell() {
         <button
           className="ws-studio-layout-fab"
           onClick={() => setStudio((v) => !v)}
-          title={studio ? "Switch to classic layout" : "Switch to studio layout"}
+          title={studio ? "Switch to Parallel layout" : "Switch to studio layout"}
         >
           {studio ? "◨ Classic" : "◧ Studio"}
+        </button>
+      )}
+      {!isPhone && (
+        <button
+          className="ws-font-size-fab"
+          onClick={cycleFontSize}
+          title={`Text size: ${uiFontSize}px — click to change (system-wide)`}
+          style={{
+            position: "fixed",
+            bottom: 64,
+            right: 16,
+            zIndex: 1200,
+            fontSize: "var(--ws-font, 14px)",
+            padding: "4px 10px",
+            borderRadius: 8,
+            border: "1px solid #30363d",
+            background: "#161b22",
+            color: "#e8e6e0",
+            cursor: "pointer",
+            opacity: 0.85,
+          }}
+        >
+          Aa {uiFontSize}
         </button>
       )}
       {beamsOpen && workBeId !== null && (
@@ -6014,6 +8021,155 @@ export function WorkspaceShell() {
             selectWork(id);
           }}
         />
+      )}
+
+      {/* FR-84: main-document hold chip. The browser has one
+          selection; this preserves the main end across pane
+          selections. mousedown-prevent keeps the selection alive
+          while clicking. */}
+      {mainHeld ? (
+        <div
+          className="ws-hold-chip"
+          style={{
+            position: "fixed",
+            bottom: 64,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 1100,
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            background: "#10222f",
+            border: "1px solid #1c5d99",
+            borderRadius: 10,
+            padding: "6px 10px",
+            fontSize: "var(--ws-font, 14px)",
+            color: "#9ecbff",
+            boxShadow: "0 4px 14px rgba(0,0,0,0.35)",
+            maxWidth: "min(70vw, 480px)",
+          }}
+        >
+          <span style={{ fontSize: "calc(var(--ws-font, 14px) - 2px)", color: "#7d8590" }}>
+            held:
+          </span>
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            “{chipExcerpt(mainHeld.text)}”
+          </span>
+          <button
+            type="button"
+            title="Release held end"
+            onClick={() => setMainHeld(null)}
+            style={{
+              background: "none",
+              border: "none",
+              color: "#8b949e",
+              cursor: "pointer",
+              fontSize: "calc(var(--ws-font, 14px) - 1px)",
+              padding: "0 2px",
+            }}
+          >
+            ✕
+          </button>
+        </div>
+      ) : mainEnd && !connectPair ? (
+        <button
+          type="button"
+          className="ws-hold-chip-btn"
+          // preventDefault on mousedown so clicking the chip doesn't
+          // collapse the selection it captures.
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            if (mainEnd) setMainHeld(mainEnd);
+          }}
+          style={{
+            position: "fixed",
+            bottom: 64,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 1100,
+            background: "#10222f",
+            border: "1px solid #30363d",
+            borderRadius: 10,
+            padding: "6px 12px",
+            fontSize: "var(--ws-font, 14px)",
+            color: "#e8e6e0",
+            cursor: "pointer",
+            boxShadow: "0 4px 14px rgba(0,0,0,0.35)",
+            maxWidth: "min(70vw, 480px)",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+          title="Hold this selection as one end of a connection — it survives selecting in a pane"
+        >
+          ⌖ Hold “{chipExcerpt(mainEnd.text)}” as end
+        </button>
+      ) : null}
+
+      {/* FR-84: the two-ended connection bar. */}
+      {connectPair && (
+        <div
+          className="ws-connect-bar"
+          style={{
+            position: "fixed",
+            bottom: 18,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 1100,
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            background: "#10222f",
+            border: "1px solid #213040",
+            borderRadius: 10,
+            padding: "8px 12px",
+            boxShadow: "0 6px 24px rgba(0,0,0,0.4)",
+            maxWidth: "min(86vw, 720px)",
+            flexWrap: "wrap",
+          }}
+        >
+          <span
+            title={connectPair[0].text}
+            style={{ fontSize: "var(--ws-font, 14px)", color: "#9ecbff", maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+          >
+            “{chipExcerpt(connectPair[0].text)}”
+          </span>
+          <span style={{ color: "#7ee787", fontSize: "calc(var(--ws-font, 14px) + 1px)" }}>→</span>
+          <span
+            title={connectPair[1].text}
+            style={{ fontSize: "var(--ws-font, 14px)", color: "#ffa657", maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+          >
+            “{chipExcerpt(connectPair[1].text)}”
+          </span>
+          <select
+            value={paneConnectType}
+            onChange={(e) => setPaneConnectType(Number(e.target.value))}
+            style={{ fontSize: "var(--ws-font, 14px)", background: "#0d1117", color: "#e8e6e0", border: "1px solid #30363d", borderRadius: 6, padding: "3px 6px" }}
+          >
+            <option value={1}>Comment</option>
+            <option value={2}>Reference</option>
+            <option value={3}>Disagreement</option>
+            <option value={4}>Quotation</option>
+            <option value={5}>See Also</option>
+            <option value={7}>Trail</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => void createPaneConnection()}
+            style={{
+              fontSize: "var(--ws-font, 14px)",
+              padding: "4px 14px",
+              borderRadius: 8,
+              border: "1px solid #238636",
+              background: "#12261a",
+              color: "#7ee787",
+              cursor: "pointer",
+              fontWeight: 600,
+            }}
+          >
+            Connect
+          </button>
+        </div>
       )}
     </div>
   );

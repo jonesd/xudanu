@@ -638,6 +638,10 @@ impl JsonCodec {
             OperationCode::CryptoKeyHistory,
             OperationCode::FederationInfo,
             OperationCode::FederationPeers,
+            OperationCode::DetectorList,
+            OperationCode::BackupManifest,
+            OperationCode::RestoreExamples,
+            OperationCode::ContentSets,
             OperationCode::MembershipSync,
             OperationCode::MembershipLeave,
             OperationCode::MembershipList,
@@ -658,9 +662,16 @@ impl JsonCodec {
             #[cfg(feature = "serde")]
             OperationCode::AdminAuditTail,
             #[cfg(feature = "serde")]
+            OperationCode::AdminSecurityLogVerify,
+            #[cfg(feature = "serde")]
             OperationCode::AdminClubsList,
             #[cfg(feature = "serde")]
             OperationCode::AdminNetworkStatus,
+            #[cfg(feature = "serde")]
+            OperationCode::AdminLicensePosture,
+            #[cfg(feature = "serde")]
+            OperationCode::AdminRateLimitGet,
+            OperationCode::TranslateCapabilities,
         ];
         if no_payload_ops.contains(&op) {
             return match op {
@@ -685,6 +696,10 @@ impl JsonCodec {
                 OperationCode::CryptoKeyHistory => Ok(WireRequest::CryptoKeyHistory),
                 OperationCode::FederationInfo => Ok(WireRequest::FederationInfo),
                 OperationCode::FederationPeers => Ok(WireRequest::FederationPeers),
+                OperationCode::DetectorList => Ok(WireRequest::DetectorList {}),
+                OperationCode::BackupManifest => Ok(WireRequest::BackupManifest {}),
+                OperationCode::RestoreExamples => Ok(WireRequest::RestoreExamples {}),
+                OperationCode::ContentSets => Ok(WireRequest::ContentSets {}),
                 OperationCode::MembershipSync => Ok(WireRequest::MembershipSync),
                 OperationCode::MembershipLeave => Ok(WireRequest::MembershipLeave),
                 OperationCode::MembershipList => Ok(WireRequest::MembershipList),
@@ -708,9 +723,15 @@ impl JsonCodec {
                 #[cfg(feature = "serde")]
                 OperationCode::AdminAuditTail => Ok(WireRequest::AdminAuditTail),
                 #[cfg(feature = "serde")]
+                OperationCode::AdminSecurityLogVerify => Ok(WireRequest::AdminSecurityLogVerify),
+                #[cfg(feature = "serde")]
                 OperationCode::AdminClubsList => Ok(WireRequest::AdminClubsList),
                 #[cfg(feature = "serde")]
                 OperationCode::AdminNetworkStatus => Ok(WireRequest::AdminNetworkStatus),
+                #[cfg(feature = "serde")]
+                OperationCode::AdminLicensePosture => Ok(WireRequest::AdminLicensePosture),
+                OperationCode::AdminRateLimitGet => Ok(WireRequest::AdminRateLimitGet),
+                OperationCode::TranslateCapabilities => Ok(WireRequest::TranslateCapabilities),
                 // SECURITY: list/match drift must degrade to a protocol
                 // error, never panic. A reachable unreachable!() here is
                 // a remote DoS (found 2026-08-25: admin_clubs_list hung
@@ -1959,6 +1980,20 @@ impl JsonCodec {
                     link_types: args.link_types,
                 })
             }
+            OperationCode::LinkSetRespondsTo => {
+                #[derive(Deserialize)]
+                struct Args {
+                    link_id: BeId,
+                    #[serde(default)]
+                    responds_to: Option<BeId>,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::LinkSetRespondsTo {
+                    link_id: args.link_id,
+                    responds_to: args.responds_to,
+                })
+            }
             OperationCode::LinkTypeRegister => {
                 #[derive(Deserialize)]
                 struct Args {
@@ -2017,6 +2052,28 @@ impl JsonCodec {
                     .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
                 Ok(WireRequest::FindTranscluders {
                     content_be_id: args.content_be_id,
+                })
+            }
+            OperationCode::ReuseGraph => {
+                #[derive(Deserialize)]
+                struct Args {
+                    source: Option<BeId>,
+                    reuser: Option<BeId>,
+                    #[serde(default)]
+                    direct_only: bool,
+                    #[serde(default)]
+                    offset: u64,
+                    #[serde(default)]
+                    limit: u64,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::ReuseGraph {
+                    source: args.source,
+                    reuser: args.reuser,
+                    direct_only: args.direct_only,
+                    offset: args.offset,
+                    limit: args.limit,
                 })
             }
             OperationCode::FindWorksForContent => {
@@ -2884,6 +2941,34 @@ impl JsonCodec {
             }
             OperationCode::FederationInfo => Ok(WireRequest::FederationInfo),
             OperationCode::FederationPeers => Ok(WireRequest::FederationPeers),
+            OperationCode::DetectorList => Ok(WireRequest::DetectorList {}),
+            OperationCode::BackupManifest => Ok(WireRequest::BackupManifest {}),
+            OperationCode::RestoreExamples => Ok(WireRequest::RestoreExamples {}),
+            OperationCode::ContentSets => Ok(WireRequest::ContentSets {}),
+            OperationCode::ContentSetRecord => {
+                #[derive(Deserialize)]
+                struct Args {
+                    name: String,
+                    version: String,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::ContentSetRecord {
+                    name: args.name,
+                    version: args.version,
+                })
+            }
+            OperationCode::LlmProposeConnections => {
+                #[derive(Deserialize)]
+                struct Args {
+                    work_id: u64,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::LlmProposeConnections {
+                    work_id: args.work_id,
+                })
+            }
             OperationCode::FederatedTransclusionQuery => {
                 #[derive(Deserialize)]
                 struct Args {
@@ -3518,6 +3603,61 @@ impl JsonCodec {
                     title: args.title,
                 })
             }
+            OperationCode::WebShadow => {
+                #[derive(Deserialize)]
+                struct Args {
+                    url: String,
+                    #[serde(default)]
+                    refresh: Option<bool>,
+                    #[serde(default)]
+                    max_chars: Option<u64>,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::WebShadow {
+                    url: args.url,
+                    refresh: args.refresh,
+                    max_chars: args.max_chars,
+                })
+            }
+            OperationCode::DetectorCreate => {
+                #[derive(Deserialize)]
+                struct Args {
+                    work_id: BeId,
+                    kind: String,
+                    #[serde(default)]
+                    r#match: Option<super::protocol::DetectorMatchWire>,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::DetectorCreate {
+                    work_id: args.work_id,
+                    kind: args.kind,
+                    r#match: args.r#match,
+                })
+            }
+            OperationCode::DetectorAck => {
+                #[derive(Deserialize)]
+                struct Args {
+                    detector_id: u64,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::DetectorAck {
+                    detector_id: args.detector_id,
+                })
+            }
+            OperationCode::DetectorDelete => {
+                #[derive(Deserialize)]
+                struct Args {
+                    detector_id: u64,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::DetectorDelete {
+                    detector_id: args.detector_id,
+                })
+            }
             OperationCode::WorkUnstar => {
                 #[derive(Deserialize)]
                 struct Args {
@@ -3853,9 +3993,154 @@ impl JsonCodec {
             #[cfg(feature = "serde")]
             OperationCode::AdminAuditTail => Ok(WireRequest::AdminAuditTail),
             #[cfg(feature = "serde")]
+            OperationCode::AdminSecurityLogVerify => Ok(WireRequest::AdminSecurityLogVerify),
+            #[cfg(feature = "serde")]
             OperationCode::AdminClubsList => Ok(WireRequest::AdminClubsList),
             #[cfg(feature = "serde")]
             OperationCode::AdminNetworkStatus => Ok(WireRequest::AdminNetworkStatus),
+            #[cfg(feature = "serde")]
+            OperationCode::AdminLicensePosture => Ok(WireRequest::AdminLicensePosture),
+            OperationCode::TranslateCapabilities => Ok(WireRequest::TranslateCapabilities),
+            #[cfg(feature = "serde")]
+            OperationCode::AdminRateLimitGet => Ok(WireRequest::AdminRateLimitGet),
+            #[cfg(feature = "serde")]
+            OperationCode::AdminRateLimitSet => {
+                #[derive(Deserialize)]
+                struct Args {
+                    get_limit: u32,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::AdminRateLimitSet {
+                    get_limit: args.get_limit,
+                })
+            }
+            #[cfg(feature = "serde")]
+            OperationCode::TranslationSubmit => {
+                #[derive(Deserialize)]
+                struct Args {
+                    work_id: String,
+                    target_lang: String,
+                    license: String,
+                    #[serde(default)]
+                    derived_from_model: Option<String>,
+                    spans: Vec<super::protocol::HumanSpanPayload>,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::TranslationSubmit {
+                    work_id: args.work_id,
+                    target_lang: args.target_lang,
+                    license: args.license,
+                    derived_from_model: args.derived_from_model,
+                    spans: args.spans,
+                })
+            }
+            #[cfg(feature = "serde")]
+            OperationCode::TranslationEndorse => {
+                #[derive(Deserialize)]
+                struct Args {
+                    submission: String,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::TranslationEndorse {
+                    submission: args.submission,
+                })
+            }
+            #[cfg(feature = "serde")]
+            OperationCode::TranslationUnendorse => {
+                #[derive(Deserialize)]
+                struct Args {
+                    submission: String,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::TranslationUnendorse {
+                    submission: args.submission,
+                })
+            }
+            #[cfg(feature = "serde")]
+            OperationCode::TranslationList => {
+                #[derive(Deserialize)]
+                struct Args {
+                    work_id: String,
+                    lang: String,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::TranslationList {
+                    work_id: args.work_id,
+                    lang: args.lang,
+                })
+            }
+            #[cfg(feature = "serde")]
+            OperationCode::SkillClaimSubmit => {
+                #[derive(Deserialize)]
+                struct Args {
+                    subject: u64,
+                    skill: String,
+                    summary: String,
+                    evidence: Vec<super::protocol::SkillEvidencePayload>,
+                    #[serde(default)]
+                    supersedes: Option<String>,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::SkillClaimSubmit {
+                    subject: args.subject,
+                    skill: args.skill,
+                    summary: args.summary,
+                    evidence: args.evidence,
+                    supersedes: args.supersedes,
+                })
+            }
+            #[cfg(feature = "serde")]
+            OperationCode::SkillClaimRetract => {
+                #[derive(Deserialize)]
+                struct Args {
+                    claim: String,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::SkillClaimRetract { claim: args.claim })
+            }
+            #[cfg(feature = "serde")]
+            OperationCode::SkillEndorse => {
+                #[derive(Deserialize)]
+                struct Args {
+                    claim: String,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::SkillEndorse { claim: args.claim })
+            }
+            #[cfg(feature = "serde")]
+            OperationCode::SkillUnendorse => {
+                #[derive(Deserialize)]
+                struct Args {
+                    claim: String,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::SkillUnendorse { claim: args.claim })
+            }
+            #[cfg(feature = "serde")]
+            OperationCode::SkillList => {
+                #[derive(Deserialize)]
+                struct Args {
+                    #[serde(default)]
+                    club: Option<u64>,
+                    #[serde(default)]
+                    skill: Option<String>,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::SkillList {
+                    club: args.club,
+                    skill: args.skill,
+                })
+            }
             #[cfg(feature = "serde")]
             OperationCode::AdminServerProbe => {
                 #[derive(Deserialize)]

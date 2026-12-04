@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 xudanu-types = { workspace = true }
-ed25519-dalek = { workspace = true, features = ["rand_core"] }
+ed25519-dalek = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 sha2 = { workspace = true }

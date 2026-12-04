@@ -12,10 +12,16 @@ pub mod compound_arrangement;
 #[cfg(feature = "serde")]
 pub mod compound_segment;
 pub mod content_address;
+#[cfg(feature = "server")]
+pub mod content_index;
 #[cfg(feature = "serde")]
 pub mod derived;
 pub mod document_invariants;
 pub mod edition;
+#[cfg(feature = "server")]
+pub mod epoch;
+#[cfg(feature = "server")]
+pub mod eviction;
 pub use edition::SpanLicenseSummary;
 pub mod endorsement;
 pub mod fetext;
@@ -26,12 +32,13 @@ pub mod license_overlay;
 pub mod link_canopy;
 pub mod links;
 pub mod mapping;
+pub mod nfc;
 pub mod notarize;
 pub mod orgl;
 #[cfg(feature = "serde")]
 // Depends on crate::persist (server feature): edition snapshots are
 // serialized only by the server, never by the wasm/default builds.
-#[cfg(feature = "server")]
+#[cfg(feature = "engine")]
 pub mod persistent;
 pub mod pool;
 pub mod props;

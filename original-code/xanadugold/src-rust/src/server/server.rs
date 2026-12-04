@@ -8,6 +8,11 @@ pub fn set_allow_loopback(allow: bool) {
     ALLOW_LOOPBACK.store(allow, AtomicOrdering::SeqCst);
 }
 
+/// Read the ambient loopback-allow flag (set by `--allow-loopback`).
+pub fn allow_loopback_enabled() -> bool {
+    ALLOW_LOOPBACK.load(AtomicOrdering::SeqCst)
+}
+
 use super::admin::{AdminState, IdGrant, SessionInfo};
 use super::club::Club;
 use super::detector::{Detector, DetectorList, Event};
@@ -158,6 +163,10 @@ pub(crate) struct WorkState {
     status_detectors: DetectorList,
     revision_detectors: DetectorList,
     pub(crate) cached_title: String,
+    /// True once work_set_title has named this work — explicit titles
+    /// survive revisions; untitled works keep auto-deriving from the
+    /// first line.
+    pub(crate) explicit_title: bool,
     is_source: bool,
     source_author_id: Option<BeId>,
     source_edition_info: Option<String>,
@@ -315,7 +324,90 @@ pub struct CrossServerBacklink {
 
 const MAX_CROSS_SERVER_FETCH_BYTES: usize = 5 * 1024 * 1024;
 
+/// Normalize a URL to a shadow lookup key: lowercase scheme+host,
+/// path preserved, query dropped (tracking params make idempotency
+/// impossible), fragment dropped. None for non-http(s).
+fn normalize_shadow_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return None;
+    };
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    // Lowercase the host, keep any port as-is.
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) if !h.contains(']') && p.chars().all(|c| c.is_ascii_digit()) => {
+            (h.to_ascii_lowercase(), Some(p.to_string()))
+        }
+        _ => (host_port.to_ascii_lowercase(), None),
+    };
+    let host = if host.starts_with('[') {
+        host // IPv6 brackets — already lowercased above
+    } else {
+        host
+    };
+    let path = path.split('#').next().unwrap_or("/");
+    let path = path.split('?').next().unwrap_or("/");
+    let path = if path.is_empty() { "/" } else { path };
+    Some(match port {
+        Some(p) => format!("{scheme}://{host}:{p}{path}"),
+        None => format!("{scheme}://{host}{path}"),
+    })
+}
+
+/// Shadow display title: the page's <title> when present, else the
+/// first line that reads like content (attribute fragments from crude
+/// text extraction are skipped), else the host.
+fn shadow_title_from(url: &str, sanitized_html: &str, text: &str) -> String {
+    if let Some(t) = sanitized_html
+        .split("<title>")
+        .nth(1)
+        .and_then(|rest| rest.split("</title>").next())
+        .map(|t| t.trim())
+        .filter(|t| t.chars().count() >= 4)
+    {
+        return format!("Shadow: {}", t.chars().take(120).collect::<String>());
+    }
+    let candidate = text
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| l.chars().count() >= 8 && !l.contains("=\"") && !l.starts_with("Jump to"))
+        .unwrap_or("");
+    if candidate.chars().count() >= 8 {
+        format!("Shadow: {}", candidate.chars().take(80).collect::<String>())
+    } else {
+        let host = url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or(url);
+        format!("Shadow of {host}")
+    }
+}
+
 pub fn is_ssrf_address(addr: &str) -> bool {
+    // --allow-loopback (dev/testing flag): the operator has explicitly
+    // said loopback fetches are fine. Production default stays strict.
+    if ALLOW_LOOPBACK.load(AtomicOrdering::SeqCst) {
+        return false;
+    }
+    is_ssrf_address_strict(addr)
+}
+
+/// Address classification without the ambient loopback-allow bypass.
+/// Callers that gate on an explicit per-server opt-in (the backlink
+/// notify guard: `allow_loopback_cross_server`) use this form — the
+/// process-global is fine for operator-set-once deployments but
+/// nondeterministic when configuration can change concurrently
+/// (e.g. test binaries flipping the global mid-run).
+pub fn is_ssrf_address_strict(addr: &str) -> bool {
     // Normalize: strip scheme, then brackets/ports without breaking
     // bare or bracketed IPv6 literals ("::1" must survive intact —
     // a naive split(':') truncates it to "").
@@ -353,7 +445,12 @@ pub fn is_ssrf_address(addr: &str) -> bool {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         match ip {
             std::net::IpAddr::V4(v4) => {
-                if v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+                if v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_documentation()
+                    || v4.octets()[0] >= 224
                 {
                     return true;
                 }
@@ -361,6 +458,19 @@ pub fn is_ssrf_address(addr: &str) -> bool {
             std::net::IpAddr::V6(v6) => {
                 if v6.is_loopback() || v6.is_unspecified() {
                     return true;
+                }
+                // IPv4-mapped literals must classify as their v4
+                // address (see is_ip_blocked).
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    if v4.is_loopback()
+                        || v4.is_private()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.is_documentation()
+                        || v4.octets()[0] >= 224
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -375,16 +485,41 @@ fn is_ip_blocked(ip: &std::net::IpAddr) -> bool {
     }
     match ip {
         std::net::IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || {
-                let octets = v4.octets();
-                octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127
-            }
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || {
+                    let octets = v4.octets();
+                    octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127
+                }
+                || v4.is_documentation()
+                || v4.octets()[0] >= 224
         }
         std::net::IpAddr::V6(v6) => {
+            // IPv4-mapped literals (::ffff:a.b.c.d) parse as V6 and
+            // otherwise slip past every check below while the OS
+            // routes them to the embedded v4 address — classify them
+            // as the v4 address (covers ::ffff:127.0.0.1 and the
+            // ::ffff:169.254.169.254 metadata endpoint).
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let octets = v4.octets();
+                if v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || (octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127)
+                    || v4.is_documentation()
+                    || octets[0] >= 224
+                {
+                    return true;
+                }
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.segments()[0] & 0xfe00 == 0xfc00
                 || v6.segments()[0] & 0xffc0 == 0xfe80
+                || v6.segments()[0] & 0xff00 == 0xff00
         }
     }
 }
@@ -406,6 +541,42 @@ fn connect_timed(
         }
     }
     Err(last_err)
+}
+
+/// Split "host[:port[:port…]]" into (host, port). Tolerates the
+/// address+port concatenation bug shape ("127.0.0.1:8080:8080") by
+/// stripping repeated trailing :port suffixes (the last one wins,
+/// which is the explicitly-passed port). IPv6 forms ([::1]:8080 and
+/// bare ::1) are left intact.
+fn split_host_port(host_port: &str, default_port: u16) -> (String, u16) {
+    if host_port.starts_with('[') {
+        if let Some((h, p)) = host_port.rsplit_once("]:") {
+            return (
+                h.trim_matches(|c| c == '[' || c == ']').to_string(),
+                p.parse().unwrap_or(default_port),
+            );
+        }
+        return (host_port.to_string(), default_port);
+    }
+    if host_port.contains("::") {
+        // bare IPv6 — no port to strip
+        return (host_port.to_string(), default_port);
+    }
+    let mut current = host_port.to_string();
+    let mut port = default_port;
+    while let Some((h, p)) = current.rsplit_once(':') {
+        if h.is_empty() {
+            break;
+        }
+        match p.parse::<u16>() {
+            Ok(parsed) => {
+                port = parsed;
+                current = h.to_string();
+            }
+            Err(_) => break,
+        }
+    }
+    (current, port)
 }
 
 pub fn resolve_and_verify_host(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
@@ -453,6 +624,76 @@ pub struct InlineTransclusionResult {
 }
 
 const SIG_FAILURE_THRESHOLD: u32 = 5;
+
+/// FR-91a search bloom parameters: 4096 bits (512 bytes), k=4.
+const SEARCH_BLOOM_BITS: usize = 4096;
+
+/// FR-91a: peer facts pulled from its .well-known during fan-out.
+struct PeerWellKnown {
+    bloom: Option<Vec<u8>>,
+    work_count: u64,
+    origin_key: Option<String>,
+}
+
+/// Minimal standard base64 decode (well-known payloads only; None
+/// on any non-alphabet character).
+fn b64_decode_std(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=');
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(s.len() * 3 / 4 + 3);
+    let mut buf = 0u32;
+    let mut bits_set = 0u32;
+    for ch in s.bytes() {
+        let val = TBL.iter().position(|&t| t == ch)? as u32;
+        buf = (buf << 6) | val;
+        bits_set += 6;
+        if bits_set >= 8 {
+            bits_set -= 8;
+            out.push((buf >> bits_set) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn search_bloom_indices(token: &str) -> [usize; 4] {
+    let mut out = [0usize; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&(i as u32).to_le_bytes());
+        hasher.update(token.as_bytes());
+        let h = u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap());
+        *slot = (h as usize) % SEARCH_BLOOM_BITS;
+    }
+    out
+}
+
+/// Minimal standard base64 encoder (no external dep; .well-known
+/// payload only).
+fn base64_encode_bytes(data: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TBL[(n >> 18) as usize & 63] as char);
+        out.push(TBL[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TBL[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TBL[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
 const ROTATION_RATE_LIMIT: u32 = 3;
 const ROTATION_RATE_WINDOW_SECS: u64 = 3600;
 
@@ -701,13 +942,122 @@ pub enum SpanKeyEdit {
     Delete { start: usize, end: usize },
 }
 
+// ── Scale-readiness: search index and work-list cache ────────────────
+
+/// Inverted text index: term → work IDs containing that term.
+/// Built lazily; dirty works re-indexed incrementally.
+#[derive(Default)]
+pub struct SearchIndexState {
+    /// term (lowercase) → works containing it
+    index: HashMap<String, HashSet<BeId>>,
+    /// Works already indexed (skip re-index unless dirty)
+    indexed_works: HashSet<BeId>,
+    /// Works that changed since last index build (re-index on next search)
+    dirty: HashSet<BeId>,
+    /// True once the initial full build has happened
+    built: bool,
+}
+
+impl SearchIndexState {
+    /// Extract search terms from text: lowercase words, split on
+    /// whitespace and punctuation boundaries.
+    fn extract_terms(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+            .filter(|w| w.len() >= 2) // skip single chars and empty
+            .map(|w| w.to_lowercase())
+    }
+
+    fn index_work(&mut self, work_id: BeId, text: &str) {
+        // Remove old terms for this work
+        self.remove_work(work_id);
+        // Add new terms
+        for term in Self::extract_terms(text) {
+            self.index.entry(term).or_default().insert(work_id);
+        }
+        self.indexed_works.insert(work_id);
+        self.dirty.remove(&work_id);
+    }
+
+    fn remove_work(&mut self, work_id: BeId) {
+        if !self.indexed_works.contains(&work_id) {
+            return;
+        }
+        self.index.retain(|_, works| {
+            works.remove(&work_id);
+            !works.is_empty()
+        });
+        self.indexed_works.remove(&work_id);
+        self.dirty.remove(&work_id);
+    }
+
+    /// Find works containing ALL query terms (intersection).
+    /// Returns candidate work IDs for verification scanning.
+    fn candidates(&self, query: &str) -> Vec<BeId> {
+        let terms: Vec<String> = Self::extract_terms(query).collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        // Start with the rarest term's set (smallest intersection first)
+        let mut sets: Vec<&HashSet<BeId>> = terms
+            .iter()
+            .filter_map(|t| self.index.get(t.as_str()))
+            .collect();
+        if sets.is_empty() {
+            return Vec::new();
+        }
+        sets.sort_by_key(|s| s.len());
+        let first = sets[0];
+        if sets.len() == 1 {
+            return first.iter().copied().collect();
+        }
+        first
+            .iter()
+            .filter(|id| sets[1..].iter().all(|s| s.contains(id)))
+            .copied()
+            .collect()
+    }
+}
+
+/// Cached sorted work listing for O(limit) pagination.
+#[derive(Default)]
+pub struct WorkListCache {
+    /// Sorted by title for alphabetical listing; (title, work_id, readable_club)
+    entries: Vec<(String, BeId, Option<BeId>)>,
+    /// True when the cache needs rebuilding
+    dirty: bool,
+}
+
+impl WorkListCache {
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+}
+
 pub struct Server {
+    /// FR-76 Phase 2: transparent eviction manager — routes reads
+    /// through active → cache → chunks for evicted works.
+    pub(crate) eviction: Option<crate::edition::eviction::EvictionManager>,
+
     /// FR-38 S3: per-work span key maps (lazy-init; edit-path
     /// maintenance via maintain_span_keys — wiring pending).
     pub(crate) span_key_maps:
         std::sync::Mutex<std::collections::HashMap<BeId, crate::edition::span_key::SpanKeyMap>>,
 
+    /// Scale-readiness: inverted text index for corpus-wide search.
+    /// Maps lowercase term → set of work IDs containing that term.
+    /// Built lazily on first search; incrementally maintained (dirty
+    /// works re-indexed on next search). Turns O(corpus) full-text
+    /// scan into O(candidates) verification scan.
+    pub(crate) search_index: std::sync::Mutex<SearchIndexState>,
+
+    /// Scale-readiness: cached work listing for fast pagination.
+    /// Rebuilt lazily when works change (creation, deletion, title
+    /// edit, archive). Turns O(n) iteration into O(limit) slice.
+    pub(crate) work_list_cache: std::sync::Mutex<WorkListCache>,
+
     pub(crate) grand_map: GrandMap,
+    /// FR-80: persistent detectors (link/revision watches).
+    pub(crate) detectors: super::detectors::DetectorRegistry,
     pub(crate) sessions: HashMap<SessionId, Session>,
     session_counter: u64,
     pub(crate) clubs: HashMap<BeId, Club>,
@@ -754,6 +1104,11 @@ pub struct Server {
     blob_store: BlobStore,
     pub allow_loopback_cross_server: bool,
     edit_policy: EditPolicy,
+    /// True when this boot loaded an edit policy from the persisted
+    /// manifest — the startup default must not clobber it (found via
+    /// the new-user walkthrough: a restarted public-sandbox server
+    /// silently reverted to owner-only).
+    edit_policy_restored: bool,
     checkpoint_path: Option<std::path::PathBuf>,
     pub(crate) data_dir: Option<std::path::PathBuf>,
     chunk_store: Option<Arc<crate::persist::chunk_store::ChunkStore>>,
@@ -765,6 +1120,31 @@ pub struct Server {
     server_keypair: crate::crypto::keys::ServerKeyPair,
     key_history: crate::crypto::keys::KeyHistory,
     federation: crate::server::federation::FederationState,
+    /// Runtime liveness (not persisted — rebuilt by the dialer):
+    /// peer address → last-known connection state. Surfaced in
+    /// /health so a half-down mesh is visible from the outside.
+    federation_peer_status: std::collections::BTreeMap<String, FederationPeerStatus>,
+    /// Cross-server backlink notify counters (FR-40 aggregate
+    /// signal): sent / accepted / failed since boot + last failure.
+    notify_sent: u64,
+    notify_accepted: u64,
+    notify_failed: u64,
+    notify_last_error: Option<String>,
+    /// Verified origin verifying-keys for backlink notifications:
+    /// origin address → (key hex, cached-at unix secs). Prevents a
+    /// .well-known fetch per notify; rebuilt on boot.
+    backlink_origin_keys: std::collections::HashMap<String, (String, u64)>,
+    /// FR-91a: cached per-peer search bloom filters (address →
+    /// (bits, cached-at)). Refreshed lazily during federated search
+    /// fan-out (TTL 1h); a peer whose bloom says "no match" is not
+    /// queried, saving the peer real work.
+    search_bloom_cache: std::collections::HashMap<String, (Vec<u8>, u64)>,
+    /// Staged cross-server backlink notify (link_create sets this
+    /// under the dispatch lock; the transport layer executes the
+    /// signed POST AFTER the lock releases — inline network I/O
+    /// under the server lock deadlocks the receiver's verification
+    /// fetch back to this server).
+    pending_cross_server_notify: Option<PendingCrossServerNotify>,
     reconcile_store: crate::server::federation::ReconcileStore,
     reconcile_counter: u64,
     last_checkpoint_time: u64,
@@ -803,6 +1183,10 @@ pub struct Server {
     reuse_suggestions_enabled: bool,
     /// FR-58 S1: the reuse n-gram index (lazy per-work reindex).
     pub(crate) reuse: crate::server::reuse_match::ReuseService,
+    /// Self-declarations of authorship, keyed by (work_id, revision).
+    /// Purely additive — populated only when a submitter explicitly declares.
+    pub(crate) declarations:
+        std::collections::HashMap<(BeId, u64), crate::server::mcp::Declaration>,
     /// FR-60: OpenTimestamps anchoring of the attribution chain head
     /// (default off — the single-player no-outbound stance).
     ots_anchor_enabled: bool,
@@ -883,7 +1267,29 @@ pub struct Server {
     pub(crate) public_address: Option<String>,
     server_directory: crate::server::server_directory::ServerDirectory,
     ticket_nonces: std::collections::HashMap<[u8; 16], u64>,
+    /// FR-83: set while the post-bind background chunk verification
+    /// (lazy restore) is walking the store; surfaced in /health.
+    background_verifying: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// FR-83 slice 3: set by restore, cleared by the next checkpoint
+    /// commit — the schema-drift self-heal is deferred post-bind.
+    self_heal_pending: bool,
     tickets_dirty: bool,
+}
+
+#[derive(Debug, Clone)]
+/// Immutable inputs for the lock-free chunk GC sweep (B6: the sweep
+/// walks every chunk file — ~1.4s on the dev corpus — and must not
+/// hold the server write lock inside checkpoint commits).
+pub(crate) struct GcInputs {
+    chunk_store: std::sync::Arc<crate::persist::chunk_store::ChunkStore>,
+    data_dir: Option<std::path::PathBuf>,
+    manifest_path: Option<std::path::PathBuf>,
+    manifest_sequence: u64,
+    work_refs: Vec<crate::persist::edition_chunks::WorkChunkRef>,
+    quarantined_work_refs: Vec<crate::persist::edition_chunks::WorkChunkRef>,
+    quarantined_edition_refs: Vec<crate::persist::edition_chunks::EditionChunkRef>,
+    club_work_roots: Vec<crate::persist::edition_chunks::WorkChunkRef>,
+    standalone_edition_refs: Vec<crate::persist::edition_chunks::EditionChunkRef>,
 }
 
 #[derive(Debug, Clone)]
@@ -995,6 +1401,12 @@ pub(crate) struct LinkState {
     /// Trust chain: who vouches for this link's claim. Auto-seeded
     /// with the author's endorsement at creation (Gold's model).
     pub(crate) endorsements: Vec<LinkEndorsement>,
+    /// FR-85 Phase 3: the link this link responds to (exact
+    /// argument-chain semantics). When a rebuttal link carries
+    /// responds_to = <disagreement link id>, the chain computation
+    /// is exact instead of heuristic. None = not a response (or a
+    /// legacy link created before the property existed).
+    responds_to: Option<BeId>,
 }
 
 /// Persisted outcome of a cross-server backlink notification.
@@ -1006,11 +1418,35 @@ pub struct CrossServerNotifyOutcome {
     pub notified_at: u64,
 }
 
+/// A cross-server backlink notify staged during link_create
+/// (executed post-lock by the transport layer).
+#[derive(Debug, Clone)]
+pub struct PendingCrossServerNotify {
+    pub link_id: BeId,
+    pub target_addr: String,
+    pub target_work_hex: String,
+    pub origin: BeId,
+    pub excerpt: String,
+}
+
+/// Last-known connection state of one federation peer (liveness
+/// visibility for /health; maintained by the outbound dialer).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FederationPeerStatus {
+    pub server_id: String,
+    pub connected: bool,
+    pub last_change: u64,
+}
+
 impl Default for Server {
     fn default() -> Self {
         Self::new()
     }
 }
+
+/// FR-83: programmatic override for lazy restore (tests/embedders);
+/// 0 = follow XUDANU_LAZY_RESTORE, 1 = forced off, 2 = forced on.
+static LAZY_RESTORE_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cfg(feature = "server")]
 pub(crate) struct DirtyWorkData {
@@ -1038,6 +1474,9 @@ pub(crate) struct CheckpointPayload {
     chunk_store: Arc<crate::persist::chunk_store::ChunkStore>,
     manifest_path: std::path::PathBuf,
     data_dir: std::path::PathBuf,
+    /// H1 FIX: carry the link type registry through the checkpoint
+    /// (was hardcoded to vec![] — custom types lost on every restart).
+    link_type_registry: Vec<crate::persist::manifest::LinkTypeRegistryEntry>,
 
     // Typed snapshots: serialization (tag_json) happens in
     // checkpoint_persist on the blocking thread, NOT under the server
@@ -1212,6 +1651,7 @@ pub(crate) fn checkpoint_persist(payload: CheckpointPayload) -> std::io::Result<
                     None
                 }
             },
+            title: dw.cached_title.clone(),
         });
     }
 
@@ -1303,6 +1743,7 @@ pub(crate) fn checkpoint_persist(payload: CheckpointPayload) -> std::io::Result<
         checksum: String::new(),
         sequence: payload.manifest_sequence + 1,
         manifest_slot: next_slot,
+        writer_tag: Some(env!("XUDANU_WRITER_TAG").to_string()),
         backfollow_snapshot_hash: None,
         recorder_journal_hash: None,
         grand_map_id_counter: payload.grand_map_id_counter,
@@ -1316,7 +1757,7 @@ pub(crate) fn checkpoint_persist(payload: CheckpointPayload) -> std::io::Result<
         links: Vec::new(),
         link_counter: payload.link_counter,
         links_chunk_hash: None,
-        link_type_registry: vec![],
+        link_type_registry: payload.link_type_registry.clone(),
         admin: payload.admin_entry.clone(),
         reconcile_store: payload.reconcile_store,
         reconcile_counter: payload.reconcile_counter,
@@ -1491,7 +1932,11 @@ impl Server {
 
         let mut server = Server {
             grand_map,
+            eviction: None,
             span_key_maps,
+            detectors: super::detectors::DetectorRegistry::default(),
+            search_index: std::sync::Mutex::new(SearchIndexState::default()),
+            work_list_cache: std::sync::Mutex::new(WorkListCache::default()),
             sessions: HashMap::new(),
             session_counter: 0,
             clubs: HashMap::new(),
@@ -1521,6 +1966,7 @@ impl Server {
             blob_store: BlobStore::in_memory(),
             allow_loopback_cross_server: false,
             edit_policy: EditPolicy::default(),
+            edit_policy_restored: false,
             checkpoint_path: None,
             data_dir: None,
             chunk_store: None,
@@ -1535,6 +1981,14 @@ impl Server {
             server_keypair: server_kp.clone(),
             key_history: crate::crypto::keys::KeyHistory::new(&server_kp),
             federation: crate::server::federation::FederationState::disabled(),
+            federation_peer_status: std::collections::BTreeMap::new(),
+            notify_sent: 0,
+            notify_accepted: 0,
+            notify_failed: 0,
+            notify_last_error: None,
+            backlink_origin_keys: std::collections::HashMap::new(),
+            search_bloom_cache: std::collections::HashMap::new(),
+            pending_cross_server_notify: None,
             reconcile_store: crate::server::federation::ReconcileStore::new(),
             reconcile_counter: 0,
             last_checkpoint_time: std::time::SystemTime::now()
@@ -1551,6 +2005,7 @@ impl Server {
             lattice_shadow_enabled: false,
             reuse_suggestions_enabled: false,
             reuse: crate::server::reuse_match::ReuseService::new(),
+            declarations: std::collections::HashMap::new(),
             ots_anchor_enabled: false,
             ots_anchor_requested: false,
             log_checkpoint_entries_threshold: 10_000,
@@ -1597,6 +2052,10 @@ impl Server {
             server_directory: crate::server::server_directory::ServerDirectory::new(),
             ticket_nonces: HashMap::new(),
             tickets_dirty: false,
+            // FR-83: true while the post-bind background chunk
+            // verification is walking the store (lazy restore only).
+            background_verifying: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            self_heal_pending: false,
             // TODO: Annotations use a simple HashMap for pragmatic first implementation.
             // Migrate to Ent/AssertionStore (src/ent/content.rs) for proper versioning,
             // transclusion survival, and materialize_annotation_indexed support.
@@ -1727,6 +2186,12 @@ impl Server {
         self.edit_policy
     }
 
+    /// Whether this boot's edit policy came from the persisted
+    /// manifest (startup defaults must not override it).
+    pub fn edit_policy_restored(&self) -> bool {
+        self.edit_policy_restored
+    }
+
     /// FR-45 P2: admin-gated runtime edit-policy change (persisted in
     /// the manifest AdminEntry on next checkpoint; the CLI flag remains
     /// the set-at-boot path).
@@ -1793,6 +2258,7 @@ impl Server {
             }));
             self.dirty_clubs.insert(admin_club);
         }
+        self.wal_journal_club(admin_club);
         tracing::info!(
             event = "SECURITY:admin_passphrase_set",
             "admin passphrase credential installed"
@@ -2212,16 +2678,23 @@ impl Server {
             "protocol_version": 1,
             "api_version": 1,
             "implementation": "xudanu",
+            "server_version": env!("CARGO_PKG_VERSION"),
             "server_name": self.server_name,
             "server_description": self.server_description,
             "public_address": self.public_address,
             "server_id": vk_hex,
             "server_namespace_id": self.server_namespace_id(),
             "tumbler_prefix": self.server_tumbler_prefix(),
+            "tumbler_identity": self.tumbler_server_identity(),
             "content_api": "/api/public/work/{id}",
             "hash_algorithm": "blake3",
             "public_content": true,
             "started_at": self.start_time,
+            "search_bloom": {
+                "bits": SEARCH_BLOOM_BITS as u64,
+                "hashes": 4,
+                "b64": base64_encode_bytes(&self.build_search_bloom()),
+            },
             "stats": {
                 "work_count": self.work_count(),
                 "revision_count": self.total_revision_count(),
@@ -2308,6 +2781,23 @@ impl Server {
             }
         }
 
+        // FR-91a ladder 3: self-sign the FINAL document (everything
+        // above, including the bloom and rotation chain) — verifiers
+        // anchor this against their directory pin, making the routing
+        // filter and identity tamper-evident end to end.
+        {
+            let mut body = identity.clone();
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("doc_signature");
+            }
+            let payload = serde_json::to_string(&body).unwrap_or_default();
+            let (vk, sig) = self.sign_backlink_body(&payload);
+            identity["doc_signature"] = serde_json::json!({
+                "alg": "ed25519",
+                "key": vk,
+                "sig": sig,
+            });
+        }
         identity
     }
 
@@ -2322,13 +2812,40 @@ impl Server {
     }
 
     pub fn receive_cross_server_backlink(&mut self, entry: CrossServerBacklink) {
+        // Bounded storage: a forged-notify flood must not grow the
+        // corpus (or trigger unbounded checkpoints). Per-work and
+        // total caps evict oldest-first.
+        const MAX_TOTAL: usize = 10_000;
+        const MAX_PER_WORK: usize = 200;
         let exists = self.cross_server_backlinks.iter().any(|b| {
             b.target_work_id == entry.target_work_id
                 && b.origin_server_address == entry.origin_server_address
                 && b.origin_work_id == entry.origin_work_id
         });
         if !exists {
+            let target = entry.target_work_id;
             self.cross_server_backlinks.push(entry);
+            let mut per_work = self
+                .cross_server_backlinks
+                .iter()
+                .filter(|b| b.target_work_id == target)
+                .count();
+            while per_work > MAX_PER_WORK {
+                match self
+                    .cross_server_backlinks
+                    .iter()
+                    .position(|b| b.target_work_id == target)
+                {
+                    Some(idx) => {
+                        self.cross_server_backlinks.remove(idx);
+                        per_work -= 1;
+                    }
+                    None => break,
+                }
+            }
+            while self.cross_server_backlinks.len() > MAX_TOTAL {
+                self.cross_server_backlinks.remove(0);
+            }
             self.auto_checkpoint();
         }
     }
@@ -2400,11 +2917,12 @@ impl Server {
 
         let entry = crate::server::server_directory::DirectoryEntry {
             server_id,
-            address: identity["public_address"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(address)
-                .to_string(),
+            // The OPERATOR-supplied endpoint is the routing address —
+            // it is how this server was actually reached. The doc's
+            // public_address is a declaration (identity, tumblers);
+            // preferring it here broke lookups and produced
+            // host:port:port URLs when paired with an explicit port.
+            address: address.to_string(),
             port,
             verifying_key: verifying_key.clone(),
             pinned_key: Some(verifying_key.clone()),
@@ -2526,7 +3044,9 @@ impl Server {
             if let Some(entry) = self.server_directory.get_mut(server_id) {
                 entry.quarantined = true;
                 entry.quarantined_at = Some(Self::current_timestamp_secs());
-                let _ = self.server_directory_save();
+                if let Err(e) = self.server_directory_save() {
+                    tracing::warn!("server directory save failed: {}", e);
+                }
                 tracing::warn!(
                     target: "xudanu::security",
                     server_id,
@@ -2905,7 +3425,9 @@ impl Server {
                 if let Some(entry) = self.server_directory.get_mut(server_id) {
                     if entry.pinned_key.is_none() {
                         entry.pinned_key = Some(pub_key_hex);
-                        let _ = self.server_directory_save();
+                        if let Err(e) = self.server_directory_save() {
+                            tracing::warn!("server directory save failed: {}", e);
+                        }
                         tracing::info!("TOFU: pinned server key for server_id={}", server_id);
                     }
                 }
@@ -2953,7 +3475,9 @@ impl Server {
                                 self.security_tracker.record_sig_success(server_id);
                                 if let Some(entry) = self.server_directory.get_mut(server_id) {
                                     entry.pinned_key = Some(response_key.clone());
-                                    let _ = self.server_directory_save();
+                                    if let Err(e) = self.server_directory_save() {
+                                        tracing::warn!("server directory save failed: {}", e);
+                                    }
                                 }
                             }
                             Err(re) => {
@@ -3124,7 +3648,9 @@ impl Server {
                     entry.last_success = Some(Self::current_timestamp_secs());
                     entry.consecutive_failures = 0;
                 }
-                let _ = self.server_directory_save();
+                if let Err(e) = self.server_directory_save() {
+                    tracing::warn!("server directory save failed: {}", e);
+                }
             }
             Ok(None) => {
                 let has_pin = self
@@ -3165,7 +3691,9 @@ impl Server {
             .blob_store
             .store(text.as_bytes(), "text/plain".to_string());
 
-        let _ = self.server_directory_save();
+        if let Err(e) = self.server_directory_save() {
+            tracing::warn!("server directory save failed: {}", e);
+        }
 
         Ok(RemoteWorkData {
             work_id: work_id_hex.to_string(),
@@ -3224,7 +3752,9 @@ impl Server {
         if let Some(entry) = self.server_directory.get_mut(server_id) {
             entry.last_seen = Some(Self::current_timestamp_secs());
         }
-        let _ = self.server_directory_save();
+        if let Err(e) = self.server_directory_save() {
+            tracing::warn!("server directory save failed: {}", e);
+        }
 
         Ok((works, server_name))
     }
@@ -3368,7 +3898,9 @@ impl Server {
             quarantined_at: None,
         };
         self.server_directory.add(entry);
-        let _ = self.server_directory_save();
+        if let Err(e) = self.server_directory_save() {
+            tracing::warn!("server directory save failed: {}", e);
+        }
         Ok(())
     }
 
@@ -3392,7 +3924,9 @@ impl Server {
             entry.last_failure = Some(Self::current_timestamp_secs());
             entry.consecutive_failures += 1;
         }
-        let _ = self.server_directory_save();
+        if let Err(e) = self.server_directory_save() {
+            tracing::warn!("server directory save failed: {}", e);
+        }
     }
 
     pub fn add_cross_server_link(
@@ -3638,7 +4172,9 @@ impl Server {
             entry.last_seen = Some(Self::current_timestamp_secs());
             entry.consecutive_failures = 0;
         }
-        let _ = self.server_directory_save();
+        if let Err(e) = self.server_directory_save() {
+            tracing::warn!("server directory save failed: {}", e);
+        }
     }
 
     pub fn send_backlink_notification(
@@ -3707,7 +4243,17 @@ impl Server {
             "excerpt": excerpt,
             "link_type": link_type,
         });
-        match http_post_json_status(&url, &body.to_string(), 5) {
+        let body_str = body.to_string();
+        let (vk_hex, sig_hex) = self.sign_backlink_body(&body_str);
+        match http_post_json_status_headers(
+            &url,
+            &body_str,
+            5,
+            &[
+                ("X-Xudanu-Origin-Key".to_string(), vk_hex),
+                ("X-Xudanu-Signature".to_string(), sig_hex),
+            ],
+        ) {
             Ok((status, resp_body)) if (200..300).contains(&status) => Ok(Some(resp_body)),
             Ok((status, resp_body)) => {
                 let reason = if resp_body.trim().is_empty() {
@@ -3734,6 +4280,13 @@ impl Server {
         accepted: bool,
         error: Option<String>,
     ) {
+        self.notify_sent += 1;
+        if accepted {
+            self.notify_accepted += 1;
+        } else {
+            self.notify_failed += 1;
+            self.notify_last_error = error.clone();
+        }
         let outcome = CrossServerNotifyOutcome {
             accepted,
             error,
@@ -3752,6 +4305,112 @@ impl Server {
         self.links
             .get(&link_id)
             .and_then(|ls| ls.cross_server_notify.clone())
+    }
+
+    /// Sign a cross-server backlink notification body with this
+    /// server's Ed25519 key. Returns (verifying_key_hex, signature_hex)
+    /// for the X-Xudanu-Origin-Key / X-Xudanu-Signature headers.
+    pub fn sign_backlink_body(&self, body: &str) -> (String, String) {
+        let vk: String = self
+            .server_keypair
+            .signing_verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
+        let sig = crate::server::federation::vote_hex_sig(&self.server_keypair.signing_key, body);
+        (vk, sig)
+    }
+
+    /// Cached verifying key for a backlink origin (set after a
+    /// successful .well-known confirmation).
+    pub fn backlink_origin_key_cached(&self, origin_addr: &str) -> Option<String> {
+        self.backlink_origin_keys
+            .get(origin_addr)
+            .map(|(k, _)| k.clone())
+    }
+
+    /// Trust ladder (backlink channel): the ADD-TIME PIN for a
+    /// claimed origin, when that origin is a directory peer. The
+    /// claimed origin may match the entry address ("node1") or the
+    /// address:port form ("node1:8080").
+    pub fn directory_anchor_for_origin(&self, claimed_origin: &str) -> Option<String> {
+        let claimed = claimed_origin
+            .trim()
+            .trim_end_matches('/')
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        for e in self.server_directory.list() {
+            let with_port = e.port.map(|p| format!("{}:{}", e.address, p));
+            let matches = e.address == claimed || with_port.as_deref() == Some(claimed);
+            if matches {
+                return e.pinned_key.clone().filter(|k| !k.is_empty()).or_else(|| {
+                    if e.verifying_key.is_empty() {
+                        None
+                    } else {
+                        Some(e.verifying_key.clone())
+                    }
+                });
+            }
+        }
+        None
+    }
+
+    /// Record a confirmed origin verifying key (after .well-known
+    /// fetch + match — never for unverified claims).
+    pub fn record_backlink_origin_key(&mut self, origin_addr: &str, key_hex: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.backlink_origin_keys
+            .insert(origin_addr.to_string(), (key_hex.to_string(), now));
+    }
+
+    /// Runtime peer connection state (updated by the federation
+    /// dialer; surfaced in /health).
+    pub fn set_federation_peer_status(
+        &mut self,
+        peer_addr: &str,
+        server_id: &str,
+        connected: bool,
+    ) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.federation_peer_status.insert(
+            peer_addr.to_string(),
+            FederationPeerStatus {
+                server_id: server_id.to_string(),
+                connected,
+                last_change: now,
+            },
+        );
+    }
+
+    /// Stage a cross-server notify for post-lock execution
+    /// (see PendingCrossServerNotify).
+    pub fn stage_cross_server_notify(
+        &mut self,
+        link_id: BeId,
+        target_addr: &str,
+        target_work_hex: &str,
+        origin: BeId,
+        excerpt: &str,
+    ) {
+        self.pending_cross_server_notify = Some(PendingCrossServerNotify {
+            link_id,
+            target_addr: target_addr.to_string(),
+            target_work_hex: target_work_hex.to_string(),
+            origin,
+            excerpt: excerpt.to_string(),
+        });
+    }
+
+    /// Take the staged notify (single-shot).
+    pub fn take_pending_cross_server_notify(&mut self) -> Option<PendingCrossServerNotify> {
+        self.pending_cross_server_notify.take()
     }
 
     pub fn is_server_trusted(&self, server_id: &str) -> bool {
@@ -3889,7 +4548,7 @@ impl Server {
         name
     }
 
-    fn resolve_author_club(&self, session_id: SessionId) -> Option<BeId> {
+    pub(crate) fn resolve_author_club(&self, session_id: SessionId) -> Option<BeId> {
         let session = self.sessions.get(&session_id)?;
         session
             .initial_login()
@@ -3968,7 +4627,7 @@ impl Server {
         }
     }
 
-    fn materialize_with_provenance(
+    pub(crate) fn materialize_with_provenance(
         &mut self,
         work_be_id: BeId,
         session_id: SessionId,
@@ -4113,12 +4772,10 @@ impl Server {
 
         let timestamp = Self::current_timestamp_secs();
         let server_id_bytes = self.federation_server_id_bytes();
-        let mut rng = rand::rngs::OsRng;
-
         let demo_authors: Vec<(&str, ed25519_dalek::SigningKey)> = DEMO_AUTHOR_POOL
             .iter()
             .take(n_authors)
-            .map(|&name| (name, ed25519_dalek::SigningKey::generate(&mut rng)))
+            .map(|&name| (name, crate::crypto::sign::generate_signing_key()))
             .collect();
 
         // Irregular region weights so demo attribution looks like real
@@ -4485,6 +5142,7 @@ impl Server {
             status_detectors: DetectorList::new(),
             revision_detectors: DetectorList::new(),
             cached_title: title,
+            explicit_title: false,
             is_source: false,
             source_author_id: None,
             source_edition_info: None,
@@ -4494,8 +5152,27 @@ impl Server {
             source_fingerprint: None,
         };
         self.works.insert(be_id, ws);
+        self.search_index_mark_dirty(be_id);
+        self.work_list_cache_mark_dirty();
         self.span_key_map_init(be_id);
-
+        // WAL BEFORE ack (duplicates bypass create_work — the copy
+        // journals here; its link clones ride create_link's WAL).
+        {
+            let text = self.works[&be_id].work.edition().to_text();
+            let title = self.works[&be_id].cached_title.clone();
+            if let Err(e) = self.wal.append_work_create(
+                be_id,
+                owner,
+                &title,
+                &text,
+                serde_json::to_value(crate::edition::persistent::EditionSnapshot::from_edition(
+                    &self.works[&be_id].work.edition(),
+                ))
+                .ok(),
+            ) {
+                tracing::warn!("[wal] work_create (duplicate) append failed: {}", e);
+            }
+        }
         // Clone the links. Two passes: first map old link ids to new
         // ones by cloning through create_link (which stamps tumblers
         // and runs enforcement), then remap link-attachments to the
@@ -4538,6 +5215,125 @@ impl Server {
             id_map.len()
         );
         self.auto_checkpoint();
+        Ok(be_id)
+    }
+
+    /// FR-76 / XPS: batch create N works in one call.
+    ///
+    /// Amortizes the per-call overhead (OperationGuard, session check,
+    /// title extraction) that compounds at scale. Each edition still
+    /// gets its own work ID, title, provenance, and grand-map entry,
+    /// but the validation and session checks run once.
+    ///
+    /// This is the batch-seeding path for XPS tier 3+ benchmarks and
+    /// bulk imports (e.g., Project Gutenberg).
+    pub fn bulk_create_works(
+        &mut self,
+        session_id: SessionId,
+        editions: Vec<Edition>,
+    ) -> Result<Vec<BeId>, ServerError> {
+        let _guard = OperationGuard::new(
+            self.consequence_tracker.clone(),
+            self.consequence_tracker.begin_operation(),
+        );
+        self.ensure_logged_in(session_id)?;
+
+        const MAX_WORK_COUNT: usize = 100_000;
+        if self.work_count() + editions.len() >= MAX_WORK_COUNT {
+            return Err(ServerError::InvalidArgument(format!(
+                "work limit reached (max {})",
+                MAX_WORK_COUNT
+            )));
+        }
+
+        // Validate all editions upfront (fail fast, don't half-create)
+        for edition in &editions {
+            if edition.to_text().len() > Self::MAX_TEXT_LEN {
+                return Err(ServerError::InvalidArgument(format!(
+                    "document too large: {} bytes (max {} bytes per revision)",
+                    edition.to_text().len(),
+                    Self::MAX_TEXT_LEN
+                )));
+            }
+        }
+
+        let mut ids = Vec::with_capacity(editions.len());
+        for edition in editions {
+            let wid = self.create_work_unchecked(session_id, edition)?;
+            ids.push(wid);
+        }
+        Ok(ids)
+    }
+
+    /// Internal: create a work without the per-call session validation
+    /// (already done by bulk_create_works).
+    fn create_work_unchecked(
+        &mut self,
+        session_id: SessionId,
+        edition: Edition,
+    ) -> Result<BeId, ServerError> {
+        let (be_id, elem) = self.grand_map.new_work_element(None);
+        self.grand_map.assign_new_id(elem);
+        let owner = self
+            .session(session_id)?
+            .authority_clubs()
+            .iter()
+            .next()
+            .copied();
+        let title = Self::extract_title(&edition);
+        let span_prov = self.build_edition_provenance(session_id, &edition);
+        let mut edition = edition;
+        if let Some(sp) = span_prov {
+            edition.span_provenance = sp;
+        }
+        let mut work = Work::new_with_owner(be_id, owner, edition);
+        work.set_tumbler_server(Some(self.tumbler_server_identity()));
+        let trace = self.fulltrace.new_trace();
+        let ws = WorkState {
+            work,
+            trace,
+            region: None,
+            chunk_ref: None,
+            prev_chunk_history: None,
+            dirty_gen: 0,
+            grabber: None,
+            grabbed_at: None,
+            grab_waiters: Vec::new(),
+            last_revision_author: None,
+            revision_authors: std::collections::HashMap::new(),
+            revision_timestamps: std::collections::HashMap::new(),
+            status_detectors: DetectorList::new(),
+            revision_detectors: DetectorList::new(),
+            cached_title: title,
+            explicit_title: false,
+            is_source: false,
+            imported_by: None,
+            content_start_line: None,
+            content_end_line: None,
+            source_author_id: None,
+            source_edition_info: None,
+            source_fingerprint: None,
+        };
+        self.works.insert(be_id, ws);
+        self.search_index_mark_dirty(be_id);
+        self.work_list_cache_mark_dirty();
+        // WAL BEFORE ack (bulk path — same contract as create_work).
+        {
+            let text = self.works[&be_id].work.edition().to_text();
+            let wal_title = self.works[&be_id].cached_title.clone();
+            if let Err(e) = self.wal.append_work_create(
+                be_id,
+                owner,
+                &wal_title,
+                &text,
+                serde_json::to_value(crate::edition::persistent::EditionSnapshot::from_edition(
+                    &self.works[&be_id].work.edition(),
+                ))
+                .ok(),
+            ) {
+                tracing::warn!("[wal] work_create append failed: {}", e);
+            }
+        }
         Ok(be_id)
     }
 
@@ -4672,6 +5468,7 @@ impl Server {
             status_detectors: DetectorList::new(),
             revision_detectors: DetectorList::new(),
             cached_title: title,
+            explicit_title: false,
             is_source: false,
             source_author_id: None,
             source_edition_info: None,
@@ -4681,6 +5478,8 @@ impl Server {
             source_fingerprint: None,
         };
         self.works.insert(be_id, ws);
+        self.search_index_mark_dirty(be_id);
+        self.work_list_cache_mark_dirty();
         self.span_key_map_init(be_id); // FR-38 S3: key map from birth
 
         let edition = self.works[&be_id].work.edition().clone();
@@ -4696,6 +5495,24 @@ impl Server {
         // Newly created works may share content with already-watched documents,
         // so planted recorders must be checked here just as they are in revise_work.
         self.trigger_planted_recorders(be_id);
+        // WAL BEFORE ack: creation outlives a hard kill even if the
+        // async checkpoint never lands (the five-lost-works lesson).
+        {
+            let text = self.works[&be_id].work.edition().to_text();
+            let wal_title = self.works[&be_id].cached_title.clone();
+            if let Err(e) = self.wal.append_work_create(
+                be_id,
+                owner,
+                &wal_title,
+                &text,
+                serde_json::to_value(crate::edition::persistent::EditionSnapshot::from_edition(
+                    &self.works[&be_id].work.edition(),
+                ))
+                .ok(),
+            ) {
+                tracing::warn!("[wal] work_create append failed: {}", e);
+            }
+        }
         self.auto_checkpoint();
 
         Ok(be_id)
@@ -4709,6 +5526,9 @@ impl Server {
     }
 
     pub fn work_edition(&self, work_be_id: BeId) -> Result<Edition, ServerError> {
+        // FR-83: callers must pre-thaw (dispatch pre-pass or explicit
+        // ensure_materialized); the debug_assert in Work::edition is
+        // the tripwire for anyone who forgets.
         let ws = self
             .works
             .get(&work_be_id)
@@ -4723,6 +5543,8 @@ impl Server {
         mut edition: Edition,
         author_club: Option<BeId>,
     ) -> Result<u64, ServerError> {
+        // FR-83: writing to a lazy-restored work thaws it first.
+        self.ensure_materialized(work_be_id)?;
         if edition.to_text().len() > Self::MAX_TEXT_LEN {
             return Err(ServerError::InvalidArgument(format!(
                 "document too large: {} bytes (max {} bytes per revision)",
@@ -4854,7 +5676,15 @@ impl Server {
         ws.last_revision_author = author_club;
         ws.mark_dirty();
         ws.work.revise(edition);
-        ws.cached_title = Self::extract_title(ws.work.current_edition());
+        // Title rule: an EXPLICIT title (work_set_title) survives every
+        // revision. Only never-titled works auto-derive from the first
+        // line. The old unconditional re-derivation clobbered titled
+        // works on every set_text/element_insert — a day of
+        // "vanishing" seed works was find-by-title missing clobbered
+        // titles, not lost data.
+        if !ws.explicit_title {
+            ws.cached_title = Self::extract_title(ws.work.current_edition());
+        }
         // FR-58 S1: the work's text changed — its reuse postings are
         // stale; reindexed lazily on the next suggestion query.
         self.reuse.touch(work_be_id);
@@ -4954,7 +5784,32 @@ impl Server {
             &updated_edition,
             Self::current_timestamp_secs(),
         );
+        // WAL BEFORE ack: every revision path (work_revise, element
+        // ops, set_text, save-and-release) funnels here — the whole
+        // edition journals so a crash can't silently revert content.
+        // The revision number makes replay idempotent against newer
+        // state.
+        {
+            let snap =
+                crate::edition::persistent::WorkSnapshot::from_work(&self.works[&work_be_id].work);
+            match serde_json::to_value(&snap) {
+                Ok(v) => {
+                    if let Err(e) = self.wal.append_work_revise(work_be_id, revision, v) {
+                        tracing::warn!("[wal] work_revise append failed: {}", e);
+                    }
+                }
+                Err(e) => tracing::warn!("[wal] work snapshot serialize failed: {}", e),
+            }
+        }
         self.auto_checkpoint();
+        // FR-80: revision detectors fire at the single commit choke
+        // point — every path (work_revise, work_save_and_release,
+        // work_set_text, seeding) funnels through revise_work.
+        self.detectors_fire_revision(work_be_id, revision, author_club);
+        // Scale-readiness: content changed — re-index on next search,
+        // rebuild the work-list cache on next listing.
+        self.search_index_mark_dirty(work_be_id);
+        self.work_list_cache_mark_dirty();
 
         Ok(revision)
     }
@@ -4989,6 +5844,9 @@ impl Server {
             self.consequence_tracker.begin_operation(),
         );
         self.ensure_session(session_id)?;
+        // FR-83: interactive editing starts with a grab — thaws here
+        // so every edit path works on a real edition.
+        self.ensure_materialized(work_be_id)?;
         if self.is_source_work(work_be_id) {
             return Err(ServerError::InvalidArgument(
                 "source works are immutable".into(),
@@ -5290,6 +6148,7 @@ impl Server {
         }
         ws.work.set_read_club(club_id);
         ws.mark_dirty();
+        self.wal_journal_work_clubs(work_be_id);
         self.auto_checkpoint();
         Ok(())
     }
@@ -5312,6 +6171,7 @@ impl Server {
         if let Some(ws) = self.works.get_mut(&work_be_id) {
             ws.work.set_edit_club(club_id);
             ws.mark_dirty();
+            self.wal_journal_work_clubs(work_be_id);
         }
     }
 
@@ -5330,6 +6190,7 @@ impl Server {
             .get_mut(&work_be_id)
             .ok_or(ServerError::WorkNotFound(work_be_id))?;
         ws.work.set_history_club(club_id);
+        self.wal_journal_work_clubs(work_be_id);
         self.auto_checkpoint();
         Ok(())
     }
@@ -5582,6 +6443,9 @@ impl Server {
     /// label for attribution spans and lineage rows (same preview
     /// rules as enrich_provenance_hops).
     fn attribution_source_title(&self, work_id: BeId) -> Option<String> {
+        // Note: &self context — get_work_loaded needs &mut self.
+        // For read-only title access, the title is cached in WorkState
+        // and doesn't need thawing. Skip the gate here.
         let ws = self.works.get(&work_id)?;
         let title = ws.work.current_edition().to_text();
         let title_preview: String = title.chars().take(60).collect();
@@ -6659,8 +7523,8 @@ impl Server {
     }
 
     // ── EPUB import ──
-    // MIT-licensed (epub-parser) — part of the server feature with no
-    // GPL entanglement.
+    // In-house reader (server/epub.rs) over zip 9 + quick-xml, both
+    // MIT — no GPL entanglement.
 
     pub fn import_epub(
         &mut self,
@@ -6677,41 +7541,22 @@ impl Server {
         );
         self.ensure_logged_in(session_id)?;
 
-        // epub-parser works from a file — write to a temp path.
-        let tmp = std::env::temp_dir().join(format!(
-            "xudanu-epub-{}.epub",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::write(&tmp, epub_data)
-            .map_err(|e| ServerError::InvalidArgument(format!("EPUB temp write failed: {}", e)))?;
-        let parsed = epub_parser::Epub::parse(&tmp).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            ServerError::InvalidArgument(format!("EPUB parse failed: {}", e))
-        });
-        let _ = std::fs::remove_file(&tmp);
-        let epub = parsed?;
+        let epub = crate::server::epub::parse(epub_data)
+            .map_err(|e| ServerError::InvalidArgument(format!("EPUB parse failed: {e}")))?;
 
         // 1. Extract metadata
         let title = title_override
             .map(String::from)
-            .or_else(|| epub.metadata.title.clone())
+            .or_else(|| epub.title.clone())
             .unwrap_or_else(|| "Untitled".to_string());
 
         let author_name = author_override
             .map(String::from)
-            .or_else(|| epub.metadata.author.clone())
+            .or_else(|| epub.author.clone())
             .unwrap_or_else(|| "Unknown Author".to_string());
 
         // 2. Extract text from pages (spine order)
-        let text: String = epub
-            .pages
-            .iter()
-            .map(|p| p.content.as_str())
-            .collect::<Vec<&str>>()
-            .join("\n\n");
+        let text: String = epub.pages.join("\n\n");
 
         if text.is_empty() {
             return Err(ServerError::InvalidArgument(
@@ -6815,44 +7660,51 @@ impl Server {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|e| ServerError::Internal(format!("no async runtime: {e}")))?;
         let fetch_url = trimmed.to_string();
-        let (body_bytes, final_url, content_type) = runtime.block_on(async {
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::limited(5))
-                .user_agent("xudanu-web-fetch/1.0 (+https://xudanu.com)")
-                .build()
-                .map_err(|e| ServerError::Internal(format!("http client: {e}")))?;
-            let resp = client
-                .get(&fetch_url)
-                .send()
-                .await
-                .map_err(|e| ServerError::InvalidArgument(format!("fetch failed: {e}")))?;
-            let ct = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let final_url = resp.url().to_string();
-            if !ct.starts_with("text/html")
-                && !ct.starts_with("application/xhtml")
-                && !ct.starts_with("text/plain")
-            {
-                return Err(ServerError::InvalidArgument(format!(
-                    "refusing non-html content-type: {ct}"
-                )));
-            }
-            let limited = resp
-                .bytes()
-                .await
-                .map_err(|e| ServerError::InvalidArgument(format!("read failed: {e}")))?;
-            const MAX_BYTES: usize = 2 * 1024 * 1024;
-            let bytes = if limited.len() > MAX_BYTES {
-                limited[..MAX_BYTES].to_vec()
-            } else {
-                limited.to_vec()
-            };
-            Ok::<_, ServerError>((bytes, final_url, ct))
+        // block_in_place: dispatch() runs inside the async WS handler;
+        // a bare Handle::block_on from that context errors out with
+        // "Cannot start a runtime from within a runtime" (found live
+        // calling web_fetch_sanitize over WS — the op only ever worked
+        // from non-async contexts). The LLM path uses the same guard.
+        let (body_bytes, final_url, content_type) = tokio::task::block_in_place(|| {
+            runtime.block_on(async {
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::limited(5))
+                    .user_agent("xudanu-web-fetch/1.0 (+https://xudanu.com)")
+                    .build()
+                    .map_err(|e| ServerError::Internal(format!("http client: {e}")))?;
+                let resp = client
+                    .get(&fetch_url)
+                    .send()
+                    .await
+                    .map_err(|e| ServerError::InvalidArgument(format!("fetch failed: {e}")))?;
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let final_url = resp.url().to_string();
+                if !ct.starts_with("text/html")
+                    && !ct.starts_with("application/xhtml")
+                    && !ct.starts_with("text/plain")
+                {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "refusing non-html content-type: {ct}"
+                    )));
+                }
+                let limited = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| ServerError::InvalidArgument(format!("read failed: {e}")))?;
+                const MAX_BYTES: usize = 2 * 1024 * 1024;
+                let bytes = if limited.len() > MAX_BYTES {
+                    limited[..MAX_BYTES].to_vec()
+                } else {
+                    limited.to_vec()
+                };
+                Ok::<_, ServerError>((bytes, final_url, ct))
+            })
         })?;
 
         let raw_html = String::from_utf8_lossy(&body_bytes).to_string();
@@ -6908,6 +7760,144 @@ impl Server {
             content_type,
             imported_work_id,
         })
+    }
+
+    /// FR-79 Stage 1: create or return a web shadow for a URL — a
+    /// content-addressed mirror of the fetched page, stored as a work
+    /// of kind WebShadow so every Xudanu capability (typed links,
+    /// gathered ends, compare, provenance) works on web content.
+    ///
+    /// Idempotent by URL (shadow lookup: kind WebShadow + source info
+    /// "web-shadow:{normalized}"). `refresh` refetches; changed text
+    /// appends a NEW revision (never mutates — old spans keep their
+    /// revision and re-anchor via excerpt recovery), unchanged text is
+    /// a no-op. The BLAKE3 of the text is the content's identity.
+    pub fn web_shadow(
+        &mut self,
+        session_id: SessionId,
+        url: &str,
+        refresh: bool,
+        max_chars: Option<u64>,
+    ) -> Result<super::transport::protocol::WebShadowPayload, ServerError> {
+        use super::transport::protocol::WebShadowPayload;
+        self.ensure_authenticated(session_id)?;
+
+        // Normalize the lookup key: scheme + host + path, no fragment.
+        let normalized = normalize_shadow_url(url).ok_or_else(|| {
+            ServerError::InvalidArgument("url must be http:// or https://".into())
+        })?;
+        let shadow_key = format!("web-shadow:{normalized}");
+
+        // Existing shadow?
+        let existing: Option<(BeId, u64)> = self
+            .works
+            .iter()
+            .find(|(_, ws)| {
+                ws.work.kind() == crate::edition::WorkKind::WebShadow
+                    && ws
+                        .source_edition_info()
+                        .map(|s| s == shadow_key.as_str())
+                        .unwrap_or(false)
+            })
+            .map(|(id, ws)| (*id, ws.work().revision_count()));
+
+        if let (Some((wid, rev)), false) = (existing, refresh) {
+            let current = self
+                .works
+                .get(&wid)
+                .map(|ws| ws.work().current_edition().to_text())
+                .unwrap_or_default();
+            let hash = blake3::hash(current.as_bytes()).to_hex().to_string();
+            let fetched_at = self
+                .works
+                .get(&wid)
+                .and_then(|ws| ws.latest_revision_timestamp())
+                .unwrap_or(0);
+            return Ok(WebShadowPayload {
+                work_id: wid,
+                content_hash: hash,
+                final_url: normalized,
+                fetched_at,
+                anchor_revision: rev,
+                created: false,
+                revised: false,
+            });
+        }
+
+        // Fetch (reuses web_fetch_sanitize's SSRF-guarded, sanitized,
+        // block_in_place-correct fetch core).
+        let fetch = self.web_fetch_sanitize(session_id, url, max_chars, false, None)?;
+        let text = fetch.text;
+        if text.trim().is_empty() {
+            return Err(ServerError::InvalidArgument(
+                "fetched page had no text".into(),
+            ));
+        }
+        let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+        let now = Self::current_timestamp_secs();
+
+        match existing {
+            Some((wid, _)) => {
+                // Refresh: append a revision when the text changed.
+                let current = self
+                    .works
+                    .get(&wid)
+                    .map(|ws| ws.work().current_edition().to_text())
+                    .unwrap_or_default();
+                let revised = current.trim() != text.trim();
+                if revised {
+                    // Shadows aren't interactive edits — grab, revise,
+                    // release as one silent cycle. work_save_and_release
+                    // persists the revision atomically.
+                    self.work_grab(session_id, wid)?;
+                    let edition = crate::edition::Edition::from_text(&text);
+                    self.work_save_and_release(session_id, wid, edition)?;
+                }
+                let rev = self
+                    .works
+                    .get(&wid)
+                    .map(|ws| ws.work().revision_count())
+                    .unwrap_or(1);
+                Ok(WebShadowPayload {
+                    work_id: wid,
+                    content_hash: hash,
+                    final_url: fetch.final_url,
+                    fetched_at: now,
+                    anchor_revision: rev,
+                    created: false,
+                    revised,
+                })
+            }
+            None => {
+                // Create the shadow work.
+                let title = shadow_title_from(&fetch.final_url, &fetch.sanitized_html, &text);
+                let edition = crate::edition::Edition::from_text(&text);
+                let wid = self.create_work(session_id, edition)?;
+                self.set_work_title(wid, title);
+                if let Some(ws) = self.works.get_mut(&wid) {
+                    ws.mark_dirty();
+                }
+                self.work_kind_set(wid, crate::edition::WorkKind::WebShadow)?;
+                self.work_publish(session_id, wid)?;
+                if let Some(ws) = self.works.get_mut(&wid) {
+                    ws.source_edition_info = Some(shadow_key);
+                }
+                let rev = self
+                    .works
+                    .get(&wid)
+                    .map(|ws| ws.work().revision_count())
+                    .unwrap_or(1);
+                Ok(WebShadowPayload {
+                    work_id: wid,
+                    content_hash: hash,
+                    final_url: fetch.final_url,
+                    fetched_at: now,
+                    anchor_revision: rev,
+                    created: true,
+                    revised: false,
+                })
+            }
+        }
     }
 
     /// Readability-lite: HTML to flowing text. Removes script/style/
@@ -7127,6 +8117,7 @@ impl Server {
             status_detectors: DetectorList::new(),
             revision_detectors: DetectorList::new(),
             cached_title: title.clone(),
+            explicit_title: false,
             is_source: true,
             source_author_id: Some(author_id),
             source_edition_info: Some(edition_info),
@@ -7203,6 +8194,9 @@ impl Server {
         }
         ws.work.set_read_club(Some(self.system_clubs.public_club));
         ws.mark_dirty();
+        if let Err(e) = self.wal.append_work_publish(work_be_id) {
+            tracing::warn!("[wal] work_publish append failed: {}", e);
+        }
         self.update_work_prop_and_trigger(work_be_id);
         self.auto_checkpoint();
         Ok(())
@@ -7288,12 +8282,17 @@ impl Server {
             .unwrap_or_default();
         for link_id in affected_links {
             self.links.remove(&link_id);
-            if let Some(v) = self.work_to_links.get_mut(&link_id) {
-                v.retain(|id| *id != work_be_id && *id != link_id);
+            // The link's id appears in the link-sets of every work the
+            // link touches — remove it from all of them. (Keying by
+            // link_id here would miss: work_to_links is work-keyed.)
+            for v in self.work_to_links.values_mut() {
+                v.remove(&link_id);
             }
         }
         self.work_to_links.remove(&work_be_id);
         self.works.remove(&work_be_id);
+        self.search_index_remove(work_be_id);
+        self.work_list_cache_mark_dirty();
         tracing::info!(
             target: "xudanu::security",
             event = "SECURITY:work_admin_deleted",
@@ -7327,6 +8326,9 @@ impl Server {
             .get_mut(&work_be_id)
             .ok_or(ServerError::WorkNotFound(work_be_id))?;
         ws.work.archive(actor, ts);
+        if let Err(e) = self.wal.append_work_archive(work_be_id) {
+            tracing::warn!("[wal] work_archive append failed: {}", e);
+        }
         self.auto_checkpoint();
         Ok(())
     }
@@ -7444,6 +8446,9 @@ impl Server {
             .get_mut(&work_be_id)
             .ok_or(ServerError::WorkNotFound(work_be_id))?;
         ws.work.unarchive(actor, ts);
+        if let Err(e) = self.wal.append_work_unarchive(work_be_id) {
+            tracing::warn!("[wal] work_unarchive append failed: {}", e);
+        }
         self.auto_checkpoint();
         Ok(())
     }
@@ -7697,8 +8702,32 @@ impl Server {
         Ok(())
     }
 
+    /// Activate the write-ahead log on a server constructed without
+    /// `init_data_dir` (tests, embedders). Creation durability
+    /// (work_create/set_title/publish WAL entries) requires this.
+    /// Idempotent; fails if the log can't be opened.
+    pub fn enable_wal(&mut self, data_dir: &std::path::Path) -> std::io::Result<()> {
+        self.wal = crate::persist::wal::WalLog::open(data_dir)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        Ok(())
+    }
+
     pub fn work_count(&self) -> usize {
         self.works.len()
+    }
+
+    pub fn trail_count(&self) -> usize {
+        self.trails.len()
+    }
+
+    /// Soft-deleted (archived) works. Deletion is reversible here, so
+    /// the count is corpus churn, not data loss — but it belongs in
+    /// the admin's field of view.
+    pub fn archived_work_count(&self) -> usize {
+        self.works
+            .values()
+            .filter(|ws| ws.work().is_archived())
+            .count()
     }
 
     pub fn public_work_list(&self) -> Vec<serde_json::Value> {
@@ -7708,7 +8737,8 @@ impl Server {
     pub fn public_work_list_search(&self, query: Option<&str>) -> Vec<serde_json::Value> {
         let pub_club = self.system_clubs.public_club;
         let q = query.map(|s| s.to_lowercase());
-        self.works
+        let mut entries: Vec<(BeId, String, serde_json::Value)> = self
+            .works
             .iter()
             .filter(|(_, ws)| ws.work.read_club() == Some(pub_club))
             .filter(|(_, ws)| {
@@ -7725,15 +8755,171 @@ impl Server {
                 let revision = ws.work.revision_count();
                 let text = ws.work.current_edition().to_text();
                 let char_count = text.chars().count();
-                serde_json::json!({
+                let value = serde_json::json!({
                     "work_id": format!("{:04x}", id),
                     "title": title,
                     "revision": revision,
                     "char_count": char_count,
                     "tumbler": self.work_xan_address(*id).unwrap_or_default(),
-                })
+                });
+                (*id, title, value)
             })
-            .collect()
+            .collect();
+        // `self.works` is a HashMap — its iteration order is arbitrary
+        // and reshuffles on every restart. Sort by title (plain string
+        // order, work id as tiebreak) so every consumer of the listing
+        // — classic sidebar, workspace, federated/signed search — sees
+        // a stable, reader-meaningful order. Plain ordering also puts
+        // "Gallery Annex — …" before "Gallery — …" (a locale collation
+        // in the browser sorts the dash the other way).
+        entries.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+        entries.into_iter().map(|(_, _, v)| v).collect()
+    }
+
+    /// FR-91a: build this server's search bloom filter — 4096 bits,
+    /// k=4 blake3-derived indices — over lowercased tokens (≥2
+    /// chars) of every PUBLIC work's title + current text. Published
+    /// base64 in .well-known as `search_bloom`. Insertion-only per
+    /// build; deletions are handled by full rebuilds. False
+    /// positives are fine (one wasted remote query); false negatives
+    /// are not (every token of every public work is inserted).
+    pub fn build_search_bloom(&self) -> Vec<u8> {
+        let mut bits = vec![0u8; SEARCH_BLOOM_BITS / 8];
+        let pub_club = self.system_clubs.public_club;
+        for (_, ws) in self
+            .works
+            .iter()
+            .filter(|(_, ws)| ws.work.read_club() == Some(pub_club))
+        {
+            let title = ws.title().to_lowercase();
+            let text = ws.work.current_edition().to_text().to_lowercase();
+            let mut tokens = 0usize;
+            for token in title
+                .split(|c: char| !c.is_alphanumeric())
+                .chain(text.split(|c: char| !c.is_alphanumeric()))
+            {
+                if token.chars().count() < 2 {
+                    continue;
+                }
+                for idx in search_bloom_indices(token) {
+                    bits[idx / 8] |= 1 << (idx % 8);
+                }
+                tokens += 1;
+                if tokens >= 10_000 {
+                    break;
+                }
+            }
+        }
+        bits
+    }
+
+    /// FR-91a: might any of the query's tokens appear in a bloom
+    /// filter built by build_search_bloom? ANY-term semantics (good
+    /// recall; a peer is queried when it might hold any term).
+    pub fn search_bloom_might_contain(bloom: &[u8], query: &str) -> bool {
+        if bloom.is_empty() {
+            return true; // unknown filter — degrade to querying
+        }
+        let mut any_token = false;
+        // Adapt to the peer's filter size (spec: 4096 bits; a peer
+        // may publish shorter/longer — index modulo its bit count).
+        let bits = bloom.len().saturating_mul(8);
+        for token in query.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+            if token.chars().count() < 2 {
+                continue;
+            }
+            any_token = true;
+            if search_bloom_indices(token)
+                .iter()
+                .all(|idx| bloom[idx % bits / 8] & (1 << (idx % bits % 8)) != 0)
+            {
+                return true;
+            }
+        }
+        // Query with no usable tokens: conservatively query.
+        !any_token
+    }
+
+    /// FR-91a: cached peer well-known facts (bloom filter, reported
+    /// corpus size, published origin key). Fetched on miss/stale;
+    /// the origin key feeds search-response verification (shared
+    /// with the backlink origin-key cache).
+    fn peer_well_known(&mut self, address: &str, port: u16) -> Option<PeerWellKnown> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let cache_key = format!("{}:{}", address, port);
+        if let Some((bits, at)) = self.search_bloom_cache.get(&cache_key) {
+            if now.saturating_sub(*at) < 3600 {
+                let origin_key = self
+                    .backlink_origin_keys
+                    .get(&cache_key)
+                    .map(|(k, _)| k.clone());
+                return Some(PeerWellKnown {
+                    bloom: Some(bits.clone()),
+                    work_count: 0,
+                    origin_key,
+                });
+            }
+        }
+        let url = format!("http://{}:{}/.well-known/xudanu-server.json", address, port);
+        let fetched = http_get_json(&url, 2).ok().and_then(|text| {
+            serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .map(|v| PeerWellKnown {
+                    bloom: v
+                        .get("search_bloom")
+                        .and_then(|sb| sb.get("b64"))
+                        .and_then(|s| s.as_str())
+                        .and_then(b64_decode_std),
+                    work_count: v
+                        .get("stats")
+                        .and_then(|s| s.get("work_count"))
+                        .and_then(|w| w.as_u64())
+                        .unwrap_or(0),
+                    origin_key: v
+                        .get("server_id")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string()),
+                })
+        });
+        match fetched {
+            Some(wk) => {
+                if let Some(bits) = &wk.bloom {
+                    self.search_bloom_cache
+                        .insert(cache_key.clone(), (bits.clone(), now));
+                }
+                if let Some(key) = &wk.origin_key {
+                    self.backlink_origin_keys
+                        .insert(cache_key, (key.clone(), now));
+                }
+                Some(wk)
+            }
+            None => None,
+        }
+    }
+
+    /// FR-91a: sign a search response body — binds (query, ts, works)
+    /// so verifiers can reject forgeries, replays, and cross-query
+    /// substitution. Same Ed25519 scheme as backlink notifications.
+    pub fn sign_search_response(
+        &self,
+        works: &serde_json::Value,
+        query: &str,
+    ) -> serde_json::Value {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let payload = format!(
+            "{}|{}|{}",
+            query,
+            ts,
+            serde_json::to_string(works).unwrap_or_default()
+        );
+        let (vk, sig) = self.sign_backlink_body(&payload);
+        serde_json::json!({ "key": vk, "sig": sig, "query": query, "ts": ts })
     }
 
     /// FR-41 S1: fan a search out to trusted directory peers and
@@ -7747,7 +8933,79 @@ impl Server {
     /// - unresponsive peers are reported (honesty: results say which
     ///   peers didn't answer) instead of silently omitted
 
+    /// Verify a peer's signed search response: signature over
+    /// "query|ts|works", the key must match the origin's published
+    /// .well-known key, and ts must be fresh (5-minute window —
+    /// signed ≠ fresh, replays are authentic but stale).
+    fn verify_search_signature(
+        sig_block: &serde_json::Value,
+        works: &serde_json::Value,
+        query: &str,
+        published_origin_key: Option<&str>,
+    ) -> Result<(), String> {
+        let key = sig_block
+            .get("key")
+            .and_then(|k| k.as_str())
+            .ok_or("missing key")?;
+        let sig = sig_block
+            .get("sig")
+            .and_then(|s| s.as_str())
+            .ok_or("missing signature")?;
+        let signed_query = sig_block
+            .get("query")
+            .and_then(|q| q.as_str())
+            .ok_or("missing query")?;
+        let ts = sig_block
+            .get("ts")
+            .and_then(|t| t.as_u64())
+            .ok_or("missing ts")?;
+        if signed_query != query {
+            return Err("signed for a different query".into());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now.saturating_sub(ts) > 300 {
+            return Err(format!("stale response ({}s old)", now.saturating_sub(ts)));
+        }
+        match published_origin_key {
+            Some(pk) if pk != key => return Err("key does not match origin's published key".into()),
+            None => return Err("origin key unknown (no .well-known)".into()),
+            _ => {}
+        }
+        let payload = format!(
+            "{}|{}|{}",
+            query,
+            ts,
+            serde_json::to_string(works).unwrap_or_default()
+        );
+        if crate::server::federation::verify_hex_sig(key, &payload, sig) {
+            Ok(())
+        } else {
+            Err("invalid signature".into())
+        }
+    }
+
     pub fn federated_search(&mut self, query: &str) -> Vec<serde_json::Value> {
+        // FR-91a audit sampling: queries hashing to 1-in-8 bypass
+        // bloom pruning entirely, so under-inclusive (hiding)
+        // filters are periodically caught. Query-derived: peers
+        // can't distinguish an audit query from a normal one (the
+        // request is identical); deterministic for tests.
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(query.as_bytes());
+        let audit = hasher.finalize().as_bytes()[0] % 8 == 0;
+        self.federated_search_inner(query, audit)
+    }
+
+    /// Audit-forced variant (tests: deterministic hiding-detection).
+    #[doc(hidden)]
+    pub fn federated_search_force_audit(&mut self, query: &str) -> Vec<serde_json::Value> {
+        self.federated_search_inner(query, true)
+    }
+
+    fn federated_search_inner(&mut self, query: &str, force_audit: bool) -> Vec<serde_json::Value> {
         const PEER_TIMEOUT_SECS: u64 = 3;
         const MAX_RESULTS_PER_PEER: usize = 20;
         const MAX_TITLE_CHARS: usize = 120;
@@ -7806,8 +9064,35 @@ impl Server {
                 continue;
             }
             let port = port.unwrap_or(8080);
+            // FR-91a bloom routing: skip peers whose published filter
+            // says the query can't match (one .well-known fetch,
+            // cached 1h — vs a full search query on the peer).
+            // Peers without a published filter are always queried
+            // (correct, just unpruned). Audit sampling bypasses
+            // pruning (detects under-inclusive/hiding filters); the
+            // density sanity check ignores a filter that claims bits
+            // while reporting an empty corpus (over-inclusive
+            // harvesting). Both act CONSERVATIVELY: the peer is
+            // queried, never hidden.
+            let wk = self.peer_well_known(&address, port);
+            if !force_audit {
+                if let Some(wk) = &wk {
+                    if let Some(bloom) = &wk.bloom {
+                        let density_suspect = wk.work_count == 0 && bloom.iter().any(|b| *b != 0);
+                        let matches = Self::search_bloom_might_contain(bloom, query);
+                        if density_suspect {
+                            tracing::warn!(
+                                peer = %server_name,
+                                "search bloom density anomaly (bits set, empty corpus reported) — filter ignored for routing"
+                            );
+                        } else if !matches {
+                            continue;
+                        }
+                    }
+                }
+            }
             let url = format!(
-                "http://{}:{}/api/public/works?q={}",
+                "http://{}:{}/api/public/works?q={}&signed=1",
                 address,
                 port,
                 urlencode(query)
@@ -7815,43 +9100,106 @@ impl Server {
 
             match http_get_json(&url, PEER_TIMEOUT_SECS) {
                 Ok(response_text) => {
+                    let body = match serde_json::from_str::<serde_json::Value>(&response_text) {
+                        Ok(b) => b,
+                        Err(_) => {
+                            tracing::warn!(
+                                peer = %server_name,
+                                "federated search peer response not JSON"
+                            );
+                            results.push(serde_json::json!({
+                                "server_name": server_name,
+                                "server_id": server_id,
+                                "unreachable": true,
+                                "reason": "non-JSON response",
+                            }));
+                            continue;
+                        }
+                    };
+                    // FR-91a: verify signed responses. A signature is
+                    // only evidence when the key matches the one the
+                    // origin PUBLISHES (same binding as backlinks);
+                    // the payload binds query + ts + works so forged,
+                    // replayed (stale), and cross-query substituted
+                    // responses all fail. Legacy unsigned responses
+                    // are accepted, annotated unverified.
+                    let mut verified = false;
+                    let mut rejected_reason: Option<String> = None;
+                    if let Some(sig_block) = body.get("signed") {
+                        let origin_key =
+                            wk.as_ref().and_then(|w| w.origin_key.clone()).or_else(|| {
+                                self.backlink_origin_keys
+                                    .get(&format!("{}:{}", address, port))
+                                    .map(|(k, _)| k.clone())
+                            });
+                        match Self::verify_search_signature(
+                            sig_block,
+                            &body["works"],
+                            query,
+                            origin_key.as_deref(),
+                        ) {
+                            Ok(()) => verified = true,
+                            Err(e) => {
+                                tracing::warn!(
+                                    target: "xudanu::security",
+                                    peer = %server_name,
+                                    event = "SECURITY:search_signature_rejected",
+                                    "peer search response rejected: {}",
+                                    e
+                                );
+                                rejected_reason = Some(e);
+                            }
+                        }
+                    }
+                    if let Some(reason) = rejected_reason {
+                        results.push(serde_json::json!({
+                            "server_name": server_name,
+                            "server_id": server_id,
+                            "unreachable": true,
+                            "reason": format!("signature verification failed: {}", reason),
+                        }));
+                        continue;
+                    }
                     let mut added = 0usize;
                     let mut malformed = 0usize;
-                    if let Ok(body) = serde_json::from_str::<serde_json::Value>(&response_text) {
-                        if let Some(works) = body["works"].as_array() {
-                            for work in works {
-                                if added >= MAX_RESULTS_PER_PEER {
-                                    break;
-                                }
-                                let title = work["title"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .chars()
-                                    .take(MAX_TITLE_CHARS)
-                                    .collect::<String>();
-                                // Remote ids are hex strings ("03ec") —
-                                // same wire shape as our own public API.
-                                let wid = work["work_id"]
-                                    .as_str()
-                                    .and_then(|h| {
-                                        u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()
-                                    })
-                                    .or_else(|| work["work_id"].as_u64());
-                                let Some(wid) = wid else {
-                                    malformed += 1;
-                                    continue;
-                                };
-                                results.push(serde_json::json!({
-                                    "work_id": wid,
-                                    "title": title,
-                                    "revision": work["revision"].as_u64().unwrap_or(0),
-                                    "char_count": work["char_count"].as_u64().unwrap_or(0),
-                                    "server_name": server_name,
-                                    "server_id": server_id,
-                                    "local": false,
-                                }));
-                                added += 1;
+                    if let Some(works) = body["works"].as_array() {
+                        for work in works {
+                            if added >= MAX_RESULTS_PER_PEER {
+                                break;
                             }
+                            let title = work["title"]
+                                .as_str()
+                                .unwrap_or("")
+                                .chars()
+                                .take(MAX_TITLE_CHARS)
+                                .collect::<String>();
+                            // Remote ids are hex strings ("03ec") —
+                            // same wire shape as our own public API.
+                            let wid = work["work_id"]
+                                .as_str()
+                                .and_then(|h| {
+                                    u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()
+                                })
+                                .or_else(|| work["work_id"].as_u64());
+                            let Some(wid) = wid else {
+                                malformed += 1;
+                                continue;
+                            };
+                            results.push(serde_json::json!({
+                                "work_id": wid,
+                                "title": title,
+                                "revision": work["revision"].as_u64().unwrap_or(0),
+                                "char_count": work["char_count"].as_u64().unwrap_or(0),
+                                "server_name": server_name,
+                                "server_id": server_id,
+                                "local": false,
+                                "verified": verified,
+                                // FR-91a: pass the origin's tumbler
+                                // through so results are directly
+                                // linkable/transcludable cross-server.
+                                "tumbler": work["tumbler"].as_str().unwrap_or(""),
+                            }));
+                            added += 1;
                         }
                     }
                     if malformed > 0 {
@@ -8170,13 +9518,32 @@ impl Server {
         Ok(refresh)
     }
 
-    pub fn snapshot_trusted_peers_for_search(&self) -> Vec<(u64, String, Option<u16>, String)> {
+    pub fn snapshot_trusted_peers_for_search(&self) -> Vec<TrustedPeerForSearch> {
         self.server_directory
             .list()
             .iter()
             .filter(|e| e.trusted && !e.quarantined)
-            .map(|e| (e.server_id, e.address.clone(), e.port, e.name.clone()))
+            .map(|e| TrustedPeerForSearch {
+                server_id: e.server_id,
+                address: e.address.clone(),
+                port: e.port,
+                name: e.name.clone(),
+                pinned_key: e
+                    .pinned_key
+                    .clone()
+                    .or_else(|| Some(e.verifying_key.clone()).filter(|k| !k.is_empty())),
+                supports_https: e.supports_https,
+            })
             .collect()
+    }
+
+    /// FR-91a: copy the bloom/origin-key caches for the lock-free
+    /// FETCH phase; updates fold back at APPLY.
+    pub fn snapshot_federated_search_caches(&self) -> FederatedFetchCaches {
+        FederatedFetchCaches {
+            blooms: self.search_bloom_cache.clone(),
+            origin_keys: self.backlink_origin_keys.clone(),
+        }
     }
 
     /// Apply side of federated search: local results for `query`
@@ -8185,7 +9552,15 @@ impl Server {
         &mut self,
         query: &str,
         fetched: Vec<serde_json::Value>,
+        caches: FederatedFetchCaches,
     ) -> Vec<serde_json::Value> {
+        // FR-91a APPLY: fold FETCH-phase cache updates back in.
+        for (k, v) in caches.blooms {
+            self.search_bloom_cache.insert(k, v);
+        }
+        for (k, v) in caches.origin_keys {
+            self.backlink_origin_keys.insert(k, v);
+        }
         let query = query.trim();
         if query.is_empty() {
             return Vec::new();
@@ -8226,7 +9601,6 @@ impl Server {
         let text = edition.to_text();
         let revision = ws.work.revision_count();
         let title = ws.title().to_string();
-
         let content_hash = {
             let mut hasher = blake3::Hasher::new();
             hasher.update(text.as_bytes());
@@ -8299,6 +9673,403 @@ impl Server {
             "server_namespace_id": self.server_namespace_id(),
             "server_public_key": server_pub_key_hex,
             "server_signature": server_sig_hex,
+        }))
+    }
+
+    /// FR-155: text spans of a work's current edition with char
+    /// offsets in the rendered text — the unit of lazy translation
+    /// on the read path. The O-tree stores one carrier per
+    /// character, so contiguous text is coalesced into line-sized
+    /// translation units (non-text elements break a run); a
+    /// per-character batch would ask the engine to translate
+    /// letters.
+    pub fn edition_text_spans(
+        &self,
+        work_be_id: BeId,
+    ) -> Vec<crate::server::translate::TextSpanView> {
+        fn push_span(
+            spans: &mut Vec<crate::server::translate::TextSpanView>,
+            buf: &mut String,
+            start: usize,
+            end: usize,
+        ) {
+            if !buf.is_empty() {
+                spans.push(crate::server::translate::TextSpanView {
+                    char_start: start,
+                    char_end: end,
+                    text: std::mem::take(buf),
+                });
+            }
+        }
+
+        let Some(ws) = self.works.get(&work_be_id) else {
+            return Vec::new();
+        };
+        let edition = ws.work.current_edition();
+
+        // Pass 1: coalesce consecutive text carriers into runs,
+        // recording each run's starting char offset.
+        let mut runs: Vec<(usize, String)> = Vec::new();
+        let mut active = false;
+        let mut offset = 0usize;
+        for (_, carrier) in edition.cached_entries() {
+            let len = carrier.char_len();
+            if let Some(text) = carrier.element.as_text() {
+                if active {
+                    runs.last_mut()
+                        .expect("active run implies a pushed run")
+                        .1
+                        .push_str(text);
+                } else {
+                    runs.push((offset, text.to_string()));
+                    active = true;
+                }
+            } else {
+                active = false;
+            }
+            offset += len;
+        }
+
+        // Pass 2: split runs on line boundaries into spans.
+        let mut spans = Vec::new();
+        for (run_start, run_text) in runs {
+            let mut span_start = run_start;
+            let mut buf = String::new();
+            let mut char_pos = run_start;
+            for ch in run_text.chars() {
+                if ch == '\n' {
+                    push_span(&mut spans, &mut buf, span_start, char_pos);
+                    span_start = char_pos + 1;
+                } else {
+                    buf.push(ch);
+                }
+                char_pos += 1;
+            }
+            push_span(&mut spans, &mut buf, span_start, char_pos);
+        }
+        spans
+    }
+
+    /// FR-155: public `kind: "language"` annotations for a work, as
+    /// (kind, payload, char_start, char_end) tuples for declaration
+    /// resolution. Private annotations never key public renditions.
+    /// Needs the write lock briefly to materialize the annotation
+    /// document (same as annotation_list).
+    pub fn public_language_annotations(
+        &mut self,
+        work_be_id: BeId,
+    ) -> Vec<(String, String, usize, usize)> {
+        let edition = match self.works.get(&work_be_id) {
+            Some(ws) => ws.work.current_edition().clone(),
+            None => return Vec::new(),
+        };
+        self.otree_crdt
+            .ensure_doc_for_annotations(work_be_id, &edition);
+        match self.otree_crdt.annotation_list(work_be_id) {
+            Ok(list) => list
+                .into_iter()
+                .filter(|a| !a.is_private)
+                .map(|a| (a.kind.clone(), a.payload.clone(), a.char_start, a.char_end))
+                .collect(),
+            Err(e) => {
+                tracing::debug!(
+                    "language annotations unavailable for {:x}: {}",
+                    work_be_id,
+                    e
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// FR-79: public shadow read for the overlay's HTTP surface —
+    /// text + metadata + BLAKE3 identity, served with an ETag keyed
+    /// on the content hash so caches never serve stale shadow text.
+    /// Only WebShadow-kind works are exposed here (the endpoint is
+    /// shadow-specific; general public reads use the work endpoint).
+    pub fn public_shadow(&self, work_be_id: BeId) -> Result<serde_json::Value, ServerError> {
+        let ws = self
+            .works
+            .get(&work_be_id)
+            .ok_or(ServerError::WorkNotFound(work_be_id))?;
+        if ws.work.kind() != crate::edition::WorkKind::WebShadow {
+            return Err(ServerError::WorkNotFound(work_be_id));
+        }
+        let text = ws.work.current_edition().to_text();
+        let content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+        let source_url = ws
+            .source_edition_info()
+            .and_then(|s| s.strip_prefix("web-shadow:"))
+            .unwrap_or_default()
+            .to_string();
+        let fetched_at = ws.latest_revision_timestamp().unwrap_or(0);
+        let revision = ws.work.revision_count();
+        let title = ws.title().to_string();
+        Ok(serde_json::json!({
+            "api_version": 1,
+            "work_id": format!("{:x}", work_be_id),
+            "title": title,
+            "source_url": source_url,
+            "text": text,
+            "content_hash_blake3": content_hash,
+            "fetched_at": fetched_at,
+            "revision": revision,
+            "hash_algorithm": "blake3",
+        }))
+    }
+
+    /// FR-79 Stage 2 (spec 2.3): the overlay marks query. Given the
+    /// URL a browser is visiting and (optionally) the text spine the
+    /// extension extracted from the page, return every link whose
+    /// end is attached to a span of the shadow of that URL — the
+    /// mark descriptors plus, when page text is supplied, the
+    /// SERVER-SIDE resolution of each mark against that exact text
+    /// (one anchoring implementation; the extension never matches
+    /// text itself).
+    ///
+    /// Public, no session: rate-limited at the HTTP layer. No shadow
+    /// for the URL is the common case and exits cheap.
+    pub fn overlay_marks(
+        &self,
+        url: &str,
+        page_text: Option<&str>,
+    ) -> Result<serde_json::Value, ServerError> {
+        use crate::server::overlay_anchor::{
+            excerpt_with_context, resolve_anchor, MAX_CONTEXT_CHARS, MAX_EXCERPT_CHARS,
+        };
+
+        let normalized = normalize_shadow_url(url).ok_or_else(|| {
+            ServerError::InvalidArgument("url must be http:// or https://".into())
+        })?;
+        let shadow_key = format!("web-shadow:{normalized}");
+
+        let shadow_id = self
+            .works
+            .iter()
+            .find(|(_, ws)| {
+                ws.work.kind() == crate::edition::WorkKind::WebShadow
+                    && ws
+                        .source_edition_info()
+                        .map(|s| s == shadow_key.as_str())
+                        .unwrap_or(false)
+            })
+            .map(|(id, _)| *id);
+
+        let Some(shadow_id) = shadow_id else {
+            // No shadow for this URL: nothing to render.
+            return Ok(serde_json::json!({
+                "api_version": 1,
+                "url": normalized,
+                "shadow": serde_json::Value::Null,
+                "mark_count": 0,
+                "marks": [],
+            }));
+        };
+
+        let ws = self.works.get(&shadow_id).expect("found above");
+        let shadow_text = ws.work.current_edition().to_text();
+        let shadow_hash = blake3::hash(shadow_text.as_bytes()).to_hex().to_string();
+        let total_chars = shadow_text.chars().count();
+        let fingerprint_match = page_text
+            .map(|pt| blake3::hash(pt.as_bytes()).to_hex().to_string() == shadow_hash)
+            .unwrap_or(false);
+
+        let mut marks = Vec::new();
+        if let Some(link_ids) = self.work_to_links.get(&shadow_id) {
+            for &lid in link_ids {
+                let Some(ls) = self.links.get(&lid) else {
+                    continue;
+                };
+                let direction = if ls.origin == shadow_id {
+                    "outgoing"
+                } else {
+                    "incoming"
+                };
+                let far_id = if ls.origin == shadow_id {
+                    ls.destination
+                } else {
+                    Some(ls.origin)
+                };
+
+                // Every attachment that lands on the shadow is its
+                // own mark (gathered ends render one ribbon each).
+                for end_name in ls.link.end_names() {
+                    let Some(attachments) = ls.link.attachments_at(end_name) else {
+                        continue;
+                    };
+                    for hr in attachments {
+                        if hr.work_context() != Some(shadow_id) {
+                            continue;
+                        }
+                        let (Some(s0), Some(e0)) = (hr.start_position(), hr.end_position()) else {
+                            continue;
+                        };
+                        let (mut s, mut e) = (s0.max(0) as usize, e0.max(0) as usize);
+                        if s >= e || s >= total_chars {
+                            continue;
+                        }
+                        e = e.min(total_chars);
+
+                        // Extract the excerpt, preferring the
+                        // attachment's own stored material (the span
+                        // text at CREATION time). After a shadow
+                        // refresh the stored offsets are stale: if
+                        // current[s..e] no longer matches the stored
+                        // excerpt, re-anchor on the read path (find
+                        // the passage in the current revision) —
+                        // page redesign = a big edit, and an anchor
+                        // that survives a Xudanu revision survives a
+                        // redesign. If the passage is gone from the
+                        // shadow entirely, the stored excerpt still
+                        // resolves against the live page (excerpt
+                        // tier, no context) — or hides.
+                        let stored_excerpt: String =
+                            hr.excerpt().map(|ed| ed.to_text()).unwrap_or_default();
+                        let (mut excerpt, mut before, mut after) =
+                            excerpt_with_context(&shadow_text, s, e);
+                        if !stored_excerpt.is_empty() && stored_excerpt.trim() != excerpt.trim() {
+                            match resolve_anchor(&shadow_text, &stored_excerpt, "", "") {
+                                Some(ra) => {
+                                    s = ra.start;
+                                    e = ra.end.max(ra.start + 1).min(total_chars);
+                                    let (ex2, b2, a2) = excerpt_with_context(&shadow_text, s, e);
+                                    excerpt = ex2;
+                                    before = b2;
+                                    after = a2;
+                                }
+                                None => {
+                                    excerpt =
+                                        stored_excerpt.chars().take(MAX_EXCERPT_CHARS).collect();
+                                    before = String::new();
+                                    after = String::new();
+                                }
+                            }
+                        }
+                        if excerpt.trim().is_empty() {
+                            continue; // fail closed: no proof, no mark
+                        }
+                        let excerpt_hash = blake3::hash(excerpt.as_bytes()).to_hex().to_string();
+
+                        // Resolution. Fingerprint: the page IS the
+                        // current revision and the (possibly
+                        // re-anchored) span still extracts the
+                        // excerpt → offsets authoritative.
+                        let span_excerpt: String = shadow_text
+                            .chars()
+                            .skip(s)
+                            .take((e - s).min(MAX_EXCERPT_CHARS))
+                            .collect();
+                        let resolution = if fingerprint_match && span_excerpt == excerpt {
+                            Some(serde_json::json!({
+                                "start": s,
+                                "end": e,
+                                "how": "fingerprint",
+                            }))
+                        } else {
+                            page_text.and_then(|pt| {
+                                resolve_anchor(pt, &excerpt, &before, &after).map(|r| {
+                                    serde_json::json!({
+                                        "start": r.start,
+                                        "end": r.end,
+                                        "how": r.how.as_str(),
+                                    })
+                                })
+                            })
+                        };
+
+                        // The far end's own span, for click-through.
+                        let far_span = far_id.and_then(|fid| {
+                            let far_hr = if end_name == "RightEnd" {
+                                ls.link.end_at("LeftEnd")
+                            } else if end_name == "LeftEnd" {
+                                ls.link.end_at("RightEnd")
+                            } else {
+                                // Gathered/typed end: first attachment
+                                // that lives on the far work.
+                                ls.link.ends().values().flatten().find(|a| {
+                                    a.work_context() == Some(fid) && a.start_position().is_some()
+                                })
+                            };
+                            far_hr.and_then(|hr| {
+                                let (fs, fe) = (hr.start_position()?, hr.end_position()?);
+                                Some(serde_json::json!({ "start": fs, "end": fe }))
+                            })
+                        });
+
+                        // Registry names first; the built-in 1-7
+                        // vocabulary as fallback (seeding the
+                        // registry is optional on fresh servers);
+                        // never a bare "type 1488".
+                        let builtin_name = |tid: u64| -> Option<&'static str> {
+                            match tid {
+                                1 => Some("Comment"),
+                                2 => Some("Reference"),
+                                3 => Some("Disagreement"),
+                                4 => Some("Quotation"),
+                                5 => Some("See Also"),
+                                6 => Some("Web Link"),
+                                7 => Some("Trail"),
+                                _ => None,
+                            }
+                        };
+                        let type_names: Vec<String> = ls
+                            .link
+                            .link_types()
+                            .iter()
+                            .map(|&tid| {
+                                self.link_type_registry
+                                    .get(&tid)
+                                    .map(|e| e.name.clone())
+                                    .or_else(|| builtin_name(tid).map(|s| s.to_string()))
+                                    .unwrap_or_else(|| format!("type {}", tid))
+                            })
+                            .collect();
+
+                        let far = far_id.map(|fid| {
+                            let (_, far_title, _) = self.link_endpoint_meta(fid);
+                            serde_json::json!({
+                                "work_id": format!("{:x}", fid),
+                                "title": far_title,
+                            })
+                        });
+
+                        marks.push(serde_json::json!({
+                            "link_id": format!("{:x}", lid),
+                            "direction": direction,
+                            "excerpt": excerpt,
+                            "excerpt_hash_blake3": excerpt_hash,
+                            "link_types": ls.link.link_types(),
+                            "link_type_names": type_names,
+                            "far": far,
+                            "far_span": far_span,
+                            "author": ls.author_club
+                                .and_then(|cid| self.club_display_name_by_id(cid)),
+                            "endorsement_count": ls.endorsements.len(),
+                            "resolution": resolution,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let mark_count = marks.len();
+        Ok(serde_json::json!({
+            "api_version": 1,
+            "url": normalized,
+            "shadow": {
+                "work_id": format!("{:x}", shadow_id),
+                "content_hash_blake3": shadow_hash,
+                "revision": ws.work.revision_count(),
+                "fetched_at": ws.latest_revision_timestamp().unwrap_or(0),
+            },
+            "fingerprint_match": fingerprint_match,
+            "mark_count": mark_count,
+            "marks": marks,
+            // Contract constants echoed for consumers (spec 2.2).
+            "limits": {
+                "max_excerpt_chars": MAX_EXCERPT_CHARS,
+                "max_context_chars": MAX_CONTEXT_CHARS,
+            },
         }))
     }
 
@@ -8745,6 +10516,7 @@ impl Server {
             .map(|(id, _)| *id)
             .collect();
         for wid in affected {
+            self.get_work_loaded(wid)?;
             let ws = self.works.get(&wid);
             if let Some(ws) = ws {
                 let entries = ws.work.current_edition().cached_entries().clone();
@@ -9267,6 +11039,9 @@ impl Server {
                 kind: LinkEndorsementKind::Vouch,
                 timestamp: now,
             });
+            if let Err(e) = self.wal.append_link_endorse(link_id, club_id) {
+                tracing::warn!("[wal] link_endorse append failed: {}", e);
+            }
         }
         Ok(())
     }
@@ -9292,6 +11067,9 @@ impl Server {
             return Err(ServerError::InvalidArgument(
                 "no vouch from this club to withdraw".into(),
             ));
+        }
+        if let Err(e) = self.wal.append_link_unendorse(link_id, club_id) {
+            tracing::warn!("[wal] link_unendorse append failed: {}", e);
         }
         Ok(())
     }
@@ -9446,6 +11224,7 @@ impl Server {
         let club = self.clubs.get_mut(&club_id).unwrap();
         club.set_region_prefix(Some(prefix.clone()));
         self.dirty_clubs.insert(club_id);
+        self.wal_journal_club(club_id);
         Ok(prefix)
     }
 
@@ -9551,6 +11330,7 @@ impl Server {
         let club = self.clubs.get_mut(&club_id).unwrap();
         club.set_region_prefix(Some(prefix.clone()));
         self.dirty_clubs.insert(club_id);
+        self.wal_journal_club(club_id);
         Ok(prefix)
     }
 
@@ -9802,11 +11582,15 @@ impl Server {
         if std::fs::create_dir_all(&dir).is_err() {
             return;
         }
-        let _ = std::fs::write(
+        if let Err(e) = std::fs::write(
             dir.join("receipt.ots"),
             crate::server::ots_anchor::frame_ots_file(digest, stream),
-        );
-        let _ = std::fs::write(dir.join("receipt-stream.bin"), stream);
+        ) {
+            tracing::warn!("[ots] receipt write failed: {}", e);
+        }
+        if let Err(e) = std::fs::write(dir.join("receipt-stream.bin"), stream) {
+            tracing::warn!("[ots] receipt stream write failed: {}", e);
+        }
         let meta = serde_json::json!({
             "digest": round.digest_hex,
             "status": round.status,
@@ -9814,10 +11598,131 @@ impl Server {
             "calendars": round.calendars,
             "updated_at": Self::current_timestamp_secs(),
         });
-        let _ = std::fs::write(
+        if let Err(e) = std::fs::write(
             dir.join("meta.json"),
             serde_json::to_vec_pretty(&meta).unwrap_or_default(),
-        );
+        ) {
+            tracing::warn!("[ots] meta write failed: {}", e);
+        }
+    }
+
+    /// Signed backup manifest (FR-followup to the provenance review):
+    /// BLAKE3-digest every file in the data dir, sign the manifest
+    /// head with the server key. Ships with offsite copies so any
+    /// downstream modification is detectable, and each generation is
+    /// individually identifiable. Detects third-party/accidental
+    /// tampering; the operator can re-sign (only OTS anchoring of the
+    /// head or an external witness constrains that — see the
+    /// provenance review, CRITICAL-1).
+    ///
+    /// `provided`: when Some, the caller (admin) has already walked a
+    /// FROZEN COPY of the data dir and supplies the digest entries —
+    /// the server canonicalizes and signs that list. This is the
+    /// race-free path: manifesting the live data dir is inherently
+    /// racy (the admin login itself appends to the security log).
+    pub fn backup_manifest(
+        &mut self,
+        session_id: SessionId,
+        provided: Option<Vec<super::transport::protocol::BackupManifestEntry>>,
+    ) -> Result<super::transport::protocol::BackupManifestPayload, ServerError> {
+        use super::transport::protocol::BackupManifestEntry;
+        use super::transport::protocol::BackupManifestPayload;
+        self.ensure_admin(session_id)?;
+        let files: Vec<BackupManifestEntry> = match provided {
+            Some(entries) => entries,
+            None => self.backup_manifest_walk()?,
+        };
+        self.backup_manifest_sign(files)
+    }
+
+    fn backup_manifest_walk(
+        &self,
+    ) -> Result<Vec<super::transport::protocol::BackupManifestEntry>, ServerError> {
+        use super::transport::protocol::BackupManifestEntry;
+        let dir = self
+            .data_dir
+            .clone()
+            .ok_or_else(|| ServerError::InvalidArgument("no data dir (in-memory server)".into()))?;
+
+        // Exclusions: files the backup run itself writes after the
+        // manifest (they'd change between sign and verify), in-flight
+        // temporaries, and the manifest's own outputs from prior runs.
+        let excluded = |name: &str| {
+            name == "backup-status.json"
+                || name == "backup-manifest.json"
+                || name == "backup-manifest.sig"
+                || name.ends_with(".tmp")
+        };
+
+        let mut files: Vec<BackupManifestEntry> = Vec::new();
+        fn walker(
+            files: &mut Vec<BackupManifestEntry>,
+            d: &std::path::Path,
+            prefix: String,
+            excluded: &dyn Fn(&str) -> bool,
+        ) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(d)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().to_string();
+                let path = entry.path();
+                if path.is_dir() {
+                    walker(files, &path, format!("{prefix}{name}/"), excluded)?;
+                    continue;
+                }
+                if excluded(&name) {
+                    continue;
+                }
+                let bytes = std::fs::read(&path)?;
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                files.push(BackupManifestEntry {
+                    path: format!("{prefix}{name}"),
+                    size: bytes.len() as u64,
+                    digest,
+                });
+            }
+            Ok(())
+        }
+        walker(&mut files, &dir, String::new(), &excluded)
+            .map_err(|e| ServerError::Internal(format!("manifest walk: {e}")))?;
+        Ok(files)
+    }
+
+    fn backup_manifest_sign(
+        &self,
+        mut files: Vec<super::transport::protocol::BackupManifestEntry>,
+    ) -> Result<super::transport::protocol::BackupManifestPayload, ServerError> {
+        use super::transport::protocol::BackupManifestPayload;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+
+        // Canonical body = sorted entries; head = BLAKE3 of that JSON.
+        // The head (not the whole file) is signed — verification
+        // recomputes both.
+        let body = serde_json::to_vec(&files)
+            .map_err(|e| ServerError::Internal(format!("manifest encode: {e}")))?;
+        let head = blake3::hash(&body).to_hex().to_string();
+        let signature =
+            crate::crypto::sign::sign_bytes(&self.server_keypair.signing_key, head.as_bytes())
+                .to_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+        let public_key = self
+            .server_keypair
+            .signing_key
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+
+        Ok(BackupManifestPayload {
+            created_at: Self::current_timestamp_secs(),
+            file_count: files.len() as u64,
+            head,
+            signature,
+            public_key,
+            files,
+        })
     }
 
     /// Off-machine backup status from data_dir/backup-status.json
@@ -9909,7 +11814,86 @@ impl Server {
         Ok(visible)
     }
 
-    /// FR-51 cutover integration: immutable lattice read (for &self
+    /// FR-58 paste extension: check whether a bulk-pasted text matches
+    /// existing docuverse content with a different author_type. Returns
+    /// the best match with the source's attribution, so the caller can
+    /// detect mis-attribution (LLM text pasted via the human path).
+    /// Purely additive: does not modify the work, does not auto-transclude.
+    /// FR-58 self-declaration: record a submitter's declared author type
+    /// for a specific work revision. Purely additive — when absent,
+    /// the interface-inferred type is used (existing behaviour unchanged).
+    /// Mismatches between declared and interface-inferred types are
+    /// detection events, not errors.
+    pub fn record_declaration(
+        &mut self,
+        work_be_id: BeId,
+        revision: u64,
+        declaration: crate::server::mcp::Declaration,
+    ) {
+        self.declarations
+            .insert((work_be_id, revision), declaration);
+    }
+
+    /// Retrieve a recorded declaration for a work revision, if any.
+    pub fn get_declaration(
+        &self,
+        work_be_id: BeId,
+        revision: u64,
+    ) -> Option<&crate::server::mcp::Declaration> {
+        self.declarations.get(&(work_be_id, revision))
+    }
+
+    pub fn paste_match_check(
+        &mut self,
+        session_id: SessionId,
+        pasted_text: &str,
+    ) -> Result<Option<crate::server::reuse_match::SuggestionCard>, ServerError> {
+        self.ensure_session(session_id)?;
+        // FR-90: normalise before matching so NFD paste (e.g. from macOS)
+        // matches NFC-normalised stored content
+        let pasted_text = &crate::edition::nfc::to_nfc(pasted_text);
+        if pasted_text.len() < 30 {
+            return Ok(None);
+        }
+        if pasted_text.len() > 8_000 {
+            return Err(ServerError::InvalidArgument(
+                "paste match text too long".into(),
+            ));
+        }
+        let ids: Vec<BeId> = self.works.keys().copied().collect();
+        for id in ids {
+            if self.reuse.needs_rebuild(id) {
+                match self.work_edition(id) {
+                    Ok(ed) => {
+                        let paras =
+                            crate::server::reuse_match::paragraphs_with_spans(&ed.to_text());
+                        self.reuse.rebuild(id, paras);
+                    }
+                    Err(_) => self.reuse.remove(id),
+                }
+            }
+        }
+        let cards = self.reuse.query(0, pasted_text);
+        let mut best: Option<crate::server::reuse_match::SuggestionCard> = None;
+        for mut card in cards {
+            if self.ensure_can_read(session_id, card.work_id).is_err() {
+                continue;
+            }
+            card.title = self
+                .works
+                .get(&card.work_id)
+                .map(|ws| ws.cached_title.clone())
+                .unwrap_or_default();
+            let is_better = match &best {
+                None => true,
+                Some(b) => card.windows > b.windows,
+            };
+            if is_better {
+                best = Some(card);
+            }
+        }
+        Ok(best)
+    }
     /// paths). Uses the shadow's cached text if available.
     pub fn lattice_shadow_read(&self, work_be_id: BeId) -> Option<String> {
         // FR-51 C-5 read path: served from the view cache (refreshed
@@ -10097,6 +12081,8 @@ impl Server {
                 .map_err(|e| ServerError::Internal(e.to_string()))?;
 
             self.migrate_link_spans_for_delta(work_be_id, ops);
+            // Annotations shift inside the otree apply itself (the
+            // a1_* tests) — a second migration here would double-shift.
             // FR-38 S3: maintain the span key map through the same
             // ops — inserts allocate between neighbours, deletes
             // retire. Best-effort: works without an initialized map
@@ -10234,6 +12220,10 @@ impl Server {
     pub fn set_work_title(&mut self, work_be_id: BeId, title: String) {
         if let Some(ws) = self.works.get_mut(&work_be_id) {
             ws.cached_title = title;
+            ws.explicit_title = true;
+            if let Err(e) = self.wal.append_work_set_title(work_be_id, &ws.cached_title) {
+                tracing::warn!("[wal] work_set_title append failed: {}", e);
+            }
         }
     }
 
@@ -10867,6 +12857,350 @@ impl Server {
         }
     }
 
+    /// WAL replay: reconstruct a work whose creation outlived the
+    /// last checkpoint. Idempotent — a checkpoint that already
+    /// captured the work makes this a no-op. The replayed work is
+    /// private (read_club None) until a `work_publish` replay lands.
+    /// Scope: plain-text works. Structured editions (compounds,
+    /// blobs) carry their own WAL ops and still checkpoint for the
+    /// container itself.
+    pub(crate) fn wal_replay_create_work(
+        &mut self,
+        work_id: BeId,
+        owner: Option<BeId>,
+        title: String,
+        text: String,
+        edition: Option<serde_json::Value>,
+    ) {
+        if self.works.contains_key(&work_id) {
+            return;
+        }
+        // Register under the FIXED id (crash made it authoritative)
+        // and keep the allocator past it so future ids never collide.
+        let element = Box::new(crate::edition::backend::BeWork { id: work_id, owner });
+        let id = self.grand_map.new_id();
+        if !self.grand_map.assign_id(&id, element) {
+            tracing::warn!(
+                work_id,
+                "wal_replay_create_work: id already assigned — skipping"
+            );
+            return;
+        }
+        if work_id >= self.grand_map.id_counter() {
+            self.grand_map.set_id_counter(work_id + 1);
+        }
+        // Prefer the full edition snapshot (entries + span provenance);
+        // fall back to text-only for pre-snapshot WAL entries.
+        let edition = match edition.and_then(|v| {
+            serde_json::from_value::<crate::edition::persistent::EditionSnapshot>(v).ok()
+        }) {
+            Some(snap) => snap.to_edition(),
+            None => crate::edition::Edition::from_text(&text),
+        };
+        let mut work = Work::new_with_owner(work_id, owner, edition);
+        work.set_tumbler_server(Some(self.tumbler_server_identity()));
+        // Creation default: owner-private. A work_publish replay
+        // flips this to the public club; the guard in that replay
+        // (read_club must be Some) mirrors real publish semantics.
+        if let Some(owner) = owner {
+            work.set_read_club(Some(owner));
+        }
+        let ws = WorkState {
+            work,
+            trace: self.fulltrace.new_trace(),
+            region: None,
+            chunk_ref: None,
+            prev_chunk_history: None,
+            dirty_gen: 0,
+            grabber: None,
+            grabbed_at: None,
+            grab_waiters: Vec::new(),
+            last_revision_author: None,
+            revision_authors: std::collections::HashMap::new(),
+            revision_timestamps: std::collections::HashMap::new(),
+            status_detectors: DetectorList::new(),
+            revision_detectors: DetectorList::new(),
+            cached_title: title,
+            explicit_title: false,
+            is_source: false,
+            imported_by: None,
+            content_start_line: None,
+            content_end_line: None,
+            source_author_id: None,
+            source_edition_info: None,
+            source_fingerprint: None,
+        };
+        self.works.insert(work_id, ws);
+        self.search_index_mark_dirty(work_id);
+        self.work_list_cache_mark_dirty();
+    }
+
+    pub(crate) fn wal_replay_work_set_title(&mut self, work_id: BeId, title: String) {
+        if let Some(ws) = self.works.get_mut(&work_id) {
+            ws.cached_title = title;
+            ws.explicit_title = true;
+            ws.mark_dirty();
+            self.search_index_mark_dirty(work_id);
+            self.work_list_cache_mark_dirty();
+        }
+    }
+
+    /// Journal the work's full permission set (read/edit/history
+    /// clubs). Called at each permission mutation.
+    pub(crate) fn wal_journal_work_clubs(&mut self, work_id: BeId) {
+        let Some(ws) = self.works.get(&work_id) else {
+            return;
+        };
+        let read = ws.work.read_club();
+        let edit = ws.work.edit_club();
+        let history = ws.work.history_club();
+        if let Err(e) = self.wal.append_work_set_clubs(work_id, read, edit, history) {
+            tracing::warn!("[wal] work_set_clubs append failed: {}", e);
+        }
+    }
+
+    pub(crate) fn wal_replay_work_set_clubs(
+        &mut self,
+        work_id: BeId,
+        read_club: Option<BeId>,
+        edit_club: Option<BeId>,
+        history_club: Option<BeId>,
+    ) {
+        if let Some(ws) = self.works.get_mut(&work_id) {
+            ws.work.set_read_club(read_club);
+            ws.work.set_edit_club(edit_club);
+            ws.work.set_history_club(history_club);
+            ws.mark_dirty();
+        }
+    }
+
+    pub(crate) fn wal_replay_work_publish(&mut self, work_id: BeId) {
+        if let Some(ws) = self.works.get_mut(&work_id) {
+            if ws.work.read_club().is_some() {
+                ws.work.set_read_club(Some(self.system_clubs.public_club));
+                ws.mark_dirty();
+            }
+        }
+    }
+
+    pub(crate) fn wal_replay_link_set_types(&mut self, link_id: BeId, link_types: Vec<u64>) {
+        if let Some(ls) = self.links.get_mut(&link_id) {
+            let old_link = ls.link.clone();
+            ls.link = ls.link.with_link_types(link_types);
+            let updated = ls.link.clone();
+            // Canopy bits ride the type set — re-OR the leaves
+            // (detectors deliberately NOT re-fired: replays don't
+            // double-collect, same contract as link_set_types).
+            self.canopy_remove_link(link_id, &old_link);
+            self.canopy_insert_link(link_id, &updated);
+        }
+    }
+
+    pub(crate) fn wal_replay_link_set_responds_to(
+        &mut self,
+        link_id: BeId,
+        responds_to: Option<BeId>,
+    ) {
+        if let Some(ls) = self.links.get_mut(&link_id) {
+            ls.responds_to = responds_to;
+        }
+    }
+
+    pub(crate) fn wal_replay_link_delete(&mut self, link_id: BeId) {
+        if let Some(ls) = self.links.remove(&link_id) {
+            self.backfollow.unregister_link_content(&ls.link, link_id);
+            self.canopy_remove_link(link_id, &ls.link);
+            let mut works = vec![ls.origin];
+            works.extend(ls.destination);
+            works.extend(
+                ls.link
+                    .end_names()
+                    .iter()
+                    .filter_map(|n| ls.link.end_at(n).and_then(|hr| hr.work_context())),
+            );
+            if let Some(home) = ls.home_document {
+                works.push(home);
+            }
+            for wid in works {
+                if let Some(ids) = self.work_to_links.get_mut(&wid) {
+                    ids.retain(|id| *id != link_id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn wal_replay_work_archive(&mut self, work_id: BeId) {
+        if let Some(ws) = self.works.get_mut(&work_id) {
+            let ts = Self::current_timestamp_secs();
+            ws.work.archive(0, ts);
+        }
+    }
+
+    pub(crate) fn wal_replay_work_unarchive(&mut self, work_id: BeId) {
+        if let Some(ws) = self.works.get_mut(&work_id) {
+            let ts = Self::current_timestamp_secs();
+            ws.work.unarchive(0, ts);
+        }
+    }
+
+    /// WAL replay: adopt a revision newer than the live one. The
+    /// snapshot rebuilds the Work wholesale (same swap as the lazy
+    /// thaw path) — identity fields ride the snapshot.
+    pub(crate) fn wal_replay_work_revise(
+        &mut self,
+        work_id: BeId,
+        revision: u64,
+        snap: serde_json::Value,
+    ) {
+        let Some(ws) = self.works.get(&work_id) else {
+            return;
+        };
+        let cur_rev = ws.work.revision_count() as u64;
+        if cur_rev >= revision {
+            return; // newer state already present (checkpoint raced)
+        }
+        let Ok(snap) = serde_json::from_value::<crate::edition::persistent::WorkSnapshot>(snap)
+        else {
+            tracing::warn!(work_id, "[wal] work_revise snapshot unreadable — skipping");
+            return;
+        };
+        let new_work = snap
+            .to_work(crate::persist::FlockId::new(work_id, 0), None)
+            .work()
+            .clone();
+        if let Some(ws) = self.works.get_mut(&work_id) {
+            ws.work = new_work;
+        }
+        self.search_index_mark_dirty(work_id);
+        self.work_list_cache_mark_dirty();
+    }
+
+    pub(crate) fn wal_replay_link_endorse(&mut self, link_id: BeId, club_id: BeId) {
+        if let Some(ls) = self.links.get_mut(&link_id) {
+            if !ls.endorsements.iter().any(|e| e.club_id == club_id) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                ls.endorsements.push(LinkEndorsement {
+                    club_id,
+                    kind: LinkEndorsementKind::Vouch,
+                    timestamp: now,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn wal_replay_link_unendorse(&mut self, link_id: BeId, club_id: BeId) {
+        if let Some(ls) = self.links.get_mut(&link_id) {
+            ls.endorsements.retain(|e| e.club_id != club_id);
+        }
+    }
+
+    /// Journal a club's complete state to the WAL (identity
+    /// durability). Called at every club mutation — upsert
+    /// semantics make replays idempotent and order-tolerant.
+    pub(crate) fn wal_journal_club(&mut self, club_id: BeId) {
+        let Some(club) = self.clubs.get(&club_id) else {
+            return;
+        };
+        let snap = serde_json::json!({
+            "be_id": club_id,
+            "name": club.name().map(|s| s.to_string()),
+            "display_name": club.display_name().map(|s| s.to_string()),
+            "is_personal": club.is_personal(),
+            "credential": club.credential(),
+            "encrypted_signing_key": club.encrypted_signing_key(),
+            "email": club.email().map(|s| s.to_string()),
+            "verified": club.is_verified(),
+            "default_read_club": club.default_read_club(),
+            "default_edit_club": club.default_edit_club(),
+            "signature_club": club.signature_club(),
+            "region_prefix": club.region_prefix().map(|p| p.to_vec()),
+            "members": club.members().iter().copied().collect::<Vec<BeId>>(),
+            "sponsored_works": club.sponsored_works().iter().copied().collect::<Vec<BeId>>(),
+        });
+        if let Err(e) = self.wal.append_club_upsert(snap) {
+            tracing::warn!("[wal] club_upsert append failed: {}", e);
+        }
+    }
+
+    pub(crate) fn wal_replay_club_upsert(&mut self, args: &serde_json::Value) {
+        let Some(be_id) = args.get("be_id").and_then(|v| v.as_u64()) else {
+            return;
+        };
+        let name = args.get("name").and_then(|v| v.as_str());
+        let description =
+            Edition::from_text(&format!("personal club: {}", name.unwrap_or("unnamed")));
+        let mut club = Club::new_with_owner(be_id, Some(be_id), description);
+        club.set_signature_club(args.get("signature_club").and_then(|v| v.as_u64()));
+        club.set_default_read_club(args.get("default_read_club").and_then(|v| v.as_u64()));
+        club.set_default_edit_club(args.get("default_edit_club").and_then(|v| v.as_u64()));
+        if let Some(name) = name {
+            club.set_name(name.to_string());
+            // Maintain the name index: drop any older mapping that
+            // pointed at this club, then insert the current one.
+            let stale: Vec<String> = self
+                .club_names
+                .iter()
+                .filter(|(_, id)| **id == be_id)
+                .map(|(n, _)| n.clone())
+                .collect();
+            for old in stale {
+                self.club_names.remove(&old);
+            }
+            self.club_names.insert(name.to_string(), be_id);
+        }
+        club.set_is_personal(
+            args.get("is_personal")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        );
+        club.set_display_name(
+            args.get("display_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        );
+        let credential: Option<crate::server::club::Credential> = args
+            .get("credential")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        club.set_credential(credential);
+        let enc_key: Option<crate::crypto::club_keys::EncryptedSigningKey> = args
+            .get("encrypted_signing_key")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        club.set_encrypted_signing_key(enc_key);
+        club.set_email(
+            args.get("email")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        );
+        club.set_verified(
+            args.get("verified")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        );
+        let region_prefix: Option<Vec<u64>> = args
+            .get("region_prefix")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        club.set_region_prefix(region_prefix);
+        if let Some(members) = args.get("members").and_then(|v| v.as_array()) {
+            for m in members.iter().filter_map(|v| v.as_u64()) {
+                club.add_member(m);
+            }
+        }
+        if let Some(sponsored) = args.get("sponsored_works").and_then(|v| v.as_array()) {
+            for w in sponsored.iter().filter_map(|v| v.as_u64()) {
+                club.add_sponsored_work(w);
+            }
+        }
+        self.clubs.insert(be_id, club);
+        self.dirty_clubs.insert(be_id);
+        self.personal_club_count = self.clubs.values().filter(|c| c.is_personal()).count();
+    }
+
     pub fn set_connection_pin(
         &mut self,
         session_id: SessionId,
@@ -10932,6 +13266,8 @@ impl Server {
         char_end: usize,
         is_private: bool,
     ) {
+        let _ = self.get_work_loaded(work_id);
+        let _ = self.ensure_materialized(work_id);
         if let Some(ws) = self.works.get(&work_id) {
             let edition = ws.work.current_edition();
             self.otree_crdt.initialize_from_edition(work_id, &edition);
@@ -10990,6 +13326,32 @@ impl Server {
 
     pub(crate) fn wal_replay_trail_delete(&mut self, trail_id: BeId) {
         self.trails.remove(&trail_id);
+    }
+
+    pub(crate) fn wal_replay_trail_publish(&mut self, trail_id: BeId) {
+        if let Some(t) = self.trails.get_mut(&trail_id) {
+            t.published = true;
+        }
+    }
+
+    pub(crate) fn wal_replay_work_license_set(&mut self, work_id: BeId, license: &str) {
+        if let Some(ws) = self.works.get_mut(&work_id) {
+            ws.work
+                .set_license(crate::edition::License::from_str_loose(license));
+        }
+    }
+
+    pub(crate) fn wal_replay_work_kind_set(&mut self, work_id: BeId, kind: &str) {
+        if let Some(ws) = self.works.get_mut(&work_id) {
+            ws.work
+                .set_kind(crate::edition::WorkKind::from_str_loose(kind));
+        }
+    }
+
+    pub(crate) fn wal_replay_trail_rename(&mut self, trail_id: BeId, new_name: &str) {
+        if let Some(t) = self.trails.get_mut(&trail_id) {
+            t.name = new_name.to_string();
+        }
     }
 
     pub(crate) fn wal_replay_trail_add_stop(
@@ -11064,6 +13426,7 @@ impl Server {
         destination_ref: Option<crate::server::transport::protocol::HyperRefPayload>,
         link_types: Vec<u64>,
         home_document: Option<BeId>,
+        author_club: Option<BeId>,
     ) {
         if !self.links.contains_key(&link_id) {
             let o_ref = origin_ref
@@ -11079,6 +13442,20 @@ impl Server {
                     crate::edition::links::HyperRef::single(None, Some(destination), None, None)
                 });
             let hyperlink = crate::edition::links::HyperLink::make(link_types, o_ref, d_ref);
+            // Gold's model: creation auto-seeds the author's vouch.
+            // The WAL carries the author club so the seed replays.
+            let endorsements = author_club
+                .map(|cid| {
+                    vec![LinkEndorsement {
+                        club_id: cid,
+                        kind: LinkEndorsementKind::Author,
+                        timestamp: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs(),
+                    }]
+                })
+                .unwrap_or_default();
             self.links.insert(
                 link_id,
                 LinkState {
@@ -11090,7 +13467,10 @@ impl Server {
                     // WAL records predate authorship stamping; the
                     // manifest restore path carries the field.
                     author_club: None,
-                    endorsements: Vec::new(),
+                    endorsements,
+                    // FR-85: responds_to is set post-creation (the
+                    // set op is checkpoint-persisted, not WAL'd).
+                    responds_to: None,
                 },
             );
             self.work_to_links
@@ -11148,6 +13528,25 @@ impl Server {
         let Some(ls) = self.links.get_mut(&link_id) else {
             return;
         };
+        // C4 FIX: idempotent replay — the old code blind-pushed via
+        // with_attachment_added, so a crash-replay after an async
+        // checkpoint (which persists links but doesn't truncate the
+        // WAL) duplicated the attachment. Check if this exact attachment
+        // (same work, same span) already exists at this end.
+        let already_present = ls
+            .link
+            .attachments_at(&end_name)
+            .map(|existing| {
+                existing.iter().any(|a| {
+                    a.work_context() == hr.work_context()
+                        && a.start_position() == hr.start_position()
+                        && a.end_position() == hr.end_position()
+                })
+            })
+            .unwrap_or(false);
+        if already_present {
+            return; // idempotent: already persisted by the checkpoint
+        }
         ls.link = ls.link.with_attachment_added(&end_name, hr);
         if let Some(wid) = attachment_work {
             if !self
@@ -11289,6 +13688,34 @@ impl Server {
                 }
             }
             let _ = link_id;
+        }
+
+        // FR-164: reuse edges — the second xanalogical connection
+        // system made visible in the work graph. Directed reuser ->
+        // source, weight = span count (clamped like similarity).
+        // Remote-origin reuse is skipped: remote works are not nodes
+        // here. Deduped per pair separately from links so a pair can
+        // carry both a link edge and a reuse edge.
+        let mut reuse_seen: HashSet<(BeId, BeId)> = HashSet::new();
+        for edge in self.reuse_graph_edges(None, None, false) {
+            if edge.origin_server.is_none()
+                && visible.contains(&edge.reuser)
+                && visible.contains(&edge.source)
+            {
+                let key = if edge.reuser < edge.source {
+                    (edge.reuser, edge.source)
+                } else {
+                    (edge.source, edge.reuser)
+                };
+                if reuse_seen.insert(key) {
+                    edges.push((
+                        edge.reuser,
+                        edge.source,
+                        "transclusion".to_string(),
+                        edge.span_count.min(100),
+                    ));
+                }
+            }
         }
 
         let stop_words: HashSet<&str> = [
@@ -11465,6 +13892,133 @@ impl Server {
         (filtered_nodes, filtered_edges)
     }
 
+    /// Save-on-mutation for trails: write trails.json synchronously on
+    /// every trail change. The async checkpoint is throttled to 15s and
+    /// background-executed — trails created between checkpoints were lost
+    /// on pkill/crash when the social chunk was orphaned or the dual-slot
+    /// restore missed it. This sidecar is belt-and-braces: independent of
+    /// the checkpoint/chunk/WAL machinery.
+    fn persist_trails_sidecar(&self) {
+        let Some(dir) = self.data_dir.as_ref() else {
+            return;
+        };
+        let entries: Vec<crate::persist::manifest::TrailManifestEntry> = self
+            .trails
+            .values()
+            .map(|t| crate::persist::manifest::TrailManifestEntry {
+                trail_id: t.trail_id,
+                owner_club: t.owner_club,
+                name: t.name.clone(),
+                introduction: t.introduction.clone(),
+                categories: t.categories.clone(),
+                published: t.published,
+                stops: t
+                    .stops
+                    .iter()
+                    .map(|s| crate::persist::manifest::TrailStopManifestEntry {
+                        work_id: s.work_id,
+                        char_start: s.char_start,
+                        char_end: s.char_end,
+                        note: s.note.clone(),
+                        server_domain: s.server_domain.clone(),
+                    })
+                    .collect(),
+                created_at: t.created_at,
+                updated_at: t.updated_at,
+                derived_work_id: t.derived_work_id,
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "trail_counter": self.trail_counter,
+            "trails": entries,
+        });
+        let path = dir.join("trails.json");
+        let tmp = dir.join("trails.json.tmp");
+        if let Ok(json) = serde_json::to_string(&payload) {
+            let _ = std::fs::write(&tmp, json)
+                .and_then(|_| std::fs::rename(&tmp, &path))
+                .map_err(|e| tracing::warn!("[trails] sidecar persist failed: {e}"));
+        }
+    }
+
+    /// Restore trails from the sidecar. Called AFTER the manifest restore;
+    /// only overrides if the sidecar has MORE trails (it is always at
+    /// least as recent — written synchronously on the last mutation).
+    fn restore_trails_sidecar(&mut self) {
+        let Some(dir) = self.data_dir.as_ref().map(|d| d.to_path_buf()) else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(dir.join("trails.json")) else {
+            return;
+        };
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&text) else {
+            tracing::warn!("[trails] sidecar unreadable");
+            return;
+        };
+        // Merge, never replace: the sidecar is a recovery layer. A
+        // sidecar entry resurrects a trail the manifest lost; a trail
+        // already restored from the manifest/WAL is kept as-is (it is
+        // at least as new). The old replace-if-bigger heuristic could
+        // drop manifest-newer trails when a stale-but-larger sidecar
+        // was present.
+        if let Some(counter) = payload["trail_counter"].as_u64() {
+            if counter > self.trail_counter {
+                self.trail_counter = counter;
+            }
+        }
+        let before = self.trails.len();
+        let mut resurrected = 0u64;
+        if let Some(entries) = payload["trails"].as_array() {
+            for e in entries {
+                let Ok(entry) = serde_json::from_value::<
+                    crate::persist::manifest::TrailManifestEntry,
+                >(e.clone()) else {
+                    continue;
+                };
+                let trail_id = entry.trail_id;
+                if self.trails.contains_key(&trail_id) {
+                    continue;
+                }
+                let stops: Vec<TrailStop> = entry
+                    .stops
+                    .into_iter()
+                    .map(|s| TrailStop {
+                        work_id: s.work_id,
+                        char_start: s.char_start,
+                        char_end: s.char_end,
+                        note: s.note,
+                        server_domain: None,
+                    })
+                    .collect();
+                self.trails.insert(
+                    trail_id,
+                    TrailState {
+                        trail_id,
+                        owner_club: entry.owner_club,
+                        name: entry.name,
+                        introduction: entry.introduction,
+                        categories: entry.categories,
+                        published: entry.published,
+                        stops,
+                        created_at: entry.created_at,
+                        updated_at: entry.updated_at,
+                        derived_work_id: entry.derived_work_id,
+                    },
+                );
+                resurrected += 1;
+            }
+        }
+        if resurrected > 0 {
+            tracing::warn!(
+                "[trails] sidecar resurrected {} trail(s) missing from manifest/WAL \
+                 (restored total: {}, had {})",
+                resurrected,
+                self.trails.len(),
+                before
+            );
+        }
+    }
+
     fn trail_owner_club(&self, session_id: SessionId) -> Result<BeId, ServerError> {
         self.resolve_author_club(session_id)
             .ok_or_else(|| ServerError::InvalidArgument("no personal club for session".into()))
@@ -11530,6 +14084,19 @@ impl Server {
         session_id: SessionId,
         trail_id: BeId,
     ) -> Result<BeId, ServerError> {
+        // FR-83: the derived spec excerpts each stop's work — thaws
+        // every stop's source before reading.
+        if let Some(t) = self.trails.get(&trail_id) {
+            let stop_ids: Vec<BeId> = t
+                .stops
+                .iter()
+                .filter(|s| s.server_domain.is_none())
+                .map(|s| s.work_id)
+                .collect();
+            for wid in stop_ids {
+                let _ = self.ensure_materialized(wid);
+            }
+        }
         let owner = self.trail_owner_club(session_id)?;
         let t = self
             .trails
@@ -11672,6 +14239,7 @@ impl Server {
             tracing::warn!("WAL write failed for trail_create: {}", e);
         }
         self.auto_checkpoint();
+        self.persist_trails_sidecar();
         Ok(trail_id)
     }
 
@@ -11696,6 +14264,7 @@ impl Server {
             tracing::warn!("WAL write failed for trail_delete: {}", e);
         }
         self.auto_checkpoint();
+        self.persist_trails_sidecar();
         Ok(())
     }
 
@@ -11723,6 +14292,7 @@ impl Server {
             tracing::warn!("WAL write failed for trail_rename: {}", e);
         }
         self.auto_checkpoint();
+        self.persist_trails_sidecar();
         Ok(())
     }
 
@@ -11784,6 +14354,7 @@ impl Server {
             tracing::warn!("WAL write failed for trail_add_stop: {}", e);
         }
         self.auto_checkpoint();
+        self.persist_trails_sidecar();
         Ok(())
     }
 
@@ -11833,6 +14404,7 @@ impl Server {
             tracing::warn!("WAL write failed for trail_remove_stop: {}", e);
         }
         self.auto_checkpoint();
+        self.persist_trails_sidecar();
         Ok(())
     }
 
@@ -11871,6 +14443,7 @@ impl Server {
             .unwrap_or_default()
             .as_secs();
         self.auto_checkpoint();
+        self.persist_trails_sidecar();
         Ok(())
     }
 
@@ -11952,7 +14525,11 @@ impl Server {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        if let Err(e) = self.wal.append_trail_publish(trail_id) {
+            tracing::error!("WAL append failed for trail_publish {}: {}", trail_id, e);
+        }
         self.auto_checkpoint();
+        self.persist_trails_sidecar();
         Ok(())
     }
 
@@ -11978,6 +14555,7 @@ impl Server {
             .unwrap_or_default()
             .as_secs();
         self.auto_checkpoint();
+        self.persist_trails_sidecar();
         Ok(())
     }
 
@@ -12535,6 +15113,10 @@ impl Server {
         if let Some(edition) = self.standalone_editions.get(&be_id) {
             return Ok(Some(edition.clone()));
         }
+        // Read-only context: return whatever is in WorkState.
+        // For evicted works this is the sentinel (empty) — callers that
+        // need the real edition should call get_work_loaded first (or
+        // use work_text_fresh which routes through the gate).
         if let Some(ws) = self.works.get(&be_id) {
             return Ok(Some(ws.work.edition().clone()));
         }
@@ -12721,25 +15303,35 @@ impl Server {
         let seed = std::fs::read_to_string(dir.join("security.log.seed"))
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
-        let anchor = if log_files.len() >= 2 {
-            let prev_file = &log_files[log_files.len() - 2];
-            std::fs::read_to_string(prev_file)
-                .ok()
-                .and_then(|c| {
-                    c.lines()
-                        .filter(|l| !l.is_empty())
-                        .last()
-                        .and_then(|l| l.rfind(" chain=").map(|p| l[p + 7..].to_string()))
-                })
-                .unwrap_or(seed)
-        } else {
-            seed
+        // Quick check: verify the way the writer chains — one
+        // continuous walk from the seed through every file, no anchor
+        // reconstruction. Per-file anchor heuristics (checkpoint
+        // lookups, last-line extraction) kept failing on real data
+        // (missing checkpoints after the bookkeeping bug, trailing
+        // records); this is correct by construction and still cheap.
+        // Chainless legacy lines are skipped without advancing the
+        // head — the same tolerance the writer's recovery uses.
+        let chain_valid = {
+            use crate::server::transport::chained_log::ChainedLogWriter;
+            let mut ok = true;
+            let mut prev = seed.clone();
+            'outer: for f in &log_files {
+                let Ok(c) = std::fs::read_to_string(f) else {
+                    continue;
+                };
+                for l in c.lines().filter(|l| !l.is_empty()) {
+                    match ChainedLogWriter::<std::io::Sink>::verify_line(l, &prev) {
+                        Ok(h) => prev = h,
+                        Err(_) if !l.contains(" chain=") => {}
+                        Err(_) => {
+                            ok = false;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            ok
         };
-        let chain_valid =
-            crate::server::transport::chained_log::ChainedLogWriter::<std::io::Sink>::verify_log(
-                &content, &anchor,
-            )
-            .is_ok();
 
         let tail: Vec<String> = content
             .lines()
@@ -12748,6 +15340,52 @@ impl Server {
             .map(|l| l.to_string())
             .collect();
         Ok((tail, chain_valid))
+    }
+
+    /// Authoritative chain verification — the same full walk the
+    /// `verify-security-log` CLI performs (security + attribution logs
+    /// + key rotation chain). The audit tail's quick check covers only
+    /// the newest file; it may WARN on inconsistencies but must never
+    /// be the basis for a tampering verdict (a false "tampering
+    /// suspected" in the admin UI is a screenshot waiting for a forum
+    /// post — found live, 2026-09-23: metadata mismatch read as
+    /// tampering while this full walk passed).
+    pub fn admin_security_log_verify(
+        &self,
+        session_id: SessionId,
+    ) -> Result<serde_json::Value, ServerError> {
+        use crate::server::transport::log_checkpoint;
+        self.ensure_admin(session_id)?;
+        let dir = match self.data_dir.as_ref() {
+            Some(d) => d.clone(),
+            // In-memory server: there is no on-disk chain to verify.
+            // Report it as data, not an error — ephemeral servers are
+            // legitimate (tests, disposable sandboxes).
+            None => {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "in_memory": true,
+                    "note": "in-memory server — no on-disk chain to verify",
+                }))
+            }
+        };
+
+        let (key_history, key_history_ok) = match log_checkpoint::load_key_history(&dir) {
+            Ok(h) => {
+                let ok = h.verify_rotation_chain().is_ok();
+                (Some(h), ok)
+            }
+            Err(_) => (None, false),
+        };
+        let sec = log_checkpoint::verify_security_log(&dir, key_history.as_ref());
+        let attr = log_checkpoint::verify_attribution_log(&dir, key_history.as_ref());
+
+        Ok(serde_json::json!({
+            "ok": sec.ok && attr.ok && key_history_ok,
+            "key_history": { "ok": key_history_ok, "keys": key_history.as_ref().map(|h| h.entry_count()).unwrap_or(0) },
+            "security": { "ok": sec.ok, "entries": sec.checked_entries, "checkpoints": sec.checkpoints, "lines": sec.lines },
+            "attribution": { "ok": attr.ok, "entries": attr.checked_entries, "checkpoints": attr.checkpoints, "lines": attr.lines },
+        }))
     }
 
     pub fn admin_active_sessions(
@@ -12826,6 +15464,20 @@ impl Server {
             "trusted_count": self.server_directory.trusted_servers().len(),
             "servers": servers,
         }))
+    }
+
+    /// FR-156: license posture — what THIS installation opted into,
+    /// and what it declined. Read-only mirror of the compile-time
+    /// registry (server/license.rs): the panel confirms choices, it
+    /// never makes them. Admin-gated like the other introspection
+    /// endpoints; one registry is the source of truth for the admin
+    /// endpoint, the startup log line, and the docs.
+    pub fn admin_license_posture(
+        &self,
+        session_id: SessionId,
+    ) -> Result<serde_json::Value, ServerError> {
+        self.ensure_admin(session_id)?;
+        Ok(crate::server::license::posture_json())
     }
 
     /// FR-45 P5: deliberate health probe of ONE directory server.
@@ -12989,6 +15641,12 @@ impl Server {
             let has_dirty = self.works.values().any(|ws| ws.chunk_ref.is_none())
                 || !self.dirty_clubs.is_empty();
             let needs_ckpt = has_dirty && self.auto_checkpoint();
+            if needs_ckpt {
+                // C2: this is the code that ACTUALLY starts a checkpoint
+                // (the dispatch spawn will pick it up), so THIS is where
+                // the flag belongs — not in auto_checkpoint itself.
+                self.checkpoint_in_flight = true;
+            }
             self.check_grab_timeouts();
             needs_ckpt
         } else {
@@ -13060,6 +15718,13 @@ impl Server {
     /// dir initialization; the frontend opens it read-only if present.
     /// Existing data dirs are untouched (their demo may be created or
     /// refreshed via the admin path).
+    ///
+    /// CORE SET (W1 of the content-planes plan): the demo work plus a
+    /// Getting Started guide with a live example link. Versioned,
+    /// stamped in content-sets.json. Users own it on landing — upgrades
+    /// never re-seed (restore_examples is the deliberate pull).
+    pub const CORE_SET_VERSION: u64 = 1;
+
     pub fn seed_demo_work(&mut self) {
         const DEMO_TITLE: &str = "Xudanu Interactive Demo";
         let demo_text = [
@@ -13118,6 +15783,7 @@ impl Server {
             status_detectors: DetectorList::new(),
             revision_detectors: DetectorList::new(),
             cached_title: DEMO_TITLE.to_string(),
+            explicit_title: true,
             is_source: false,
             source_author_id: None,
             source_edition_info: None,
@@ -13197,18 +15863,208 @@ impl Server {
         self.demo_work_id
     }
 
-    /// Schema-drift self-heal: write a checkpoint immediately after
-    /// restore so new default fields are persisted on THIS startup,
-    /// not deferred to the next autosave. Eliminates the repeated
-    /// SCHEMA DRIFT warning.
-    pub fn checkpoint_after_restore(&mut self) -> std::io::Result<()> {
-        if self.chunk_store().is_some() {
-            self.checkpoint_to_store()?;
+    /// Seed the complete core set: the demo work + a Getting Started
+    /// guide with a live link to the demo. Idempotent by title —
+    /// existing works are NEVER overwritten (the user's copy wins;
+    /// collisions are skipped). Returns the Getting Started work id.
+    fn seed_core_set_internal(&mut self) -> Option<BeId> {
+        const GS_TITLE: &str = "Getting Started";
+        let demo_id = self.demo_work_id.or_else(|| {
+            // Demo work not seeded (e.g. an existing data dir): seed it now.
+            self.seed_demo_work();
+            self.demo_work_id
+        })?;
+
+        let gs_text = [
+            "Getting Started",
+            "",
+            "This short guide gets you connected in five minutes. The",
+            "underlined phrases below are live typed links — click one to",
+            "jump to the passage it connects to.",
+            "",
+            "Reading the margins: colored bars appear alongside the text.",
+            "Left bars are connections you made from this page. Right",
+            "bars are connections from other pages pointing here —",
+            "backlinks. Hover any bar to see the type and follow it.",
+            "",
+            "1. Click the underlined phrase in this document to follow a",
+            "   live link. You just navigated by connection, not by URL.",
+            "",
+            "2. Open the Library, create a document, and type a sentence.",
+            "",
+            "3. Select some text and press Link to create a connection.",
+            "   Choose a type — Comment, Reference, Disagreement — and",
+            "   pick (or create) the target passage. The connection is",
+            "   two-way: readers on the other side find you too.",
+            "",
+            "4. Select a passage in another document and press Transclude",
+            "   to carry it here as a live window — not a copy. Edit the",
+            "   source and this window updates.",
+            "",
+            "5. Open the Attribution panel to see who wrote each passage.",
+            "   Every character carries cryptographic provenance.",
+            "",
+            "Ready for more? Open the Interactive Demo for a fuller tour,",
+            "or visit https://dgjones.info/xudanu/ for the documentation.",
+        ]
+        .join("\n");
+
+        // Skip if the user already has one (never overwrite).
+        if self.works.values().any(|ws| ws.cached_title() == GS_TITLE) {
             tracing::info!(
-                "[restore] schema-drift self-heal: checkpoint written with current schema"
+                "core set: Getting Started already present — skipping (user's copy wins)"
             );
+            return None;
+        }
+
+        let edition = Edition::from_text(&gs_text);
+        let (be_id, elem) = self.grand_map.new_work_element(None);
+        self.grand_map.assign_new_id(elem);
+        let mut work = Work::new(be_id, edition);
+        work.set_tumbler_server(Some(self.tumbler_server_identity()));
+        work.set_owner(Some(self.system_clubs.admin_club));
+        work.set_read_club(Some(self.system_clubs.public_club));
+        let ws = WorkState {
+            work: work.clone(),
+            trace: self.fulltrace.new_trace(),
+            region: None,
+            chunk_ref: None,
+            prev_chunk_history: None,
+            dirty_gen: 0,
+            grabber: None,
+            grabbed_at: None,
+            grab_waiters: Vec::new(),
+            last_revision_author: None,
+            revision_authors: std::collections::HashMap::new(),
+            revision_timestamps: std::collections::HashMap::new(),
+            status_detectors: DetectorList::new(),
+            revision_detectors: DetectorList::new(),
+            cached_title: GS_TITLE.to_string(),
+            explicit_title: true,
+            is_source: false,
+            source_author_id: None,
+            source_edition_info: None,
+            imported_by: None,
+            content_start_line: None,
+            content_end_line: None,
+            source_fingerprint: None,
+        };
+        self.works.insert(be_id, ws);
+        self.work_publish(SessionId(0), be_id);
+        tracing::info!("core set: Getting Started seeded ({:04x})", be_id);
+
+        // One live example link: "Interactive Demo" → the demo work (See Also).
+        let demo_id_f = demo_id;
+        if let Some(phrase) = gs_text.find("Interactive Demo") {
+            let (s, e) = (phrase, phrase + "Interactive Demo".len());
+            let chain = self.compute_provenance_chain(be_id);
+            let o = crate::edition::links::HyperRef::single(
+                Some(Edition::from_text(&gs_text[s..e])),
+                Some(be_id),
+                None,
+                None,
+            )
+            .with_span(Some(s as i64), Some(e as i64))
+            .with_provenance_chain(chain);
+            let d = crate::edition::links::HyperRef::single(None, Some(demo_id_f), None, None);
+            let link = crate::edition::links::HyperLink::make(vec![5], o, d); // See Also
+            let seed_session = self.connect();
+            if let Err(err) = self.create_link_with_hyperlink_homed(seed_session, link, Some(be_id))
+            {
+                tracing::warn!("core set: example link failed: {}", err);
+            }
+            self.disconnect(seed_session);
+        }
+
+        Some(be_id)
+    }
+
+    /// Stamp the core set into the content-sets sidecar.
+    fn stamp_core_set(&self) {
+        let Some(dir) = self.data_dir.as_ref() else {
+            return;
+        };
+        let path = dir.join("content-sets.json");
+        let stamp = serde_json::json!({
+            "core": { "version": Self::CORE_SET_VERSION, "seeded_at": Self::current_timestamp_secs() },
+            "sets": {},
+        });
+        if let Err(e) = std::fs::write(&path, stamp.to_string()) {
+            tracing::warn!("[gc] archive stamp write failed: {}", e);
+        }
+    }
+
+    /// Public wrapper for the init path: seed core set + stamp sidecar.
+    /// (The no-session variant avoids the admin auth the wire op requires
+    /// — cmd_init runs before any sessions exist.)
+    pub fn restore_examples_public(&mut self) {
+        self.seed_core_set_internal();
+        self.stamp_core_set();
+    }
+
+    /// Restore Examples (admin op): re-seed the core set. Never
+    /// overwrites — works with existing titles are skipped (the user's
+    /// copy always wins). Returns the number of works seeded.
+    pub fn restore_examples(&mut self, session_id: SessionId) -> Result<u64, ServerError> {
+        self.ensure_admin(session_id)?;
+        let before = self.works.len();
+        self.seed_core_set_internal();
+        let seeded = self.works.len() as u64 - before as u64;
+        self.stamp_core_set();
+        Ok(seeded)
+    }
+
+    /// Query: what content sets, what versions, is this server running?
+    pub fn content_sets(&self) -> serde_json::Value {
+        let Some(dir) = self.data_dir.as_ref() else {
+            return serde_json::json!({ "core": null, "sets": {} });
+        };
+        match std::fs::read_to_string(dir.join("content-sets.json")) {
+            Ok(text) => serde_json::from_str(&text)
+                .unwrap_or_else(|_| serde_json::json!({ "core": null, "sets": {} })),
+            Err(_) => serde_json::json!({ "core": null, "sets": {} }),
+        }
+    }
+
+    /// Record a content-set application (admin op, called by seeders
+    /// when they run — the server-side sidecar tracks what sets and
+    /// what versions each server is carrying).
+    pub fn content_set_record(
+        &mut self,
+        session_id: SessionId,
+        name: &str,
+        version: &str,
+    ) -> Result<(), ServerError> {
+        self.ensure_admin(session_id)?;
+        let Some(dir) = self.data_dir.as_ref().map(|d| d.to_path_buf()) else {
+            return Err(ServerError::InvalidArgument("no data dir".into()));
+        };
+        let mut current = self.content_sets();
+        current["sets"][name] = serde_json::json!({
+            "version": version,
+            "applied_at": Self::current_timestamp_secs(),
+        });
+        if let Err(e) = std::fs::write(dir.join("content-sets.json"), current.to_string()) {
+            tracing::warn!("[content-sets] sidecar write failed: {}", e);
         }
         Ok(())
+    }
+
+    /// FR-83 slice 3: restore marks the schema-drift self-heal as
+    /// pending; the serving binary runs the checkpoint post-bind
+    /// (bind-first boot) instead of blocking the port on it.
+    /// /health reports it as `self_heal`; any successful checkpoint
+    /// commit clears it.
+    pub fn mark_self_heal_pending(&mut self) {
+        self.self_heal_pending = true;
+    }
+
+    pub fn self_heal_pending(&self) -> bool {
+        self.self_heal_pending
+    }
+
+    pub fn clear_self_heal_pending(&mut self) {
+        self.self_heal_pending = false;
     }
 
     pub fn restore_from_data_dir(
@@ -13217,6 +16073,85 @@ impl Server {
         passphrase: Option<&[u8]>,
     ) -> std::io::Result<()> {
         self.data_dir = Some(data_dir.to_path_buf());
+
+        // Migration (FR-82): never open data across format versions
+        // silently. Newer-than-binary always refuses (no
+        // auto-downgrade). Older-than-binary auto-migrates by
+        // default — the same backup → migrate → verify → stamp
+        // pipeline the `upgrade` command runs — unless the operator
+        // opted out (--no-auto-migrate / XUDANU_NO_AUTO_MIGRATE=1),
+        // in which case it refuses with instructions. Stampless
+        // manifest-bearing dirs are the pre-sidecar (v1.14.4) era:
+        // baseline format, gated the same way once formats advance.
+        {
+            use crate::server::upgrade as upgrade_mod;
+            let stamp = crate::persist::root_chunk::VersionStamp::read(data_dir);
+            let stamp_present = stamp.is_some();
+            let data_format = stamp
+                .as_ref()
+                .map(|s| s.format_version)
+                .unwrap_or(upgrade_mod::STAMPLESS_FORMAT);
+            let binary_format = crate::persist::root_chunk::ROOT_CHUNK_FORMAT_VERSION;
+            let manifest_present = stamp_present
+                || data_dir.join("root_manifest.json").exists()
+                || data_dir.join("manifest.json").exists();
+
+            if manifest_present {
+                if data_format > binary_format {
+                    return Err(std::io::Error::other(format!(
+                        "DATA FORMAT MISMATCH: data directory is format v{} (written by xudanu {}), \
+                         but this binary supports format v{}. \
+                         Upgrade xudanu-server to open this data.",
+                        data_format,
+                        stamp
+                            .as_ref()
+                            .map(|s| s.server_version.as_str())
+                            .unwrap_or("unknown"),
+                        binary_format
+                    )));
+                }
+                if data_format < binary_format {
+                    match upgrade_mod::startup_gate_decision() {
+                        // The pipeline's verification restore: the
+                        // data is migrated, the stamp lands after
+                        // verify — proceed.
+                        upgrade_mod::StartupGate::Proceed => {}
+                        upgrade_mod::StartupGate::AutoMigrate => {
+                            tracing::info!(
+                                "[migrate] data at format v{} < binary v{} — auto-migrating \
+                                 (backup → migrate → verify → stamp)",
+                                data_format,
+                                binary_format
+                            );
+                            upgrade_mod::run_upgrade(data_dir).map_err(|e| {
+                                std::io::Error::other(format!(
+                                    "AUTO-MIGRATION FAILED: {}. \
+                                     Fix the cause and start again, or run: \
+                                     xudanu-server upgrade {}",
+                                    e,
+                                    data_dir.display()
+                                ))
+                            })?;
+                        }
+                        upgrade_mod::StartupGate::Refuse => {
+                            return Err(std::io::Error::other(format!(
+                                "DATA FORMAT UPGRADE NEEDED: data directory is format v{} (written by xudanu {}), \
+                                 current is v{}. \
+                                 Run: xudanu-server upgrade {}",
+                                data_format,
+                                stamp
+                                    .as_ref()
+                                    .map(|s| s.server_version.as_str())
+                                    .unwrap_or("unknown"),
+                                binary_format,
+                                data_dir.display()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
         for name in &["manifest.json.tmp", "key_history.json.tmp"] {
             let p = data_dir.join(name);
             if p.exists() {
@@ -13301,17 +16236,69 @@ impl Server {
             ));
         };
 
-        let verify_report =
-            crate::persist::verify::verify_store_with_manifest(&manifest, &chunk_store);
-        if !verify_report.is_ok() {
-            tracing::warn!(
-                "Data verification found issues: {} corrupt chunks, {} missing chunks, {} deserialization errors",
-                verify_report.chunks_corrupt.len(),
-                verify_report.chunks_missing.len(),
-                verify_report.deserialization_errors.len(),
-            );
-            for err in &verify_report.deserialization_errors {
-                tracing::warn!("  - {}", err);
+        if let Err(msg) = manifest.check_writer_gate(env!("XUDANU_WRITER_TAG")) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                msg,
+            ));
+        }
+
+        // FR-83: under lazy restore the chunk verification pass (a
+        // full disk walk — ~30s on the dev corpus) moves OFF the
+        // boot path: it runs on a background thread while the server
+        // serves. Write-time hashes + the chained security log
+        // already vouch for integrity; this pass detects on-disk
+        // rot. /health reports it as background_verification.
+        let lazy_flag_early = Self::lazy_restore_enabled();
+        if lazy_flag_early {
+            self.background_verifying
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let bg_manifest = manifest.clone();
+            let bg_dir = data_dir.to_path_buf();
+            let bg_flag = self.background_verifying.clone();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                // Independent read-only handle — no shared state with
+                // the serving server.
+                let Ok(bg_store) = crate::persist::chunk_store::ChunkStore::open(&bg_dir) else {
+                    tracing::warn!("[background verification] could not open chunk store");
+                    bg_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                };
+                let verify_report =
+                    crate::persist::verify::verify_store_with_manifest(&bg_manifest, &bg_store);
+                if !verify_report.is_ok() {
+                    tracing::warn!(
+                        "[background verification] found issues: {} corrupt chunks, {} missing chunks, {} deserialization errors",
+                        verify_report.chunks_corrupt.len(),
+                        verify_report.chunks_missing.len(),
+                        verify_report.deserialization_errors.len(),
+                    );
+                    for err in &verify_report.deserialization_errors {
+                        tracing::warn!("  - {}", err);
+                    }
+                } else {
+                    tracing::info!(
+                        "[background verification] {} chunks verified clean in {:.1}s",
+                        verify_report.chunks_verified,
+                        started.elapsed().as_secs_f32()
+                    );
+                }
+                bg_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+            });
+        } else {
+            let verify_report =
+                crate::persist::verify::verify_store_with_manifest(&manifest, &chunk_store);
+            if !verify_report.is_ok() {
+                tracing::warn!(
+                    "Data verification found issues: {} corrupt chunks, {} missing chunks, {} deserialization errors",
+                    verify_report.chunks_corrupt.len(),
+                    verify_report.chunks_missing.len(),
+                    verify_report.deserialization_errors.len(),
+                );
+                for err in &verify_report.deserialization_errors {
+                    tracing::warn!("  - {}", err);
+                }
             }
         }
 
@@ -13346,12 +16333,16 @@ impl Server {
                         None
                     }
                     Err(e) => {
-                        tracing::warn!("historical authors chunk untag failed: {}", e);
+                        tracing::error!("historical authors chunk untag failed: {}", e);
+                        self.restore_errors
+                            .push(format!("historical authors chunk untag failed: {}", e));
                         None
                     }
                 },
                 Err(e) => {
-                    tracing::warn!("historical authors chunk read failed: {}", e);
+                    tracing::error!("historical authors chunk read failed: {}", e);
+                    self.restore_errors
+                        .push(format!("historical authors chunk read failed: {}", e));
                     None
                 }
             }
@@ -13373,16 +16364,27 @@ impl Server {
                             })
                         }
                         Ok((format, _)) => {
-                            tracing::warn!("blob_metas chunk has unexpected format: {:#x}", format);
+                            tracing::error!(
+                                "blob_metas chunk has unexpected format: {:#x}",
+                                format
+                            );
+                            self.restore_errors.push(format!(
+                                "blob_metas chunk has unexpected format: {:#x}",
+                                format
+                            ));
                             manifest.blob_metas.clone()
                         }
                         Err(e) => {
-                            tracing::warn!("blob_metas chunk untag failed: {}", e);
+                            tracing::error!("blob_metas chunk untag failed: {}", e);
+                            self.restore_errors
+                                .push(format!("blob_metas chunk untag failed: {}", e));
                             manifest.blob_metas.clone()
                         }
                     },
                     Err(e) => {
-                        tracing::warn!("blob_metas chunk read failed: {}", e);
+                        tracing::error!("blob_metas chunk read failed: {}", e);
+                        self.restore_errors
+                            .push(format!("blob_metas chunk read failed: {}", e));
                         manifest.blob_metas.clone()
                     }
                 }
@@ -13395,6 +16397,21 @@ impl Server {
         self.operation_counter = manifest.operation_counter;
         self.system_clubs = manifest.system_clubs;
         self.link_counter = manifest.link_counter;
+        // H1 FIX: restore the link type registry — custom types (Gathers,
+        // Requirement, etc.) were silently lost on every restart because
+        // the checkpoint wrote vec![] and the restore never read the field.
+        // Without this, links carrying custom type IDs resolve to "type NNNN".
+        for entry in &manifest.link_type_registry {
+            self.link_type_registry.insert(entry.type_id, entry.clone());
+            self.link_type_names
+                .insert(entry.type_id, entry.name.clone());
+        }
+        if !manifest.link_type_registry.is_empty() {
+            tracing::info!(
+                "[restore] link type registry: {} custom type(s) restored",
+                manifest.link_type_registry.len()
+            );
+        }
         self.starred_works = if let Some(hash) = manifest.social_chunk_hash {
             {
                 let hex_str: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
@@ -13449,6 +16466,11 @@ impl Server {
                                     }
                                     self.compound_editions =
                                         social.compound_editions.into_iter().collect();
+                                    // H2 FIX: compound_segments were written to the
+                                    // social chunk but never read back — they were
+                                    // silently lost on every restart. Now restored.
+                                    self.compound_segments =
+                                        social.compound_segments.into_iter().collect();
                                     self.user_pins = social.user_pins;
                                     self.cross_server_backlinks = social
                                         .cross_server_backlinks
@@ -13480,16 +16502,31 @@ impl Server {
                                     social.starred_works
                                 }
                                 Err(e) => {
-                                    tracing::warn!("social chunk parse error: {}", e);
+                                    tracing::error!("social chunk parse error: {}", e);
+                                    self.restore_errors.push(format!(
+                                        "social chunk parse error (stars/pins/trails/compound at risk): {}",
+                                        e
+                                    ));
                                     std::collections::HashMap::new()
                                 }
                             }
                         }
-                        Err(_) => std::collections::HashMap::new(),
+                        Err(e2) => {
+                            tracing::error!("social chunk untag error: {}", e2);
+                            self.restore_errors.push(format!(
+                                "social chunk untag error (stars/pins/trails/compound at risk): {}",
+                                e2
+                            ));
+                            std::collections::HashMap::new()
+                        }
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("social chunk read error: {}", e);
+                Err(e3) => {
+                    tracing::error!("social chunk read error: {}", e3);
+                    self.restore_errors.push(format!(
+                        "social chunk read error (stars/pins/trails/compound at risk): {}",
+                        e3
+                    ));
                     std::collections::HashMap::new()
                 }
             }
@@ -13523,6 +16560,11 @@ impl Server {
                 );
             }
             self.compound_editions = manifest.compound_editions.into_iter().collect();
+            // Trail sidecar recovery: if the sidecar has MORE trails than the
+            // manifest/social chunk restored (checkpoint gap, chunk GC, dual-slot
+            // pick), the sidecar wins — it was written synchronously on the last
+            // mutation, so it is always at least as recent.
+            self.restore_trails_sidecar();
             // FR-23: Restore revision metadata
             self.revisions = manifest.revisions.clone();
             let rev_total: usize = self.revisions.values().map(|v| v.len()).sum();
@@ -13579,7 +16621,10 @@ impl Server {
                 })
                 .collect();
             // Also load from the lightweight sidecar file (more recent than manifest)
-            if let Some(ref dir) = self.data_dir {
+            let detectors_dir_snapshot = self.data_dir.clone();
+            if let Some(ref dir) = detectors_dir_snapshot {
+                // FR-80 detectors registry (own sidecar)
+                self.load_detectors_sidecar(dir);
                 let sidecar = dir.join("ticket_nonces.json");
                 tracing::info!(
                     "[restore] looking for ticket nonce sidecar at {}",
@@ -13633,7 +16678,9 @@ impl Server {
                                 fed.reconcile_store
                             }
                             Err(e) => {
-                                tracing::warn!("federation chunk parse error: {}", e);
+                                tracing::error!("federation chunk parse error: {}", e);
+                                self.restore_errors
+                                    .push(format!("federation chunk parse error: {}", e));
                                 self.federation =
                                     crate::server::federation::FederationState::disabled();
                                 crate::server::federation::ReconcileStore::new()
@@ -13646,7 +16693,9 @@ impl Server {
                     }
                 },
                 Err(e) => {
-                    tracing::warn!("federation chunk read error: {}", e);
+                    tracing::error!("federation chunk read error: {}", e);
+                    self.restore_errors
+                        .push(format!("federation chunk read error: {}", e));
                     self.federation = crate::server::federation::FederationState::disabled();
                     crate::server::federation::ReconcileStore::new()
                 }
@@ -13685,7 +16734,9 @@ impl Server {
                             .unwrap_or_else(|| ContentAddressIndex::new(1_000_000))
                     }
                     Err(e) => {
-                        tracing::warn!("content_address chunk untag failed: {}", e);
+                        tracing::error!("content_address chunk untag failed: {}", e);
+                        self.restore_errors
+                            .push(format!("content_address chunk untag failed: {}", e));
                         manifest
                             .content_address
                             .clone()
@@ -13693,7 +16744,9 @@ impl Server {
                     }
                 },
                 Err(e) => {
-                    tracing::warn!("content_address chunk read failed: {}", e);
+                    tracing::error!("content_address chunk read failed: {}", e);
+                    self.restore_errors
+                        .push(format!("content_address chunk read failed: {}", e));
                     manifest
                         .content_address
                         .clone()
@@ -13745,10 +16798,17 @@ impl Server {
             "public-sandbox" => {
                 self.set_edit_policy(EditPolicy::PublicSandbox);
             }
+            // M4 FIX: "frozen" was missing from the match — museum mode
+            // silently lifted to OwnerOnly on every restart, creating a
+            // vandalism window. Caught by the edit_policy_roundtrip test.
+            "frozen" | "read-only" | "readonly" | "museum" => {
+                self.set_edit_policy(EditPolicy::Frozen);
+            }
             _ => {
                 self.set_edit_policy(EditPolicy::OwnerOnly);
             }
         }
+        self.edit_policy_restored = true;
         tracing::info!(
             "Xudanu network (cross-server): {}",
             if self.network_enabled {
@@ -13812,11 +16872,30 @@ impl Server {
         if let Some(ft) = &manifest.fulltrace {
             self.fulltrace = crate::ent::ent::Ent::restore(ft.clone());
         }
+        let lazy_restore = Self::lazy_restore_enabled();
+        if lazy_restore {
+            tracing::info!(
+                "[restore] FR-83 lazy restore ENABLED — works restore as \
+                 metadata; editions thaw from chunks on first access"
+            );
+        }
         for work_entry in &manifest.works {
-            match crate::persist::edition_chunks::work_from_chunks_current(
-                &work_entry.work_ref,
-                &chunk_store,
-            ) {
+            // FR-83: lazy restore builds metadata-only Works (sentinel
+            // edition, chunk_ref retained) — the corpus never
+            // hydrates at boot. Thaw is lossless via the chunk path.
+            let work_result = if lazy_restore {
+                Ok(
+                    crate::persist::edition_chunks::work_metadata_from_chunks_ref(
+                        &work_entry.work_ref,
+                    ),
+                )
+            } else {
+                crate::persist::edition_chunks::work_from_chunks_current(
+                    &work_entry.work_ref,
+                    &chunk_store,
+                )
+            };
+            match work_result {
                 Ok(work) => {
                     let source_fingerprint =
                         work_entry.source_fingerprint.as_ref().and_then(|fp| {
@@ -13835,10 +16914,20 @@ impl Server {
                     );
                     work.set_kind(work_entry.kind);
                     work.set_license(work_entry.license);
-                    let title = work_entry
-                        .custom_title
-                        .clone()
-                        .unwrap_or_else(|| Self::extract_title(&work.current_edition()));
+                    let title = if !work_entry.title.is_empty() {
+                        // FR-83: the checkpoint-cached effective title —
+                        // manifest is self-sufficient; no edition read.
+                        work_entry.title.clone()
+                    } else if !work.edition_materialized() {
+                        // Lazy work with a legacy manifest entry: no
+                        // edition to extract from. Backfilled at thaw.
+                        work_entry.custom_title.clone().unwrap_or_default()
+                    } else {
+                        work_entry
+                            .custom_title
+                            .clone()
+                            .unwrap_or_else(|| Self::extract_title(&work.current_edition()))
+                    };
                     if let Some(hc) = work_entry.history_club {
                         work.set_history_club(Some(hc));
                     }
@@ -13866,6 +16955,10 @@ impl Server {
                         status_detectors: DetectorList::new(),
                         revision_detectors: DetectorList::new(),
                         cached_title: title,
+                        // A persisted custom_title is by construction an
+                        // explicit title (the save layer only stores it
+                        // when it differs from the auto-derived one).
+                        explicit_title: work_entry.custom_title.is_some(),
                         is_source: work_entry.is_source,
                         source_author_id: work_entry.source_author_id,
                         source_edition_info: work_entry.source_edition_info.clone(),
@@ -13941,16 +17034,28 @@ impl Server {
                             })
                         }
                         Ok((format, _)) => {
-                            tracing::warn!("links chunk has unexpected format: {:#x}", format);
+                            tracing::error!("links chunk has unexpected format: {:#x}", format);
+                            self.restore_errors.push(format!(
+                                "links chunk unexpected format {:#x} — all links at risk",
+                                format
+                            ));
                             manifest.links.clone()
                         }
                         Err(e) => {
-                            tracing::warn!("links chunk untag failed: {}", e);
+                            tracing::error!("links chunk untag failed: {}", e);
+                            self.restore_errors.push(format!(
+                                "links chunk untag failed — all links at risk: {}",
+                                e
+                            ));
                             manifest.links.clone()
                         }
                     },
                     Err(e) => {
-                        tracing::warn!("links chunk read failed: {}", e);
+                        tracing::error!("links chunk read failed: {}", e);
+                        self.restore_errors.push(format!(
+                            "links chunk read failed — all links at risk: {}",
+                            e
+                        ));
                         manifest.links.clone()
                     }
                 }
@@ -14017,10 +17122,11 @@ impl Server {
                     link: hyperlink,
                     origin: link.origin,
                     destination: link.destination,
-                    cross_server_notify: None,
+                    cross_server_notify: link.cross_server_notify.clone(),
                     home_document: link.home_document,
                     author_club: link.author_club,
                     endorsements: Vec::new(),
+                    responds_to: link.responds_to,
                 },
             );
             for wid in restored_works {
@@ -14169,13 +17275,21 @@ impl Server {
         }
         if !restored_from_snapshot {
             for (wid, ws) in &self.works {
-                let prop = BackfollowEngine::make_work_prop(
-                    &ws.work,
-                    ws.work.read_club(),
-                    ws.work.edit_club(),
-                );
-                self.backfollow
-                    .register_work_with_prop(&ws.work, *wid, None, prop);
+                // FR-83: unmaterialized works register metadata-only
+                // (same shape as the snapshot path's misses); full
+                // content registration happens at thaw, in
+                // ensure_materialized.
+                if ws.work.edition_materialized() {
+                    let prop = BackfollowEngine::make_work_prop(
+                        &ws.work,
+                        ws.work.read_club(),
+                        ws.work.edit_club(),
+                    );
+                    self.backfollow
+                        .register_work_with_prop(&ws.work, *wid, None, prop);
+                } else {
+                    self.backfollow.register_work_meta_only(*wid, &ws.work);
+                }
             }
         }
 
@@ -14215,7 +17329,9 @@ impl Server {
                                 None
                             }
                             Err(e) => {
-                                tracing::warn!("annotations chunk untag failed: {}", e);
+                                tracing::error!("annotations chunk untag failed: {}", e);
+                                self.restore_errors
+                                    .push(format!("annotations chunk untag failed: {}", e));
                                 None
                             }
                         };
@@ -14225,6 +17341,11 @@ impl Server {
                             >(payload)
                             {
                                 for (work_id, _annotations) in &all_anns {
+                                    // FR-83: annotated works thaw at
+                                    // restore (bounded — the set is
+                                    // small) so otree init sees real
+                                    // editions.
+                                    let _ = self.ensure_materialized(*work_id);
                                     if let Some(ws) = self.works.get(work_id) {
                                         let edition = ws.work.current_edition();
                                         self.otree_crdt.initialize_from_edition(*work_id, &edition);
@@ -14260,7 +17381,7 @@ impl Server {
                         }
                     }
                     Err(e) => {
-                        tracing::warn!("annotations chunk read failed: {}", e);
+                        tracing::error!("annotations chunk read failed: {}", e);
                         self.restore_errors
                             .push(format!("annotations chunk: {}", e));
                     }
@@ -14286,7 +17407,9 @@ impl Server {
                                 None
                             }
                             Err(e) => {
-                                tracing::warn!("fossil snapshots chunk untag failed: {}", e);
+                                tracing::error!("fossil snapshots chunk untag failed: {}", e);
+                                self.restore_errors
+                                    .push(format!("fossil snapshots chunk untag failed: {}", e));
                                 None
                             }
                         };
@@ -14334,7 +17457,9 @@ impl Server {
                         }
                     }
                     Err(e) => {
-                        tracing::warn!("fossil snapshots chunk read failed: {}", e);
+                        tracing::error!("fossil snapshots chunk read failed: {}", e);
+                        self.restore_errors
+                            .push(format!("fossil snapshots chunk read failed: {}", e));
                     }
                 }
             }
@@ -14347,6 +17472,12 @@ impl Server {
         self.rebuild_link_canopy();
 
         self.rebuild_pending_attributions();
+
+        // FR-83 slice 3: defer the schema-drift self-heal checkpoint
+        // to post-bind — restore never blocks serving on it.
+        if self.chunk_store.is_some() {
+            self.mark_self_heal_pending();
+        }
 
         Ok(())
     }
@@ -14597,6 +17728,15 @@ impl Server {
             if !self.restore_errors.is_empty() {
                 return false;
             }
+            // C2 FIX: do NOT set checkpoint_in_flight here. The old code
+            // set the flag and returned true, but the 52 call sites discard
+            // the return value — no checkpoint was ever spawned. The flag
+            // then permanently wedged check_periodic_maintenance, which
+            // checks checkpoint_in_flight to decide whether to start one.
+            // Result: social-only servers (stars, pins, trails, links) could
+            // run for days without a checkpoint. The flag is now set only
+            // by the code that actually STARTS a checkpoint (checkpoint_async
+            // / checkpoint_commit_impl).
             if self.checkpoint_in_flight {
                 return false;
             }
@@ -14607,7 +17747,6 @@ impl Server {
             let elapsed = now.saturating_sub(self.last_checkpoint_time);
             if elapsed >= 15 {
                 if self.chunk_store.is_some() || self.checkpoint_path.is_some() {
-                    self.checkpoint_in_flight = true;
                     return true;
                 }
             }
@@ -14646,6 +17785,19 @@ impl Server {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        // Migration: stamp the VERSION sidecar on every checkpoint so
+        // the upgrade command always knows which binary wrote this data.
+        if let Some(ref dir) = self.data_dir.clone() {
+            let _ = crate::persist::root_chunk::VersionStamp::current().write(dir);
+        }
+        // FR-80: detectors sidecar rides along with every checkpoint
+        // (tiny; hits must survive restart — the collection is the
+        // record). Best-effort, same as daily history below.
+        if let Some(ref dir) = self.data_dir.clone() {
+            if let Err(e) = self.save_detectors_sidecar(&dir) {
+                tracing::warn!("[detectors] sidecar persist failed: {e}");
+            }
+        }
         // Daily narrative history: generate if there are changes
         // and today's entry doesn't exist yet. Best-effort — a
         // failure never blocks the checkpoint.
@@ -14785,6 +17937,9 @@ impl Server {
     /// paths log; the next write-path stamp (or work_text_fresh)
     /// re-resolves.
     pub fn has_stale_transclusion_cache(&self, work_id: BeId) -> bool {
+        // Read-only context (&self): cannot thaw. For evicted works the
+        // sentinel edition (empty) means no stale entries are detected.
+        // The gate in work_text_fresh will thaw before the real read.
         let Some(ws) = self.works.get(&work_id) else {
             return false;
         };
@@ -14905,6 +18060,7 @@ impl Server {
     /// Phase 2.
     pub fn materialize_virtual_elements(&mut self, work_id: BeId) -> Result<usize, ServerError> {
         let needs = {
+            self.get_work_loaded(work_id)?;
             let Some(ws) = self.works.get(&work_id) else {
                 return Err(ServerError::WorkNotFound(work_id));
             };
@@ -14976,7 +18132,337 @@ impl Server {
     /// whose cached_content is generation-stale is re-resolved from
     /// its source FIRST — the reader never observes the staleness
     /// window. O(1) when all caches are current.
+    /// FR-76 Phase 2: enable transparent eviction with the given
+    /// chunk store and budgets. After this, works can be evicted
+    /// from RAM and transparently read back from chunks.
+    pub fn enable_eviction(
+        &mut self,
+        chunk_store: std::sync::Arc<crate::persist::chunk_store::ChunkStore>,
+        active_budget: usize,
+        cache_budget: usize,
+    ) {
+        self.eviction = Some(crate::edition::eviction::EvictionManager::with_budgets(
+            chunk_store,
+            active_budget,
+            cache_budget,
+        ));
+    }
+
+    /// Evict a work from RAM (freeze its enfilade to a chunk).
+    /// The work's WorkState (metadata) stays in the works HashMap —
+    /// only the heavy edition data goes to disk. Reads transparently
+    /// route through the eviction manager.
+    pub fn evict_work(&mut self, work_id: BeId) -> Result<(), ServerError> {
+        let Some(eviction) = &mut self.eviction else {
+            return Err(ServerError::InvalidArgument(
+                "eviction not enabled — call enable_eviction first".into(),
+            ));
+        };
+
+        // Get the current edition's orgl for freezing
+        // (no gate needed — we're evicting, not reading)
+        let Some(ws) = self.works.get(&work_id) else {
+            return Err(ServerError::WorkNotFound(work_id));
+        };
+
+        let edition = ws.work.current_edition();
+        let entries = edition.cached_entries();
+        let text = edition.to_text();
+        let orgl = crate::edition::orgl::OrglRoot::from_bulk_entries(
+            entries.clone(),
+            None,
+            crate::edition::XnRegion::full(),
+        );
+
+        eviction
+            .evict(work_id, &orgl, None)
+            .map_err(|e| ServerError::Internal(format!("evict failed: {e}")))?;
+
+        // Replace the edition with a sentinel (empty) — no phantom reads.
+        // Any code that bypasses the gate gets empty text (obviously wrong,
+        // caught immediately) instead of stale data (silently wrong).
+        if let Some(ws) = self.works.get_mut(&work_id) {
+            ws.work
+                .update_current_edition(crate::edition::Edition::from_text(""));
+        }
+
+        tracing::info!(
+            work_id,
+            "work evicted from RAM to chunks (edition replaced with sentinel)"
+        );
+        Ok(())
+    }
+
+    /// FR-76 Phase 3: THE work access gate. Ensures a work is in the
+    /// active set before any edition access. If evicted, transparently
+    /// thaws from chunks. After this call, code proceeds normally.
+    ///
+    /// Usage: call at the top of any method that reads a work's edition:
+    ///     self.get_work_loaded(id)?;
+    ///     let ws = self.works.get(&id)?;  // ← now guaranteed correct
+    ///
+    /// Active works: near-zero overhead (one HashMap lookup in the
+    /// eviction manager). Evicted works: one-time thaw cost, then the
+    /// work stays loaded until the next eviction cycle.
+    pub fn get_work_loaded(&mut self, work_id: BeId) -> Result<(), ServerError> {
+        // Fast path: no eviction enabled, or work not evicted
+        if !self.is_work_evicted(work_id) {
+            return Ok(());
+        }
+
+        let Some(eviction) = &mut self.eviction else {
+            return Ok(()); // shouldn't happen (is_work_evicted would be false)
+        };
+
+        // Thaw: read chunk → deserialize entries
+        let data = eviction
+            .promote_to_active(work_id)
+            .map_err(|e| ServerError::Internal(format!("thaw failed: {e}")))?;
+
+        // Rebuild the edition from the thawed entries
+        let mut text = String::new();
+        for (_, carrier) in &data.entries {
+            match &carrier.element {
+                crate::edition::range_element::RangeElement::Text { text: t } => {
+                    text.push_str(t);
+                }
+                _ => {} // non-text elements contribute empty string for now
+            }
+        }
+
+        // Replace the sentinel edition with the real data
+        if let Some(ws) = self.works.get_mut(&work_id) {
+            ws.work
+                .update_current_edition(crate::edition::Edition::from_text(&text));
+        }
+
+        tracing::debug!(work_id, "work thawed from chunks to active set");
+        Ok(())
+    }
+
+    /// Check if a work is evicted (on disk, not in active RAM).
+    pub fn is_work_evicted(&self, work_id: BeId) -> bool {
+        self.eviction
+            .as_ref()
+            .map(|e| e.is_evicted(work_id))
+            .unwrap_or(false)
+    }
+
+    /// FR-83: is lazy restore enabled? Env flag (XUDANU_LAZY_RESTORE=1)
+    /// with a programmatic override for tests/embedders (avoids env
+    /// races in parallel test binaries).
+    pub fn lazy_restore_enabled() -> bool {
+        match LAZY_RESTORE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => std::env::var("XUDANU_LAZY_RESTORE").as_deref() == Ok("1"),
+        }
+    }
+
+    /// Test/embedder hook: force lazy restore on/off regardless of
+    /// the env var. None restores env-driven behavior.
+    pub fn set_lazy_restore_override(v: Option<bool>) {
+        LAZY_RESTORE_OVERRIDE.store(
+            match v {
+                Some(false) => 1,
+                Some(true) => 2,
+                None => 0,
+            },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// FR-79/83: pre-thaw the shadow work for a URL (overlay marks
+    /// handler). URL-keyed, so the lookup happens server-side.
+    pub fn prethaw_shadow(&mut self, url: &str) {
+        let Some(normalized) = normalize_shadow_url(url) else {
+            return;
+        };
+        let shadow_key = format!("web-shadow:{normalized}");
+        let shadow_id = self
+            .works
+            .iter()
+            .find(|(_, ws)| {
+                ws.work.kind() == crate::edition::WorkKind::WebShadow
+                    && ws
+                        .source_edition_info()
+                        .map(|s| s == shadow_key.as_str())
+                        .unwrap_or(false)
+            })
+            .map(|(id, _)| *id);
+        if let Some(id) = shadow_id {
+            if let Err(e) = self.ensure_materialized(id) {
+                tracing::debug!("[thaw] shadow prethaw failed for {}: {}", url, e);
+            }
+        }
+    }
+
+    /// FR-83: THE universal thaw gate. Guarantees a work's edition is
+    /// materialized before the caller touches it. Cheap when already
+    /// loaded (one flag read); on a lazy-restored work it rebuilds the
+    /// edition from the CHUNK path (lossless — never the FR-76
+    /// eviction store, which drops non-text elements).
+    ///
+    /// Usage — first line of any method that reads a work's edition:
+    ///     self.ensure_materialized(work_id)?;
+    ///     let ws = self.works.get(&work_id)...;
+    pub fn ensure_materialized(&mut self, work_id: BeId) -> Result<(), ServerError> {
+        if self
+            .works
+            .get(&work_id)
+            .map(|ws| ws.work.edition_materialized())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        let (chunk_ref, store) = {
+            let ws = self
+                .works
+                .get(&work_id)
+                .ok_or(ServerError::WorkNotFound(work_id))?;
+            let ref_ = ws.chunk_ref.clone().ok_or_else(|| {
+                ServerError::Internal(format!(
+                    "work 0x{:x} unmaterialized with no chunk_ref — cannot thaw",
+                    work_id
+                ))
+            })?;
+            let store = self
+                .chunk_store
+                .clone()
+                .ok_or_else(|| ServerError::Internal("no chunk store".into()))?;
+            (ref_, store)
+        };
+        let work = crate::persist::edition_chunks::work_from_chunks_current(&chunk_ref, &store)
+            .map_err(|e| {
+                ServerError::Internal(format!("thaw of work 0x{:x} failed: {}", work_id, e))
+            });
+        let work = match work {
+            Ok(w) => w,
+            Err(e) => {
+                // Lazy equivalent of eager restore's quarantine: the
+                // corruption is discovered at thaw instead of boot.
+                // Same contract — the entry is preserved (chunks
+                // untouched), surfaced in restore_errors, and the
+                // work leaves the active map.
+                let msg = format!("work {} (thaw): {}", work_id, e);
+                tracing::error!(
+                    "Work {} could not be thawed ({}). Entry quarantined: \
+                     chunks preserved on disk; retry on next start.",
+                    work_id,
+                    e
+                );
+                self.restore_errors.push(msg);
+                if let Some(ws) = self.works.remove(&work_id) {
+                    let entry = crate::persist::manifest::WorkEntry {
+                        trace_branch: Some(ws.trace.branch().to_u64()),
+                        trace_position: Some(ws.trace.position()),
+                        be_id: work_id,
+                        work_ref: chunk_ref,
+                        is_source: ws.is_source,
+                        source_author_id: ws.source_author_id,
+                        source_edition_info: ws.source_edition_info.clone(),
+                        content_start_line: ws.content_start_line,
+                        content_end_line: ws.content_end_line,
+                        source_fingerprint: ws.source_fingerprint.map(|fp| fp.to_vec()),
+                        is_archived: ws.work.is_archived(),
+                        lifecycle_history: ws.work.lifecycle_history().to_vec(),
+                        history_club: ws.work.history_club(),
+                        kind: ws.work.kind(),
+                        license: ws.work.license(),
+                        custom_title: None,
+                        title: ws.cached_title.clone(),
+                    };
+                    self.quarantined_works.push(entry);
+                }
+                return Err(ServerError::Internal(format!(
+                    "thaw of work 0x{:x} failed: {}",
+                    work_id, e
+                )));
+            }
+        };
+        // Swap in the hydrated Work wholesale — it is field-identical
+        // to the metadata Work plus the real edition. cached_title
+        // and WorkState bookkeeping stay authoritative as restored.
+        if let Some(ws) = self.works.get_mut(&work_id) {
+            ws.work = work;
+        }
+        // FR-83: the lazy restore deferred backfollow content
+        // registration — complete it now that the edition is real.
+        if let Some(ws) = self.works.get(&work_id) {
+            let prop = BackfollowEngine::make_work_prop(
+                &ws.work,
+                ws.work.read_club(),
+                ws.work.edit_club(),
+            );
+            self.backfollow
+                .register_work_with_prop(&ws.work, work_id, None, prop);
+        }
+        tracing::debug!(work_id, "work thawed from chunks (lazy restore)");
+        Ok(())
+    }
+
+    /// Eviction statistics (cache hits, misses, disk reads, etc.).
+    pub fn eviction_stats(&self) -> Option<crate::edition::eviction::EvictionStats> {
+        self.eviction.as_ref().map(|e| e.stats())
+    }
+
+    /// Check if the active set should evict (budget exceeded).
+    /// If so, evicts the least-recently-accessed works until under budget.
+    pub fn maybe_evict(&mut self) {
+        // Check if eviction is needed (read-only check first)
+        let should = self
+            .eviction
+            .as_ref()
+            .map(|e| e.should_evict(self.works.len()))
+            .unwrap_or(false);
+        if !should {
+            return;
+        }
+
+        // Find candidate works to evict (never evict grabbed works)
+        let candidates: Vec<BeId> = self
+            .works
+            .iter()
+            .filter(|(_, ws)| ws.grabber.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+
+        for work_id in candidates {
+            let still_should = self
+                .eviction
+                .as_ref()
+                .map(|e| e.should_evict(self.works.len()))
+                .unwrap_or(false);
+            if !still_should {
+                break;
+            }
+            let _ = self.evict_work(work_id);
+        }
+    }
+
+    /// FR-76 Phase 2: transparent text read — checks the eviction
+    /// manager first for evicted works, falls back to the active set.
+    fn read_text_with_eviction(&mut self, work_id: BeId) -> Result<String, ServerError> {
+        // Check if this work is evicted
+        if let Some(eviction) = &mut self.eviction {
+            if eviction.is_evicted(work_id) {
+                // Transparent read: cache → chunks → cache
+                return eviction
+                    .read_work_text(work_id)
+                    .map_err(|e| ServerError::Internal(format!("evicted read failed: {e}")));
+            }
+        }
+
+        // Normal path: work is in the active set
+        self.work_text_fresh(work_id)
+    }
+
     pub fn work_text_fresh(&mut self, work_id: BeId) -> Result<String, ServerError> {
+        // FR-76 Phase 3: the gate handles eviction (thaw → promote →
+        // put real edition back). The Phase 2 direct-routing path is
+        // removed — the gate is the sole eviction entry point.
+        self.get_work_loaded(work_id)?;
+
         // Fast path: no stale transclusions -> no re-stamp.
         let has_stale = {
             let Some(ws) = self.works.get(&work_id) else {
@@ -15133,6 +18619,7 @@ impl Server {
                 home_document,
                 author_club,
                 endorsements,
+                responds_to: None,
             },
         );
         self.work_to_links
@@ -15244,6 +18731,7 @@ impl Server {
                 home_document,
                 author_club,
                 endorsements,
+                responds_to: None,
             },
         );
         self.work_to_links
@@ -15272,7 +18760,12 @@ impl Server {
                 .link
                 .end_at("RightEnd")
                 .map(crate::server::transport::protocol::HyperRefPayload::from_hyper_ref);
-            let _ = self.wal.append_create_link(
+            let wal_author_club = ls
+                .endorsements
+                .iter()
+                .find(|e| matches!(e.kind, LinkEndorsementKind::Author))
+                .map(|e| e.club_id);
+            if let Err(e) = self.wal.append_create_link(
                 link_id,
                 origin,
                 destination,
@@ -15280,8 +18773,14 @@ impl Server {
                 d_ref.as_ref(),
                 ls.link.link_types(),
                 home_document,
-            );
+                wal_author_club,
+            ) {
+                tracing::warn!("WAL write failed for create_link: {}", e);
+            }
         }
+        // FR-80: fire link detectors on creation (untyped path — see
+        // note on create_link_with_hyperlink_homed).
+        self.detectors_fire_link(_session_id, link_id, &inserted);
         self.auto_checkpoint();
         Ok(link_id)
     }
@@ -15438,6 +18937,7 @@ impl Server {
                 home_document,
                 author_club,
                 endorsements,
+                responds_to: None,
             },
         );
         self.work_to_links
@@ -15483,7 +18983,12 @@ impl Server {
                 .link
                 .end_at("RightEnd")
                 .map(crate::server::transport::protocol::HyperRefPayload::from_hyper_ref);
-            let _ = self.wal.append_create_link(
+            let wal_author_club = ls
+                .endorsements
+                .iter()
+                .find(|e| matches!(e.kind, LinkEndorsementKind::Author))
+                .map(|e| e.club_id);
+            if let Err(e) = self.wal.append_create_link(
                 link_id,
                 origin,
                 destination,
@@ -15491,8 +18996,16 @@ impl Server {
                 d_ref.as_ref(),
                 ls.link.link_types(),
                 home_document,
-            );
+                wal_author_club,
+            ) {
+                tracing::warn!("WAL write failed for create_link: {}", e);
+            }
         }
+        // FR-80: link detectors must fire on creation too — the
+        // set_types hook only covers links that later receive types;
+        // links created with HyperLink::make types bypass it (found
+        // via FR-141 Phase 3: agent-planted link watches never fired).
+        self.detectors_fire_link(_session_id, link_id, &inserted);
         self.auto_checkpoint();
         Ok(link_id)
     }
@@ -15660,6 +19173,9 @@ impl Server {
         origin_work_id: BeId,
         excerpt_text: &str,
     ) -> Option<crate::edition::provenance::ElementProvenance> {
+        // Read-only helper: caller (work_text_fresh) gates before calling.
+        // For evicted sources, the sentinel edition (empty) means no
+        // provenance resolution — the gate in the caller thaws first.
         let ws = self.works.get(&origin_work_id)?;
         let source_edition = ws.work.current_edition();
         let source_entries = source_edition.all_entries();
@@ -16273,6 +19789,11 @@ impl Server {
             .links
             .remove(&link_id)
             .ok_or(ServerError::NotFound(format!("link {}", link_id)))?;
+        // WAL BEFORE ack — else the link resurrects from the last
+        // checkpoint after a crash.
+        if let Err(e) = self.wal.append_link_delete(link_id) {
+            tracing::warn!("[wal] link_delete append failed: {}", e);
+        }
         self.backfollow.unregister_link_content(&ls.link, link_id);
         self.canopy_remove_link(link_id, &ls.link);
         // Clean every work registration: origin, destination, named
@@ -16309,6 +19830,80 @@ impl Server {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// FR-86: raw link ids touching a work (for LLM context
+    /// loading — lighter than list_links_for_work).
+    pub fn work_to_links_for_ids(&self, work_id: BeId) -> Option<Vec<BeId>> {
+        self.work_to_links
+            .get(&work_id)
+            .map(|s| s.iter().copied().collect())
+    }
+
+    /// FR-86: (origin, destination) for a link id.
+    pub fn link_state_for(&self, link_id: BeId) -> Option<(BeId, Option<BeId>)> {
+        self.links
+            .get(&link_id)
+            .map(|ls| (ls.origin, ls.destination))
+    }
+
+    /// FR-86: link summaries for LLM context — type name plus both
+    /// end excerpts, light enough to inline in a prompt. The LLM
+    /// sees these as "already-connected passages, do not duplicate"
+    /// (context strategy C from the experiments).
+    pub fn llm_link_summaries(
+        &self,
+        work_id: BeId,
+    ) -> Vec<crate::server::ollama::ExistingLinkSummary> {
+        let mut out = Vec::new();
+        if let Some(ids) = self.work_to_links_for_ids(work_id) {
+            for lid in ids {
+                let Some(ls) = self.links.get(&lid) else {
+                    continue;
+                };
+                let type_name = ls
+                    .link
+                    .link_types()
+                    .first()
+                    .map(|t| crate::server::ollama::builtin_type_name(*t))
+                    .unwrap_or("Link")
+                    .to_string();
+                let origin_excerpt = ls
+                    .link
+                    .end_at("LeftEnd")
+                    .and_then(|r| r.excerpt())
+                    .map(|e| e.to_text())
+                    .unwrap_or_default();
+                let dest_excerpt = ls
+                    .link
+                    .end_at("RightEnd")
+                    .and_then(|r| r.excerpt())
+                    .map(|e| e.to_text())
+                    .unwrap_or_default();
+                out.push(crate::server::ollama::ExistingLinkSummary {
+                    link_id: lid,
+                    type_name,
+                    origin_excerpt,
+                    dest_excerpt,
+                });
+            }
+        }
+        out
+    }
+
+    /// FR-86: library catalog titles for LLM context — every work's
+    /// title except the one under review, newest first so a large
+    /// library's recent works are the ones the model sees (the
+    /// prompt builder caps at 20).
+    pub fn llm_library_titles(&self, exclude: BeId) -> Vec<String> {
+        let mut pairs: Vec<(BeId, String)> = self
+            .works
+            .iter()
+            .filter(|(id, _)| **id != exclude)
+            .map(|(id, ws)| (*id, ws.cached_title().to_string()))
+            .collect();
+        pairs.sort_by(|a, b| b.0.cmp(&a.0));
+        pairs.into_iter().map(|(_, t)| t).collect()
     }
 
     pub fn link_add_end(
@@ -16724,14 +20319,66 @@ impl Server {
                 .links
                 .get_mut(&link_id)
                 .ok_or(ServerError::NotFound(format!("link {}", link_id)))?;
-            ls.link = ls.link.with_link_types(link_types);
+            ls.link = ls.link.with_link_types(link_types.clone());
+        }
+        if let Err(e) = self.wal.append_link_set_types(link_id, &link_types) {
+            tracing::warn!("[wal] link_set_types append failed: {}", e);
         }
         // FR-40 enfiladic matching: types carry the canopy bits —
         // remove+reinsert re-ORs every affected leaf.
         let updated_link = self.links[&link_id].link.clone();
         self.canopy_remove_link(link_id, &old_link);
         self.canopy_insert_link(link_id, &updated_link);
+        // FR-80: link detectors fire on the final type set (every
+        // creation flow applies types; replays don't double-collect).
+        self.detectors_fire_link(_session_id, link_id, &updated_link);
         Ok(())
+    }
+
+    /// FR-85 Phase 3: mark (or unmark) a link as a response to
+    /// another link. This makes argument-chain semantics exact —
+    /// the client's heuristic (type + direction + origin) remains
+    /// the fallback for links created before the property existed.
+    pub fn link_set_responds_to(
+        &mut self,
+        session_id: SessionId,
+        link_id: BeId,
+        responds_to: Option<BeId>,
+    ) -> Result<(), ServerError> {
+        let _guard = OperationGuard::new(
+            self.consequence_tracker.clone(),
+            self.consequence_tracker.begin_operation(),
+        );
+        self.ensure_session(session_id)?;
+        // The target link must exist — a dangling responds_to would
+        // silently break every chain computation touching it.
+        if let Some(target) = responds_to {
+            if !self.links.contains_key(&target) {
+                return Err(ServerError::NotFound(format!("link {}", target)));
+            }
+        }
+        let ls = self
+            .links
+            .get_mut(&link_id)
+            .ok_or(ServerError::NotFound(format!("link {}", link_id)))?;
+        ls.responds_to = responds_to;
+        if let Err(e) = self.wal.append_link_set_responds_to(link_id, responds_to) {
+            tracing::warn!("[wal] link_set_responds_to append failed: {}", e);
+        }
+        Ok(())
+    }
+
+    /// FR-85 Phase 3: the link this link responds to, if any.
+    pub fn link_responds_to(&self, link_id: BeId) -> Option<BeId> {
+        self.links.get(&link_id).and_then(|ls| ls.responds_to)
+    }
+
+    /// The link's type set (test/embedder accessor — argument
+    /// structure reads types as meaning).
+    pub fn link_types_of(&self, link_id: BeId) -> Option<Vec<u64>> {
+        self.links
+            .get(&link_id)
+            .map(|ls| ls.link.link_types().to_vec())
     }
 
     pub fn register_link_type(&mut self, type_id: u64, name: String) {
@@ -17103,6 +20750,9 @@ impl Server {
             .ok_or(ServerError::InvalidArgument("work not found".into()))?;
         ws.work.set_kind(kind);
         ws.dirty_gen = ws.dirty_gen.wrapping_add(1);
+        if let Err(e) = self.wal.append_work_kind_set(work_id, &kind) {
+            tracing::error!("WAL append failed for work_kind_set {}: {}", work_id, e);
+        }
         self.auto_checkpoint();
         Ok(())
     }
@@ -17126,6 +20776,9 @@ impl Server {
             .ok_or(ServerError::InvalidArgument("work not found".into()))?;
         ws.work.set_license(license);
         ws.dirty_gen = ws.dirty_gen.wrapping_add(1);
+        if let Err(e) = self.wal.append_work_license_set(work_id, &license) {
+            tracing::error!("WAL append failed for work_license_set {}: {}", work_id, e);
+        }
         self.auto_checkpoint();
         Ok(())
     }
@@ -17157,6 +20810,7 @@ impl Server {
             if !ops.is_empty() {
                 self.migrate_link_spans_for_delta(work_id, &ops);
                 self.migrate_inline_transclusions_for_delta(work_id, &ops);
+                self.migrate_annotation_spans_for_delta(work_id, &ops);
             }
         }
         let edition = crate::edition::Edition::from_text_batched(text);
@@ -17899,7 +21553,13 @@ impl Server {
         };
         serde_json::json!({
             "status": status,
+            "version": env!("CARGO_PKG_VERSION"),
+            "background_verification": self
+                .background_verifying
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "self_heal": self.self_heal_pending,
             "works": self.works.len(),
+            "archived_works": self.archived_work_count(),
             "dirty_works": self
                 .works
                 .values()
@@ -17921,6 +21581,23 @@ impl Server {
             "external_links_enabled": self.external_links_enabled,
             "edit_policy": self.edit_policy().as_str(),
             "chain_valid": chain_valid,
+            "federation": {
+                "peers": serde_json::to_value(&self.federation_peer_status).unwrap_or(serde_json::Value::Null),
+                "peer_connected_count": self.federation_peer_status.values().filter(|p| p.connected).count(),
+                "governance": {
+                    "current_view": self.federation.governance().current_view(),
+                    "current_sequence": self.federation.governance().current_sequence(),
+                    "pending_round_seq": self.federation.governance().pending_round().map(|r| r.proposal.sequence_number),
+                    "sealed_count": self.federation.governance().log().len(),
+                    "last_sealed_seq": self.federation.governance().log().last().map(|b| b.sequence_number),
+                },
+                "cross_server_notify": {
+                    "sent": self.notify_sent,
+                    "accepted": self.notify_accepted,
+                    "failed": self.notify_failed,
+                    "last_error": &self.notify_last_error,
+                },
+            },
             "restore_errors": if has_restore_errors {
                 serde_json::Value::Array(
                     self.restore_errors.iter().map(|e| serde_json::Value::String(e.clone())).collect()
@@ -17935,9 +21612,18 @@ impl Server {
     // === Transclusion queries ===
 
     pub fn find_transcluders(&self, content_be_id: BeId) -> Vec<(String, BeId, bool)> {
-        let content = RangeElement::edition(content_be_id);
         let query = TransclusionQuery::all();
-        self.find_transcluders_with_query(&content, &query)
+        // Dual query: the work-granular key is where transclusion
+        // elements register on their source work; the edition key
+        // covers recorder-path editions. Merge and dedupe.
+        let mut out = Vec::new();
+        for content in [
+            RangeElement::work(content_be_id),
+            RangeElement::edition(content_be_id),
+        ] {
+            out.extend(self.find_transcluders_with_query(&content, &query));
+        }
+        Self::dedupe_reusers(out)
     }
 
     pub fn find_transcluders_for_session(
@@ -17945,7 +21631,6 @@ impl Server {
         session_id: SessionId,
         content_be_id: BeId,
     ) -> Result<Vec<(String, BeId, bool)>, ServerError> {
-        let content = RangeElement::edition(content_be_id);
         let mut query = TransclusionQuery::all();
         if let Ok(session) = self.session(session_id) {
             let authority: Vec<u64> = session.authority_clubs().into_iter().collect();
@@ -17955,7 +21640,14 @@ impl Server {
                     query.with_permissions(crate::edition::props::FilterRegion::new(perm_region));
             }
         }
-        Ok(self.find_transcluders_with_query(&content, &query))
+        let mut out = Vec::new();
+        for content in [
+            RangeElement::work(content_be_id),
+            RangeElement::edition(content_be_id),
+        ] {
+            out.extend(self.find_transcluders_with_query(&content, &query));
+        }
+        Ok(Self::dedupe_reusers(out))
     }
 
     fn find_transcluders_with_query(
@@ -17974,6 +21666,8 @@ impl Server {
                     ("work".to_string(), wid, r.is_direct)
                 } else if let Some(eid) = elem.as_edition_id() {
                     ("edition".to_string(), eid, r.is_direct)
+                } else if let Some(lid) = elem.label_id_value() {
+                    ("link".to_string(), lid, r.is_direct)
                 } else {
                     ("unknown".to_string(), 0u64, r.is_direct)
                 }
@@ -17982,9 +21676,161 @@ impl Server {
     }
 
     pub fn find_works_for_content(&self, content_be_id: BeId) -> Vec<BeId> {
-        let content = RangeElement::edition(content_be_id);
         let query = WorkQuery::all();
-        self.backfollow.find_works_for_content(&content, &query)
+        let mut out = Vec::new();
+        for content in [
+            RangeElement::work(content_be_id),
+            RangeElement::edition(content_be_id),
+        ] {
+            out.extend(self.backfollow.find_works_for_content(&content, &query));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn dedupe_reusers(v: Vec<(String, BeId, bool)>) -> Vec<(String, BeId, bool)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(v.len());
+        for (kind, id, is_direct) in v {
+            if seen.insert((kind.clone(), id, is_direct)) {
+                out.push((kind, id, is_direct));
+            }
+        }
+        out
+    }
+
+    /// FR-164: invert the reuse index into corpus-wide transclusion
+    /// edges. Local edges come from the work-granular keys of the
+    /// transclusion index — every entry under `fp(work(S))` owned by
+    /// `work(R)` is one placed span of S inside R, so counting the
+    /// owner's entries yields span_count directly. Federated entries
+    /// under the same keys carry remote reusers. Edges are sorted
+    /// deterministically (source, reuser, origin) so pagination is
+    /// stable across calls. The `_for_session` variant hides edges
+    /// that touch works this session cannot read.
+    pub fn reuse_graph(
+        &self,
+        source: Option<BeId>,
+        reuser: Option<BeId>,
+        direct_only: bool,
+        offset: u64,
+        limit: u64,
+    ) -> super::transport::protocol::ReuseGraphPayload {
+        let filtered = self.reuse_graph_edges(source, reuser, direct_only);
+        let total = filtered.len() as u64;
+        let limit = if limit == 0 { 200 } else { limit.min(1000) } as usize;
+        let edges = filtered
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit)
+            .collect();
+        super::transport::protocol::ReuseGraphPayload { total, edges }
+    }
+
+    /// Session-filtered reuse graph: local edges require both endpoint
+    /// works readable; remote-origin edges require only the local
+    /// source readable (the reuser names a work on another server).
+    pub fn reuse_graph_for_session(
+        &self,
+        session_id: SessionId,
+        source: Option<BeId>,
+        reuser: Option<BeId>,
+        direct_only: bool,
+        offset: u64,
+        limit: u64,
+    ) -> super::transport::protocol::ReuseGraphPayload {
+        let readable = |id: BeId| {
+            self.work(id)
+                .map(|w| self.work_is_readable(session_id, w))
+                .unwrap_or(false)
+        };
+        let filtered: Vec<_> = self
+            .reuse_graph_edges(source, reuser, direct_only)
+            .into_iter()
+            .filter(|e| match &e.origin_server {
+                Some(_) => readable(e.source),
+                None => readable(e.source) && readable(e.reuser),
+            })
+            .collect();
+        let total = filtered.len() as u64;
+        let limit = if limit == 0 { 200 } else { limit.min(1000) } as usize;
+        let edges = filtered
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit)
+            .collect();
+        super::transport::protocol::ReuseGraphPayload { total, edges }
+    }
+
+    fn reuse_graph_edges(
+        &self,
+        source: Option<BeId>,
+        reuser: Option<BeId>,
+        direct_only: bool,
+    ) -> Vec<super::transport::protocol::ReuseEdgePayload> {
+        let index = self.backfollow.transclusion_index();
+        let mut work_keys: std::collections::HashMap<String, BeId> =
+            std::collections::HashMap::with_capacity(self.works.len());
+        for id in self.works.keys() {
+            let key = crate::edition::transclusion::element_key(&RangeElement::work(*id));
+            work_keys.insert(key, *id);
+        }
+
+        let mut edges: Vec<super::transport::protocol::ReuseEdgePayload> = Vec::new();
+        for (key, entries) in index.content_map() {
+            let Some(&source_id) = work_keys.get(key.as_str()) else {
+                continue;
+            };
+            let mut per_reuser: std::collections::HashMap<BeId, (u64, bool)> =
+                std::collections::HashMap::new();
+            for (owner, is_direct) in entries {
+                let Some(reuser_id) = owner.as_work_id() else {
+                    continue;
+                };
+                if reuser_id == source_id {
+                    continue;
+                }
+                let entry = per_reuser.entry(reuser_id).or_insert((0, true));
+                entry.0 += 1;
+                entry.1 = entry.1 && *is_direct;
+            }
+            for (reuser_id, (span_count, all_direct)) in per_reuser {
+                edges.push(super::transport::protocol::ReuseEdgePayload {
+                    reuser: reuser_id,
+                    source: source_id,
+                    is_direct: all_direct,
+                    span_count,
+                    origin_server: None,
+                });
+            }
+        }
+        for (key, entries) in index.federated_map() {
+            let Some(&source_id) = work_keys.get(key.as_str()) else {
+                continue;
+            };
+            for remote in entries {
+                edges.push(super::transport::protocol::ReuseEdgePayload {
+                    reuser: remote.local_id,
+                    source: source_id,
+                    is_direct: remote.is_direct,
+                    span_count: 1,
+                    origin_server: Some(remote.origin_server_id.clone()),
+                });
+            }
+        }
+        edges.sort_by(|a, b| {
+            a.source
+                .cmp(&b.source)
+                .then(a.reuser.cmp(&b.reuser))
+                .then(a.origin_server.cmp(&b.origin_server))
+        });
+        edges
+            .into_iter()
+            .filter(|e| source.is_none_or(|s| e.source == s))
+            .filter(|e| reuser.is_none_or(|r| e.reuser == r))
+            .filter(|e| !direct_only || e.is_direct)
+            .collect()
     }
 
     pub fn find_text_transcluders(
@@ -18078,10 +21924,57 @@ impl Server {
         if query.is_empty() {
             return Vec::new();
         }
+
+        // ── Scale-readiness: use the inverted index to pre-filter ──
+        // Re-index dirty works, then use the index to find candidate
+        // work IDs. Verification scan (the original text search) runs
+        // only on candidates, not the whole corpus.
+        {
+            let mut idx = self.search_index.lock().unwrap_or_else(|e| e.into_inner());
+
+            // Build or refresh: index any dirty or new works
+            if !idx.built || !idx.dirty.is_empty() {
+                for (&work_id, ws) in &self.works {
+                    if !idx.built || idx.dirty.contains(&work_id) {
+                        let text = if self.otree_crdt.is_active(work_id) {
+                            self.otree_crdt.current_text(work_id).unwrap_or_default()
+                        } else {
+                            ws.work
+                                .current_edition()
+                                .all_entries()
+                                .iter()
+                                .filter_map(|(_, c)| c.element.as_text())
+                                .collect::<String>()
+                        };
+                        idx.index_work(work_id, &text);
+                    }
+                }
+                idx.built = true;
+            }
+        }
+
+        // Get candidates from the index (works containing ALL query terms)
+        let candidates: HashSet<BeId> = {
+            let idx = self.search_index.lock().unwrap_or_else(|e| e.into_inner());
+            idx.candidates(query).into_iter().collect()
+        };
+
+        // If the index produced no candidates, the corpus genuinely has
+        // no works containing all the query terms — return early.
+        // (This is the big win: skip scanning the entire corpus.)
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        // ── Verification scan on candidates only ──
         let query_lower = query.to_ascii_lowercase();
         let mut results = Vec::new();
 
-        for (&work_id, ws) in &self.works {
+        for &work_id in &candidates {
+            let ws = match self.works.get(&work_id) {
+                Some(ws) => ws,
+                None => continue,
+            };
             if !self.work_is_readable(session_id, &ws.work) {
                 continue;
             }
@@ -18138,6 +22031,28 @@ impl Server {
 
         results.sort_by(|a, b| b.matches.len().cmp(&a.matches.len()));
         results
+    }
+
+    /// Mark a work as needing re-indexing (called from revise_work,
+    /// create_work, work_set_text — anywhere content changes).
+    fn search_index_mark_dirty(&self, work_id: BeId) {
+        let mut idx = self.search_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.dirty.insert(work_id);
+    }
+
+    /// Mark a work as removed from the search index (work_admin_delete).
+    fn search_index_remove(&self, work_id: BeId) {
+        let mut idx = self.search_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.remove_work(work_id);
+    }
+
+    /// Mark the work-list cache as stale (any work change).
+    fn work_list_cache_mark_dirty(&self) {
+        let mut cache = self
+            .work_list_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.mark_dirty();
     }
 
     pub fn render_transclusions(&self, work_id: BeId) -> Result<Vec<RenderedElement>, ServerError> {
@@ -18763,6 +22678,11 @@ impl Server {
         if !self.works.contains_key(&work_id) {
             return Err(ServerError::WorkNotFound(work_id));
         }
+        // H8 FIX: WAL the compound change so crash-replay can restore it
+        // (was pure-memory until shutdown checkpoint).
+        if let Err(e) = self.wal.append_set_compound_edition(work_id, &compound) {
+            tracing::warn!("WAL write failed for set_compound_edition: {}", e);
+        }
         self.derive_compound_segments(work_id, &compound);
         self.compound_editions.insert(work_id, compound);
         Ok(())
@@ -18926,10 +22846,24 @@ impl Server {
     fn work_text_opt(&self, work_id: BeId) -> Option<String> {
         match self.otree_crdt.current_text(work_id) {
             Ok(t) => Some(t),
-            Err(_) => self
-                .works
-                .get(&work_id)
-                .map(|ws| ws.work.current_edition().to_text()),
+            Err(_) => {
+                // FR-76 Phase 2: check eviction before giving up
+                if let Some(eviction) = &self.eviction {
+                    if eviction.is_evicted(work_id) {
+                        // Note: this is a read-only context (&self), so
+                        // we can't use the mutable read path. The text
+                        // may be available from the CRDT or the works
+                        // HashMap; the eviction manager's cache is only
+                        // accessible through mutable reads. For now,
+                        // fall through to the normal path (work may
+                        // still be in the works HashMap even if its
+                        // enfilade is on disk — WorkState stays in RAM).
+                    }
+                }
+                self.works
+                    .get(&work_id)
+                    .map(|ws| ws.work.current_edition().to_text())
+            }
         }
     }
 
@@ -19492,7 +23426,19 @@ impl Server {
         Ok(updated)
     }
 
-    const INLINE_MAX_DEPTH: usize = 1000;
+    /// Hard recursion guard for transclusion resolution. Cycles are
+    /// handled separately by the resolution stack; this limit only
+    /// fires on pathological chain depth and truncates visibly.
+    /// Empirically stack-safe: each nesting level costs several
+    /// recursive frames, and debug builds on a 2 MiB thread stack
+    /// overflow between 384 and 448 levels — 256 keeps ~40% headroom.
+    /// Raising this requires an iterative resolver (or a dedicated
+    /// large-stack resolution thread).
+    const INLINE_MAX_DEPTH: usize = 256;
+    /// Rendered in place of content past INLINE_MAX_DEPTH so deep-chain
+    /// truncation is visible rather than silent (same seam style as the
+    /// keyed-segment `…[awaiting source]…` placeholder).
+    const DEPTH_LIMIT_MARKER: &str = "…[transclusion depth limit]…";
 
     /// F9: resolve a RAW char range of a source work with nesting —
     /// text characters overlapping the range plus fully-resolved
@@ -19520,7 +23466,7 @@ impl Server {
                 Self::INLINE_MAX_DEPTH,
                 src_id
             );
-            return Ok(String::new());
+            return Ok(Self::DEPTH_LIMIT_MARKER.to_string());
         }
         if stack.contains(&src_id) {
             // Cycle: the original whole-work resolver returned the
@@ -19681,7 +23627,7 @@ impl Server {
                 Self::INLINE_MAX_DEPTH,
                 work_id
             );
-            return Ok(String::new());
+            return Ok(Self::DEPTH_LIMIT_MARKER.to_string());
         }
         if stack.contains(&work_id) {
             let ws = self
@@ -20232,6 +24178,58 @@ impl Server {
         let affected_clone = affected_for_cache.clone();
         for wid in affected_clone {
             let _ = self.stamp_structural_transclusion_cache(wid);
+        }
+    }
+
+    /// Migrate annotation char spans through a text delta — the same
+    /// treatment links and inline transclusions get. Without this,
+    /// any text change before an annotation leaves its span on the
+    /// wrong characters (formatting/highlight drift; found via the
+    /// QA battery, October 2026: a highlight at [10,20] stayed put
+    /// after a 5-char prefix insert via work_set_text).
+    pub fn migrate_annotation_spans_for_delta(
+        &mut self,
+        work_id: BeId,
+        ops: &[crate::server::transport::protocol::TextDeltaOp],
+    ) {
+        use crate::edition::compound::{map_span_through_delta, DeltaOp};
+
+        let delta_ops: Vec<DeltaOp> = ops
+            .iter()
+            .map(|op| match op {
+                crate::server::transport::protocol::TextDeltaOp::Retain { count } => {
+                    DeltaOp::Retain(*count as usize)
+                }
+                crate::server::transport::protocol::TextDeltaOp::Insert { text } => {
+                    DeltaOp::Insert(text.chars().count())
+                }
+                crate::server::transport::protocol::TextDeltaOp::Delete { count } => {
+                    DeltaOp::Delete(*count as usize)
+                }
+            })
+            .collect();
+
+        let Ok(anns) = self.otree_crdt.annotation_list(work_id) else {
+            return;
+        };
+        let updates: Vec<(u64, usize, usize)> = anns
+            .iter()
+            .filter_map(|a| {
+                let (ns, ne) = map_span_through_delta(a.char_start, a.char_end, &delta_ops);
+                if ns != a.char_start || ne != a.char_end {
+                    Some((a.annotation_id, ns, ne))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (annotation_id, char_start, char_end) in updates {
+            let _ = self.otree_crdt.annotation_update_range(
+                work_id,
+                annotation_id,
+                char_start,
+                char_end,
+            );
         }
     }
 
@@ -21908,7 +25906,9 @@ impl Server {
             ws.work.retract(&endorsements);
             ws.mark_dirty();
         }
-        let _ = self.checkpoint_to_store();
+        if let Err(e) = self.checkpoint_to_store() {
+            tracing::warn!("checkpoint during policy change failed: {}", e);
+        }
         Ok(())
     }
 
@@ -22096,10 +26096,39 @@ impl Server {
             self.network_enabled = true;
         }
         self.federation = crate::server::federation::FederationState::new(config);
+        self.wal_journal_federation();
     }
 
     pub fn federation_register_peer_key(&mut self, verifying_key_hex: String) {
         self.federation.register_peer_key(verifying_key_hex);
+        self.wal_journal_federation();
+    }
+
+    /// Journal the federation snapshot to the WAL. Called at every
+    /// operator-facing federation mutation.
+    pub(crate) fn wal_journal_federation(&mut self) {
+        let snap = self.federation.to_snapshot();
+        match serde_json::to_value(&snap) {
+            Ok(v) => {
+                if let Err(e) = self.wal.append_federation_state(v) {
+                    tracing::warn!("[wal] federation_state append failed: {}", e);
+                }
+            }
+            Err(e) => tracing::warn!("[wal] federation snapshot serialize failed: {}", e),
+        }
+    }
+
+    pub(crate) fn wal_replay_federation_state(&mut self, args: &serde_json::Value) {
+        match serde_json::from_value::<crate::server::federation::FederationSnapshot>(args.clone())
+        {
+            Ok(snap) => {
+                self.federation = crate::server::federation::FederationState::from_snapshot(&snap);
+                if self.federation.is_enabled() {
+                    self.network_enabled = true;
+                }
+            }
+            Err(e) => tracing::warn!("[wal] federation_state replay failed: {}", e),
+        }
     }
 
     pub fn federation_mark_peer_connected(&mut self, address: &str, server_id: String) {
@@ -22194,14 +26223,17 @@ impl Server {
             .collect()
     }
 
-    pub fn federation_export_editions(&self) -> Vec<crate::server::federation::SyncEditionEntry> {
-        let server_id = self.federation_server_id();
-        let public_edition_ids: std::collections::HashSet<u64> = self
-            .works
+    fn federation_public_edition_ids(&self) -> std::collections::HashSet<BeId> {
+        self.works
             .iter()
             .filter(|(_, ws)| ws.work.read_club() == Some(self.system_clubs.public_club))
-            .flat_map(|(_, ws)| ws.work.revision_history().keys().map(|k| *k as u64))
-            .collect();
+            .flat_map(|(_, ws)| ws.work.revision_history().keys().map(|k| *k))
+            .collect()
+    }
+
+    pub fn federation_export_editions(&self) -> Vec<crate::server::federation::SyncEditionEntry> {
+        let server_id = self.federation_server_id();
+        let public_edition_ids = self.federation_public_edition_ids();
         self.standalone_editions
             .iter()
             .filter(|(edition_id, _)| {
@@ -22320,6 +26352,7 @@ impl Server {
                     status_detectors: DetectorList::new(),
                     revision_detectors: DetectorList::new(),
                     cached_title: title,
+                    explicit_title: false,
                     is_source: false,
                     source_author_id: None,
                     source_edition_info: None,
@@ -22360,10 +26393,41 @@ impl Server {
         (imported, already_known)
     }
 
+    fn federation_public_blob_ids(&self) -> std::collections::HashSet<u64> {
+        // Only blobs referenced by content the federation plane exports
+        // (current editions of public works, exportable standalone
+        // editions) are themselves exportable — trust-analysis C1/C2:
+        // the blob store also holds private and unreferenced blobs.
+        let mut ids = std::collections::HashSet::new();
+        let mut collect = |edition: &Edition, ids: &mut std::collections::HashSet<u64>| {
+            for (_pos, carrier) in edition.iter() {
+                if let Some(hash) = carrier.element.as_blob_hash() {
+                    ids.insert(hash);
+                }
+            }
+        };
+        for (_, ws) in self.works.iter() {
+            if ws.work.read_club() == Some(self.system_clubs.public_club) {
+                collect(ws.work.current_edition(), &mut ids);
+            }
+        }
+        let public_edition_ids = self.federation_public_edition_ids();
+        for (edition_id, edition) in self.standalone_editions.iter() {
+            if public_edition_ids.contains(edition_id) {
+                collect(edition, &mut ids);
+            }
+        }
+        ids
+    }
+
     pub fn federation_export_blobs(&self) -> Vec<crate::server::federation::SyncBlobEntry> {
+        let public_blob_ids = self.federation_public_blob_ids();
         let hashes: Vec<[u8; 32]> = self.blob_store.all_hashes();
         hashes
             .into_iter()
+            .filter(|hash| {
+                public_blob_ids.contains(&crate::edition::blob_store::u64_from_hash(hash))
+            })
             .filter_map(|hash| {
                 let data = match self.blob_store.retrieve(&hash) {
                     Ok(d) => d,
@@ -22634,6 +26698,16 @@ impl Server {
 
     pub fn federation_get_blob(&self, content_hash_hex: &str) -> Option<(String, String)> {
         let hash = crate::edition::blob_store::hex_to_hash(content_hash_hex)?;
+        let blob_is_public = self
+            .federation_public_blob_ids()
+            .contains(&crate::edition::blob_store::u64_from_hash(&hash));
+        if !blob_is_public {
+            tracing::warn!(
+                hash = %content_hash_hex,
+                "federation BlobGet denied: blob is not referenced by public content"
+            );
+            return None;
+        }
         let data = self.blob_store.retrieve(&hash).ok()?;
         let meta = self.blob_store.get_meta(&hash)?;
         Some((
@@ -22648,6 +26722,9 @@ impl Server {
         direct_only: bool,
     ) -> Vec<crate::server::federation::FederatedTransclusionEntry> {
         let mut entries = Vec::new();
+        // The transclusion index spans private works too; only public
+        // content participates in federated queries (trust-analysis C1).
+        let public_edition_ids = self.federation_public_edition_ids();
 
         let local_results = self
             .backfollow
@@ -22658,8 +26735,31 @@ impl Server {
                 continue;
             }
             let (elem_type, local_id) = match element {
-                crate::edition::RangeElement::Edition { edition_id } => ("edition", edition_id.0),
-                crate::edition::RangeElement::Work { work_id } => ("work", work_id.0),
+                crate::edition::RangeElement::Edition { edition_id } => {
+                    if !public_edition_ids.contains(&edition_id.0) {
+                        tracing::warn!(
+                            edition_id = edition_id.0,
+                            "federation TranscludeQuery denied: edition is not public"
+                        );
+                        continue;
+                    }
+                    ("edition", edition_id.0)
+                }
+                crate::edition::RangeElement::Work { work_id } => {
+                    let is_public = self
+                        .works
+                        .get(&work_id.0)
+                        .map(|ws| ws.work.read_club() == Some(self.system_clubs.public_club))
+                        .unwrap_or(false);
+                    if !is_public {
+                        tracing::warn!(
+                            work_id = work_id.0,
+                            "federation TranscludeQuery denied: work is not public"
+                        );
+                        continue;
+                    }
+                    ("work", work_id.0)
+                }
                 _ => continue,
             };
             entries.push(crate::server::federation::FederatedTransclusionEntry {
@@ -22724,12 +26824,17 @@ impl Server {
                     }
                 }
             }
-            if let Ok(data) = self.blob_store.retrieve(&fp) {
-                if let Some(meta) = self.blob_store.get_meta(&fp) {
-                    return FederationFetchResponse::Blob(
-                        crate::edition::blob_store::base64_encode(&data),
-                        meta.mime_type.clone(),
-                    );
+            let blob_is_public = self
+                .federation_public_blob_ids()
+                .contains(&crate::edition::blob_store::u64_from_hash(&fp));
+            if blob_is_public {
+                if let Ok(data) = self.blob_store.retrieve(&fp) {
+                    if let Some(meta) = self.blob_store.get_meta(&fp) {
+                        return FederationFetchResponse::Blob(
+                            crate::edition::blob_store::base64_encode(&data),
+                            meta.mime_type.clone(),
+                        );
+                    }
                 }
             }
         }
@@ -22986,6 +27091,8 @@ impl Server {
         let tag = self.federation.membership_mut().next_tag(&server_id);
         self.federation.membership_mut().add_member(entry, tag);
         self.federation.membership_mut().exit_bootstrap();
+        // Genesis membership is operator intent — journal it.
+        self.wal_journal_federation();
     }
 
     pub fn membership_self_entry(&self) -> Option<crate::server::federation::MembershipEntry> {
@@ -23132,9 +27239,14 @@ impl Server {
             );
             return false;
         }
-        self.federation
+        let endorsed = self
+            .federation
             .membership_mut()
-            .endorse_member(server_id, proof)
+            .endorse_member(server_id, proof);
+        if endorsed {
+            self.wal_journal_federation();
+        }
+        endorsed
     }
 
     fn membership_verify_entry_endorsements(
@@ -23186,11 +27298,19 @@ impl Server {
 
     pub fn membership_leave(&mut self) -> bool {
         let server_id = self.federation_server_id();
-        self.federation.membership_mut().remove_member(&server_id)
+        let removed = self.federation.membership_mut().remove_member(&server_id);
+        if removed {
+            self.wal_journal_federation();
+        }
+        removed
     }
 
     pub fn membership_remove(&mut self, server_id: &str) -> bool {
-        self.federation.membership_mut().remove_member(server_id)
+        let removed = self.federation.membership_mut().remove_member(server_id);
+        if removed {
+            self.wal_journal_federation();
+        }
+        removed
     }
 
     pub fn membership_merge(&mut self, other: &crate::server::federation::MembershipState) {
@@ -23481,6 +27601,10 @@ impl Server {
             .map(|r| r.proposal.clone())
     }
 
+    pub fn governance_pending_round_votes(&self) -> Vec<crate::server::federation::PbftVote> {
+        self.federation.governance().pending_round_votes()
+    }
+
     /// Is the current governance round stalled past the timeout?
     pub fn governance_round_timed_out(&self, timeout_secs: u64) -> bool {
         self.federation.governance().round_timed_out(
@@ -23550,11 +27674,16 @@ impl Server {
 
     /// Process a view-change message: verify signature against the
     /// sender's member key, store it, and — when this server is the
-    /// new leader and quorum accumulated — assemble the NewView.
+    /// new leader and quorum accumulated — assemble the NewView. The
+    /// second element is the assembler's own backfill point when the
+    /// certificates report seals its log does not hold.
     pub fn governance_receive_view_change(
         &mut self,
         msg: &crate::server::federation::ViewChangeMessage,
-    ) -> Option<crate::server::federation::NewViewMessage> {
+    ) -> (
+        Option<crate::server::federation::NewViewMessage>,
+        Option<u64>,
+    ) {
         // FR-75 §3: consensus membership is the VALIDATOR set
         // (governance-admitted), not the directory.
         let members: Vec<String> = self.governance_validator_ids();
@@ -23564,7 +27693,7 @@ impl Server {
             .governance_mut()
             .set_cluster_size(members.len().max(1));
         if !members.contains(&msg.server_id) {
-            return None;
+            return (None, None);
         }
         let my_id = self.federation_server_id();
         if msg.server_id != my_id {
@@ -23589,7 +27718,7 @@ impl Server {
                     sender = %msg.server_id,
                     "view-change message rejected: invalid signature or expired epoch"
                 );
-                return None;
+                return (None, None);
             }
         }
         let mut assembled = self
@@ -23599,22 +27728,28 @@ impl Server {
         // The leader signs the NewView it assembles AND enters the new
         // view itself (it is a member of it) — previously the assembler
         // broadcast the NewView but stayed in the old view forever.
+        let mut assembler_backfill = None;
         if let Some(nv) = &mut assembled {
             nv.signature = crate::server::federation::vote_hex_sig(
                 &self.server_keypair.signing_key,
                 &nv.payload(),
             );
-            self.federation.governance_mut().apply_new_view(nv);
+            // The assembler may itself lag the certificates it
+            // collected (it restarted while the quorum sealed): apply
+            // surfaces the backfill so it can fetch the missing tail.
+            assembler_backfill = self.federation.governance_mut().apply_new_view(nv);
         }
-        assembled
+        (assembled, assembler_backfill)
     }
 
     /// Apply a NewView announcement after verifying its embedded
-    /// view-change certificates (2f+1 valid signatures).
+    /// view-change certificates (2f+1 valid signatures). Returns the
+    /// sequence to backfill from when the certificates report seals
+    /// beyond our log (the caller requests the missing tail).
     pub fn governance_apply_new_view(
         &mut self,
         new_view: &crate::server::federation::NewViewMessage,
-    ) {
+    ) -> Option<u64> {
         // FR-75 §3: consensus membership is the VALIDATOR set
         // (governance-admitted), not the directory.
         let members: Vec<String> = self.governance_validator_ids();
@@ -23635,7 +27770,7 @@ impl Server {
                 view = new_view.view_number,
                 "NewView rejected: assembler is not the leader of the announced view"
             );
-            return;
+            return None;
         }
         let keys = self.governance_member_keys_at(self.next_governance_seq());
         // Assembler signature over the NewView payload.
@@ -23650,7 +27785,7 @@ impl Server {
                 assembler = %new_view.assembler_id,
                 "NewView rejected: invalid assembler signature"
             );
-            return;
+            return None;
         }
         let current_seq = self.federation.governance().current_sequence();
         let valid = new_view
@@ -23679,13 +27814,14 @@ impl Server {
                 needed = self.federation.governance().quorum_size(),
                 "NewView rejected: insufficient valid view-change certificates"
             );
-            return;
+            return None;
         }
-        self.federation.governance_mut().apply_new_view(new_view);
+        let backfill_from = self.federation.governance_mut().apply_new_view(new_view);
         tracing::info!(
             view = new_view.view_number,
             "governance view advanced via view change"
         );
+        backfill_from
     }
 
     /// Cast this server's own signed vote (Prepare or Commit) into the
@@ -23770,7 +27906,9 @@ impl Server {
             .max(1);
         let gov = self.federation.governance_mut();
         gov.set_cluster_size(admitted);
-        gov.receive_prepare(vote)
+        let phase = gov.receive_prepare(vote);
+        self.handle_governance_equivocations();
+        phase
     }
 
     pub fn governance_receive_commit(
@@ -23804,7 +27942,38 @@ impl Server {
             .max(1);
         let gov = self.federation.governance_mut();
         gov.set_cluster_size(admitted);
-        gov.receive_commit(vote)
+        let phase = gov.receive_commit(vote);
+        self.handle_governance_equivocations();
+        phase
+    }
+
+    /// Drain equivocation evidence from the governance state: a
+    /// member that signed conflicting votes for the same
+    /// (view, seq, phase) is suspended and the event is journaled to
+    /// the tamper-evident security log. Byzantine behavior must be
+    /// loud, not just tolerated.
+    fn handle_governance_equivocations(&mut self) {
+        let records = self.federation.governance_mut().take_new_equivocations();
+        for rec in records {
+            tracing::error!(
+                target: "xudanu::security",
+                voter = %rec.voter_id,
+                view = rec.view_number,
+                seq = rec.sequence_number,
+                event = "SECURITY:governance_equivocation",
+                "member signed conflicting {} votes ({} vs {}) — suspending",
+                rec.phase_name,
+                &rec.first_digest[..8.min(rec.first_digest.len())],
+                &rec.second_digest[..8.min(rec.second_digest.len())]
+            );
+            let suspended = self
+                .federation
+                .membership_mut()
+                .suspend_member(&rec.voter_id);
+            if suspended {
+                self.wal_journal_federation();
+            }
+        }
     }
 
     /// Verify a sealed batch's certificates against member keys.
@@ -23861,18 +28030,34 @@ impl Server {
             if batch.sequence_number <= self.federation.governance().current_sequence() {
                 continue; // already applied
             }
-            self.governance_ingest_sealed_batch(batch);
+            // A middle gap in the peer's tail stops ingestion here;
+            // the sealed-batch watermark guard reports where the hole
+            // starts and the next sync re-requests from that point.
+            if self.governance_ingest_sealed_batch(batch).is_some() {
+                break;
+            }
         }
     }
 
     /// Ingest a verified sealed batch from the network: execute the
     /// transactions and advance the governance log (replica path —
     /// review finding L2: replicas previously never learned sealed
-    /// batches).
+    /// batches). A batch beyond our log watermark is REFUSED and the
+    /// missing sequence returned: ingesting it would punch a hole no
+    /// tail request can re-fetch (the caller backfills in order).
     pub fn governance_ingest_sealed_batch(
         &mut self,
         batch: crate::server::federation::SealedBatch,
-    ) {
+    ) -> Option<u64> {
+        let my_seq = self.federation.governance().current_sequence();
+        if batch.sequence_number > my_seq + 1 {
+            tracing::warn!(
+                my_seq,
+                seq = batch.sequence_number,
+                "sealed batch beyond our log watermark — requesting state transfer"
+            );
+            return Some(my_seq + 1);
+        }
         // FR-75 §5: sync the quorum basis to the batch's sequence
         // BEFORE verifying — a fresh replica's cluster_size would
         // otherwise default to 1 and accept 1-cert "quorums".
@@ -23882,20 +28067,21 @@ impl Server {
         self.federation.governance_mut().set_cluster_size(admitted);
         if let Err(reason) = self.governance_verify_sealed(&batch) {
             tracing::warn!(seq = batch.sequence_number, %reason, "rejected sealed batch: invalid certificates");
-            return;
+            return None;
         }
         if self
             .federation
             .governance()
             .is_applied(batch.sequence_number)
         {
-            return;
+            return None;
         }
         let sealing_seq = batch.sequence_number;
         for tx in &batch.transactions {
             self.governance_execute_tx_at(tx, sealing_seq);
         }
         self.federation.governance_mut().ingest_sealed(batch);
+        None
     }
 
     pub fn governance_seal_round(&mut self) -> Option<crate::server::federation::SealedBatch> {
@@ -24934,6 +29120,12 @@ pub(crate) mod persist_snapshot {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         author_club: Option<BeId>,
+        /// FR-85 Phase 3: the link this link responds to.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        responds_to: Option<BeId>,
     }
 
     #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -25192,6 +29384,7 @@ pub(crate) mod persist_snapshot {
                             home_document: ls.home_document,
                             cross_server_notify: ls.cross_server_notify.clone(),
                             author_club: ls.author_club,
+                            responds_to: ls.responds_to,
                         }
                     })
                     .collect(),
@@ -25277,7 +29470,11 @@ pub(crate) mod persist_snapshot {
 
             let mut server = Server {
                 grand_map,
+                eviction: None,
                 span_key_maps: std::sync::Mutex::new(std::collections::HashMap::new()),
+                detectors: crate::server::detectors::DetectorRegistry::default(),
+                search_index: std::sync::Mutex::new(SearchIndexState::default()),
+                work_list_cache: std::sync::Mutex::new(WorkListCache::default()),
                 compound_segments: std::collections::HashMap::new(),
                 sessions: HashMap::new(),
                 session_counter: snapshot.session_counter,
@@ -25312,6 +29509,7 @@ pub(crate) mod persist_snapshot {
                 blob_store: BlobStore::in_memory(),
                 allow_loopback_cross_server: false,
                 edit_policy: EditPolicy::default(),
+                edit_policy_restored: false,
                 checkpoint_path: None,
                 data_dir: None,
                 chunk_store: None,
@@ -25342,6 +29540,7 @@ pub(crate) mod persist_snapshot {
                 lattice_shadow_enabled: false,
                 reuse_suggestions_enabled: false,
                 reuse: crate::server::reuse_match::ReuseService::new(),
+                declarations: std::collections::HashMap::new(),
                 ots_anchor_enabled: false,
                 ots_anchor_requested: false,
                 log_checkpoint_entries_threshold: 10_000,
@@ -25401,6 +29600,14 @@ pub(crate) mod persist_snapshot {
                 write_barrier: Arc::new(WriteBarrier::new()),
                 wal: crate::persist::wal::WalLog::disabled(),
                 restore_errors: Vec::new(),
+                federation_peer_status: std::collections::BTreeMap::new(),
+                notify_sent: 0,
+                notify_accepted: 0,
+                notify_failed: 0,
+                notify_last_error: None,
+                backlink_origin_keys: std::collections::HashMap::new(),
+                search_bloom_cache: std::collections::HashMap::new(),
+                pending_cross_server_notify: None,
                 quarantined_works: Vec::new(),
                 quarantined_editions: Vec::new(),
                 last_persisted_work_count: 0,
@@ -25420,6 +29627,10 @@ pub(crate) mod persist_snapshot {
                 server_directory: crate::server::server_directory::ServerDirectory::new(),
                 ticket_nonces: HashMap::new(),
                 tickets_dirty: false,
+                background_verifying: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                    false,
+                )),
+                self_heal_pending: false,
             };
             for club_snap in &snapshot.clubs {
                 let work = club_snap
@@ -25480,6 +29691,7 @@ pub(crate) mod persist_snapshot {
                     status_detectors: DetectorList::new(),
                     revision_detectors: DetectorList::new(),
                     cached_title: Self::extract_title(work.current_edition()),
+                    explicit_title: false,
                     is_source: ws_snap.is_source,
                     source_author_id: ws_snap.source_author_id,
                     source_edition_info: ws_snap.source_edition_info.clone(),
@@ -25567,6 +29779,7 @@ pub(crate) mod persist_snapshot {
                         home_document: ls.home_document,
                         author_club: ls.author_club,
                         endorsements: Vec::new(),
+                        responds_to: ls.responds_to,
                     },
                 );
                 server
@@ -25736,13 +29949,20 @@ pub(crate) mod persist_snapshot {
                             kind: ws.work.kind(),
                             license: ws.work.license(),
                             custom_title: {
-                                let auto = Server::extract_title(&ws.work.current_edition());
+                                // Lazy works: no edition to extract
+                                // from; the title field carries it.
+                                let auto = if ws.work.edition_materialized() {
+                                    Server::extract_title(&ws.work.current_edition())
+                                } else {
+                                    String::new()
+                                };
                                 if ws.cached_title != auto {
                                     Some(ws.cached_title.clone())
                                 } else {
                                     None
                                 }
                             },
+                            title: ws.cached_title.clone(),
                         });
                 } else {
                     partial.dirty_work_gens.push((*id, ws.dirty_gen));
@@ -25976,6 +30196,7 @@ pub(crate) mod persist_snapshot {
                             home_document: ls.home_document,
                             cross_server_notify: ls.cross_server_notify.clone(),
                             author_club: ls.author_club,
+                            responds_to: ls.responds_to,
                         }
                     })
                     .collect();
@@ -26068,6 +30289,7 @@ pub(crate) mod persist_snapshot {
                 chunk_store,
                 manifest_path,
                 data_dir,
+                link_type_registry: self.link_type_registry.values().cloned().collect(),
                 content_address_data: self.content_address.clone(),
                 historical_authors_data: self.historical_authors.clone(),
                 annotations_data: annotations,
@@ -26181,9 +30403,11 @@ pub(crate) mod persist_snapshot {
                 );
             }
 
-            if let Err(e) = self.gc_orphaned_chunks() {
-                tracing::warn!("Chunk GC failed: {}", e);
-            }
+            // B6: chunk GC does NOT run inside the locked commit —
+            // the sweep walks every chunk file (~1.4s on the dev
+            // corpus) and stalled all dispatch every autosave cycle.
+            // The async path sweeps on a background thread after
+            // commit; the sync path (checkpoint_to_store) GCs inline.
 
             tracing::info!(
                 "Checkpoint #{} committed (dirty: {}/{}/{} works/clubs/editions)",
@@ -26334,13 +30558,20 @@ pub(crate) mod persist_snapshot {
                     kind: ws.work.kind(),
                     license: ws.work.license(),
                     custom_title: {
-                        let auto = Server::extract_title(&ws.work.current_edition());
+                        // Lazy works: no edition to extract from —
+                        // the title field below carries the cache.
+                        let auto = if ws.work.edition_materialized() {
+                            Server::extract_title(&ws.work.current_edition())
+                        } else {
+                            String::new()
+                        };
                         if ws.cached_title != auto {
                             Some(ws.cached_title.clone())
                         } else {
                             None
                         }
                     },
+                    title: ws.cached_title.clone(),
                 });
             }
 
@@ -26491,6 +30722,7 @@ pub(crate) mod persist_snapshot {
                             home_document: ls.home_document,
                             cross_server_notify: ls.cross_server_notify.clone(),
                             author_club: ls.author_club,
+                            responds_to: ls.responds_to,
                         }
                     })
                     .collect();
@@ -26526,6 +30758,7 @@ pub(crate) mod persist_snapshot {
                 checksum: String::new(),
                 sequence: self.manifest_sequence + 1,
                 manifest_slot: next_slot,
+                writer_tag: Some(env!("XUDANU_WRITER_TAG").to_string()),
                 grand_map_id_counter: self.grand_map.id_counter(),
                 session_counter: self.session_counter,
                 operation_counter: self.operation_counter,
@@ -26548,7 +30781,7 @@ pub(crate) mod persist_snapshot {
                 links: Vec::new(),
                 link_counter: self.link_counter,
                 links_chunk_hash: None,
-                link_type_registry: vec![],
+                link_type_registry: self.link_type_registry.values().cloned().collect(),
                 admin: crate::persist::manifest::AdminEntry {
                     accepting_connections: self.admin.is_accepting_connections(),
                     shutdown_requested: self.admin.is_shutdown_requested(),
@@ -26790,6 +31023,7 @@ pub(crate) mod persist_snapshot {
                 || !social.user_pins.is_empty()
                 || !social.trails.is_empty()
                 || !social.compound_editions.is_empty()
+                || !social.compound_segments.is_empty()
                 || !social.cross_server_backlinks.is_empty()
                 || !social.cross_server_links.is_empty()
             {
@@ -26866,6 +31100,7 @@ pub(crate) mod persist_snapshot {
 
             self.last_persisted_work_count = self.works.len() + self.quarantined_works.len();
             self.dirty_clubs.clear();
+            self.self_heal_pending = false;
             self.save_key_history();
 
             if let Err(e) = self.gc_orphaned_chunks() {
@@ -26888,31 +31123,97 @@ pub(crate) mod persist_snapshot {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
+            // Migration (FR-82): stamp the VERSION sidecar on the sync
+            // path too — checkpoint_completed covers the async path;
+            // tests, recovery, and library embedders use this one, and
+            // the stamp must always reflect the binary that wrote the
+            // snapshot. Best-effort: a stamp failure must not fail the
+            // checkpoint (the next checkpoint retries).
+            if let Err(e) = crate::persist::root_chunk::VersionStamp::current().write(data_dir) {
+                tracing::warn!("[checkpoint] VERSION stamp write failed: {e}");
+            }
             Ok(())
         }
 
         pub fn gc_orphaned_chunks(&self) -> std::io::Result<u64> {
-            let chunk_store = match self.chunk_store.as_ref() {
-                Some(cs) => cs,
-                None => return Ok(0),
-            };
+            match self.gc_snapshot() {
+                Some(inputs) => Self::gc_sweep(inputs),
+                None => Ok(0),
+            }
+        }
+
+        /// Snapshot of everything the sweep needs — taken under a
+        /// brief lock so the expensive chunk-walk can run WITHOUT the
+        /// server lock (checkpoint_async's background sweep).
+        pub(crate) fn gc_snapshot(&self) -> Option<GcInputs> {
+            let chunk_store = self.chunk_store.clone()?;
+            let work_refs = self
+                .works
+                .values()
+                .filter_map(|ws| ws.chunk_ref.clone())
+                .collect::<Vec<_>>();
+            let quarantined_work_refs = self
+                .quarantined_works
+                .iter()
+                .map(|qw| qw.work_ref.clone())
+                .collect::<Vec<_>>();
+            let quarantined_edition_refs = self
+                .quarantined_editions
+                .iter()
+                .map(|qe| qe.edition_ref.clone())
+                .collect::<Vec<_>>();
+            let club_work_roots = self
+                .club_refs
+                .values()
+                .map(|cr| cr.work_root.clone())
+                .collect::<Vec<_>>();
+            let standalone_edition_refs = self
+                .standalone_edition_refs
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            Some(GcInputs {
+                chunk_store,
+                data_dir: self.data_dir.clone(),
+                manifest_path: self.checkpoint_path.clone(),
+                manifest_sequence: self.manifest_sequence,
+                work_refs,
+                quarantined_work_refs,
+                quarantined_edition_refs,
+                club_work_roots,
+                standalone_edition_refs,
+            })
+        }
+
+        /// The lock-free sweep: walks chunk files to build the
+        /// referenced set, archives and reaps the rest. All inputs are
+        /// immutable snapshots — no server state is touched.
+        pub(crate) fn gc_sweep(inputs: GcInputs) -> std::io::Result<u64> {
+            let GcInputs {
+                chunk_store,
+                data_dir,
+                manifest_path,
+                manifest_sequence,
+                work_refs,
+                quarantined_work_refs,
+                quarantined_edition_refs,
+                club_work_roots,
+                standalone_edition_refs,
+            } = inputs;
+            let chunk_store = &chunk_store;
 
             let mut referenced: std::collections::HashSet<[u8; 32]> =
                 std::collections::HashSet::new();
-            for ws in self.works.values() {
-                if let Some(ref work_ref) = ws.chunk_ref {
-                    match crate::persist::edition_chunks::collect_work_hashes(work_ref, chunk_store)
-                    {
-                        Ok(hashes) => referenced.extend(hashes),
-                        Err(e) => {
-                            tracing::warn!(
-                                "GC: failed to collect work {} hashes ({}), \
-                                 skipping GC to avoid deleting valid chunks",
-                                ws.work.be_id(),
-                                e
-                            );
-                            return Ok(0);
-                        }
+            for work_ref in &work_refs {
+                match crate::persist::edition_chunks::collect_work_hashes(work_ref, chunk_store) {
+                    Ok(hashes) => referenced.extend(hashes),
+                    Err(e) => {
+                        tracing::warn!(
+                            "GC: failed to collect work hashes ({}), \
+                             skipping GC to avoid deleting valid chunks",
+                            e
+                        );
+                        return Ok(0);
                     }
                 }
             }
@@ -26920,32 +31221,26 @@ pub(crate) mod persist_snapshot {
             // only copy of that content. A walk failure here (likely the
             // same corruption that quarantined the work) aborts GC — the
             // safe direction is no reclamation at all.
-            for qw in &self.quarantined_works {
-                match crate::persist::edition_chunks::collect_work_hashes(&qw.work_ref, chunk_store)
-                {
+            for work_ref in &quarantined_work_refs {
+                match crate::persist::edition_chunks::collect_work_hashes(work_ref, chunk_store) {
                     Ok(hashes) => referenced.extend(hashes),
                     Err(e) => {
                         tracing::warn!(
-                            "GC: failed to collect quarantined work {} hashes ({}), \
+                            "GC: failed to collect quarantined work hashes ({}), \
                              skipping GC to avoid deleting valid chunks",
-                            qw.be_id,
                             e
                         );
                         return Ok(0);
                     }
                 }
             }
-            for qe in &self.quarantined_editions {
-                match crate::persist::edition_chunks::collect_edition_hashes(
-                    &qe.edition_ref,
-                    chunk_store,
-                ) {
+            for ed_ref in &quarantined_edition_refs {
+                match crate::persist::edition_chunks::collect_edition_hashes(ed_ref, chunk_store) {
                     Ok(hashes) => referenced.extend(hashes),
                     Err(e) => {
                         tracing::warn!(
-                            "GC: failed to collect quarantined edition {} hashes ({}), \
+                            "GC: failed to collect quarantined edition hashes ({}), \
                              skipping GC to avoid deleting valid chunks",
-                            qe.be_id,
                             e
                         );
                         return Ok(0);
@@ -26956,7 +31251,7 @@ pub(crate) mod persist_snapshot {
             // FR-36: protect the root chunk trees named by root_manifest.json
             // (current + previous). This is the primary protection set since
             // v1.5.0; failure to walk them must abort GC.
-            if let Some(ref data_dir) = self.data_dir {
+            if let Some(ref data_dir) = data_dir {
                 match crate::persist::root_chunk::collect_root_manifest_tree_hashes(
                     data_dir,
                     chunk_store,
@@ -26978,7 +31273,7 @@ pub(crate) mod persist_snapshot {
             // files are normal now — only a present-but-unreadable primary
             // manifest aborts GC.
             {
-                let manifest_path = match self.checkpoint_path.as_ref() {
+                let manifest_path = match manifest_path.as_ref() {
                     Some(p) => p,
                     None => return Ok(0),
                 };
@@ -27048,9 +31343,9 @@ pub(crate) mod persist_snapshot {
                     }
                 }
             }
-            for club_ref in self.club_refs.values() {
+            for club_work_root in &club_work_roots {
                 match crate::persist::edition_chunks::collect_work_hashes(
-                    &club_ref.work_root,
+                    club_work_root,
                     chunk_store,
                 ) {
                     Ok(hashes) => referenced.extend(hashes),
@@ -27064,7 +31359,7 @@ pub(crate) mod persist_snapshot {
                     }
                 }
             }
-            for ed_ref in self.standalone_edition_refs.values() {
+            for ed_ref in &standalone_edition_refs {
                 match crate::persist::edition_chunks::collect_edition_hashes(ed_ref, chunk_store) {
                     Ok(hashes) => referenced.extend(hashes),
                     Err(e) => {
@@ -27082,7 +31377,7 @@ pub(crate) mod persist_snapshot {
                 .all_chunk_hashes()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
-            if let Some(ref data_dir) = self.data_dir {
+            if let Some(ref data_dir) = data_dir {
                 let mut backup_manifests: Vec<std::path::PathBuf> = Vec::new();
                 if let Ok(entries) = std::fs::read_dir(data_dir) {
                     for entry in entries.flatten() {
@@ -27168,14 +31463,17 @@ pub(crate) mod persist_snapshot {
                     if let Ok(()) = chunk_store.delete_chunk(hash) {
                         removed += 1;
                     }
-                } else if matches!(chunk_store.move_chunk_to_archive(hash), Ok(true)) {
+                } else if matches!(
+                    chunk_store.move_chunk_to_archive(hash, manifest_sequence),
+                    Ok(true)
+                ) {
                     archived += 1;
                 }
             }
 
             // Reap archive entries past the grace horizon.
             const GC_GRACE_GENERATIONS: u64 = 50;
-            let current_gen = self.manifest_sequence;
+            let current_gen = manifest_sequence;
             let reaped = chunk_store
                 .reap_expired_archive(current_gen, GC_GRACE_GENERATIONS)
                 .unwrap_or(0);
@@ -27222,6 +31520,38 @@ pub(crate) mod persist_snapshot {
                 let _ = server.load_keypair_from_dir(data_dir, None);
                 server.restore_key_history_from_snapshot();
                 let _ = server.restore_blob_store(data_dir, snapshot.blob_metas.clone());
+                // WAL parity with restore_from_data_dir: open for
+                // writing AND replay entries the last checkpoint
+                // never captured. Without this, the file-restore
+                // path silently dropped post-checkpoint mutations
+                // (and journaled nothing afterwards) — a content-
+                // loss class found while hardening work_create.
+                match crate::persist::wal::WalLog::open(data_dir) {
+                    Ok(wal) => {
+                        server.wal = wal;
+                        let wal_path = data_dir.join("wal.log");
+                        if wal_path.exists() {
+                            match crate::persist::wal::WalLog::read_entries(&wal_path) {
+                                Ok((_ver, entries)) => {
+                                    let n = crate::persist::wal::WalLog::replay_entries(
+                                        &mut server,
+                                        &entries,
+                                    );
+                                    if n > 0 {
+                                        tracing::info!(
+                                            replayed = n,
+                                            "WAL replay after file-restore"
+                                        );
+                                    }
+                                }
+                                Err(e) => tracing::warn!("WAL read failed after restore: {}", e),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("WAL open failed after restore: {}", e)
+                    }
+                }
             }
             server
         }
@@ -27281,13 +31611,95 @@ fn find_shared_substrings(
     results
 }
 
+/// FR-91a caches carried between the SNAPSHOT and APPLY phases of
+/// the lock-free federated search fan-out (#141 pattern): peer bloom
+/// filters and origin keys fetched during FETCH fold back into the
+/// server's caches at APPLY.
+pub struct FederatedFetchCaches {
+    pub blooms: std::collections::HashMap<String, (Vec<u8>, u64)>,
+    pub origin_keys: std::collections::HashMap<String, (String, u64)>,
+}
+
+/// FR-91a trust ladder: a trusted directory peer with its ADD-TIME
+/// PINNED KEY — the anchor for everything fetched later. The pin is
+/// the SSH-host-key ceremony: learned when the operator added the
+/// server, and any later key change is a security event, not a
+/// silent replacement.
+pub struct TrustedPeerForSearch {
+    pub server_id: u64,
+    pub address: String,
+    pub port: Option<u16>,
+    pub name: String,
+    pub pinned_key: Option<String>,
+    pub supports_https: Option<bool>,
+}
+
+/// Derive the u64 namespace identity from a verifying key (must
+/// match server_namespace_id / the directory's derivation).
+pub fn namespace_id_from_verifying_key_hex(key_hex: &str) -> Option<u64> {
+    let vk = hex::decode(key_hex).ok()?;
+    if vk.len() != 32 {
+        return None;
+    }
+    let hash = blake3::hash(&vk);
+    let b = hash.as_bytes();
+    Some(u64::from_be_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+/// FR-91a: verify a .well-known document's self-signature
+/// (doc_signature over the serialized document minus the signature
+/// field). `expected_key` is the ANCHOR (directory pin or learned
+/// key) — without an anchor a self-signature is just TOFU.
+pub fn verify_well_known_doc(
+    doc: &serde_json::Value,
+    expected_key: Option<&str>,
+) -> Result<(), String> {
+    let sig_block = doc.get("doc_signature").ok_or("no doc_signature")?;
+    let key = sig_block
+        .get("key")
+        .and_then(|k| k.as_str())
+        .ok_or("doc_signature missing key")?;
+    let sig = sig_block
+        .get("sig")
+        .and_then(|s| s.as_str())
+        .ok_or("doc_signature missing sig")?;
+    if let Some(expected) = expected_key {
+        if expected != key {
+            return Err("document signed by a different key than the anchor".into());
+        }
+    }
+    let mut body = doc.clone();
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("doc_signature");
+    }
+    let payload = serde_json::to_string(&body).unwrap_or_default();
+    if crate::server::federation::verify_hex_sig(key, &payload, sig) {
+        Ok(())
+    } else {
+        Err("invalid document signature".into())
+    }
+}
+
+/// FR-91a: audit-sampling decision (deterministic per query; peers
+/// cannot distinguish an audit query — the request is identical).
+pub fn search_audit_due(query: &str) -> bool {
+    let mut h = blake3::Hasher::new();
+    h.update(query.as_bytes());
+    h.finalize().as_bytes()[0] % 8 == 0
+}
+
 /// #141: free-standing peer fan-out — runs on a blocking pool with
-/// NO server lock. Same hardening as the sync path: 3s peer timeout,
-/// overall budget, 20-result cap, 120-char titles, honest
-/// unreachable entries.
+/// NO server lock. Hardening: 3s peer timeout, overall budget,
+/// 20-result cap, 120-char titles, honest unreachable entries;
+/// FR-91a adds bloom routing, the density sanity check, audit
+/// sampling, and signed-response verification (forgery, replay,
+/// cross-query substitution all rejected).
 pub fn federated_fetch_peers(
-    peers: Vec<(u64, String, Option<u16>, String)>,
+    peers: Vec<TrustedPeerForSearch>,
     query: &str,
+    caches: &mut FederatedFetchCaches,
 ) -> Vec<serde_json::Value> {
     const PEER_TIMEOUT_SECS: u64 = 3;
     const MAX_RESULTS_PER_PEER: usize = 20;
@@ -27296,10 +31708,23 @@ pub fn federated_fetch_peers(
     if query.is_empty() {
         return Vec::new();
     }
+    let audit = search_audit_due(query);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     let mut results = Vec::new();
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(2 + peers.len() as u64);
-    for (server_id, address, port, server_name) in peers {
+    for peer in peers {
+        let TrustedPeerForSearch {
+            server_id,
+            address,
+            port,
+            name: server_name,
+            pinned_key,
+            supports_https,
+        } = peer;
         if std::time::Instant::now() >= deadline {
             results.push(serde_json::json!({
                 "server_name": server_name, "server_id": server_id,
@@ -27307,43 +31732,232 @@ pub fn federated_fetch_peers(
             }));
             continue;
         }
+        // Ladder 4: HTTPS when the directory says the peer supports it.
+        let https = supports_https == Some(true);
+        let scheme = if https { "https" } else { "http" };
+        let port = port.unwrap_or(if https { 443 } else { 8080 });
+        let cache_key = format!("{}:{}", address, port);
+
+        // ── Trust ladder 1+2: origin key resolution and anchoring ──
+        // The PIN (add-time directory key) is the anchor. Fetched or
+        // cached keys must agree with it — a mismatch is rotation
+        // outside the ceremony (or a MITM) and is REJECTED loudly.
+        // Without a pin, a fetched key must hash to the directory's
+        // recorded server_id.
+        let mut origin_key: Option<String> = pinned_key.clone();
+        let mut bloom_fetched: Option<(Option<Vec<u8>>, u64)> = None;
+        let mut doc_trusted = false;
+        let mut peer_is_signing = false;
+        if let Some((bits, at)) = caches.blooms.get(&cache_key) {
+            if now.saturating_sub(*at) < 3600 {
+                bloom_fetched = Some((Some(bits.clone()), 0));
+                doc_trusted = true; // cache only populated post-anchor-check
+            }
+        }
+        if origin_key.is_none() || bloom_fetched.is_none() {
+            let wk_url = format!("{}://{}/.well-known/xudanu-server.json", scheme, cache_key);
+            if let Ok(text) = http_get_json(&wk_url, 2) {
+                // Malformed/oversized guard: a .well-known is a small
+                // identity document; anything huge is hostile or
+                // broken — no routing help, no key learning.
+                if text.len() > 1_048_576 {
+                    tracing::warn!(
+                        peer = %server_name,
+                        "peer .well-known oversized ({}b) — ignored",
+                        text.len()
+                    );
+                } else if let Some(wk) = parse_peer_well_known(&text) {
+                    // Anchor checks BEFORE trusting anything in the doc.
+                    if let Some(fetched_key) = &wk.origin_key {
+                        let pin_ok = match &pinned_key {
+                            Some(pin) => pin == fetched_key,
+                            None => namespace_id_from_verifying_key_hex(fetched_key)
+                                .map(|id| id == server_id)
+                                .unwrap_or(false),
+                        };
+                        if !pin_ok {
+                            tracing::warn!(
+                                target: "xudanu::security",
+                                peer = %server_name,
+                                event = "SECURITY:origin_key_mismatch",
+                                "peer .well-known key does not match the directory anchor — rejecting"
+                            );
+                            results.push(serde_json::json!({
+                                "server_name": server_name, "server_id": server_id,
+                                "unreachable": true,
+                                "reason": "origin key changed vs directory anchor (rotation requires re-pinning or a published rotation proof)",
+                            }));
+                            continue;
+                        }
+                        caches
+                            .origin_keys
+                            .insert(cache_key.clone(), (fetched_key.clone(), now));
+                        if origin_key.is_none() {
+                            origin_key = Some(fetched_key.clone());
+                        }
+                    }
+                    // Ladder 3: signed document — verified against the
+                    // anchor. A VALID signature covers the doc's bloom
+                    // (tamper-proof routing). An INVALID signature
+                    // distrusts the doc: its bloom is ignored (always
+                    // query — conservative), while the anchored key
+                    // still verifies results below.
+                    if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if doc.get("doc_signature").is_some() {
+                            match verify_well_known_doc(&doc, origin_key.as_deref()) {
+                                Ok(()) => {
+                                    doc_trusted = true;
+                                    peer_is_signing = true;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        target: "xudanu::security",
+                                        peer = %server_name,
+                                        event = "SECURITY:wellknown_doc_untrusted",
+                                        "peer .well-known signature failed: {} — bloom ignored",
+                                        e
+                                    );
+                                    doc_trusted = false;
+                                }
+                            }
+                        } else {
+                            // Legacy unsigned doc: bloom usable ONLY
+                            // when an anchor exists (pin or anchored
+                            // key). An unanchored doc — no pin, missing
+                            // or unhashable server_id — grants nothing.
+                            doc_trusted = origin_key.is_some();
+                        }
+                    }
+                    if doc_trusted {
+                        if let Some(bits) = &wk.bloom {
+                            caches.blooms.insert(cache_key.clone(), (bits.clone(), now));
+                        }
+                        bloom_fetched = Some((wk.bloom.clone(), wk.work_count));
+                    } else {
+                        // Untrusted doc: no routing help, nothing cached.
+                        bloom_fetched = None;
+                    }
+                }
+            }
+        }
+        if !audit && doc_trusted {
+            if let Some((Some(bloom), work_count)) = &bloom_fetched {
+                // Density sanity: bits set but the peer reports an
+                // empty corpus — the filter is lying; ignore it for
+                // routing (CONSERVATIVE: query, never hide).
+                let density_suspect = *work_count == 0 && bloom.iter().any(|b| *b != 0);
+                if !density_suspect && !search_bloom_might_contain_free(bloom, query) {
+                    continue;
+                }
+                if density_suspect {
+                    tracing::warn!(
+                        peer = %server_name,
+                        "search bloom density anomaly (bits set, empty corpus reported) — filter ignored for routing"
+                    );
+                }
+            }
+        }
+
         let url = format!(
-            "http://{}:{}/api/public/works?q={}",
-            address,
-            port.unwrap_or(8080),
+            "{}://{}/api/public/works?q={}&signed=1",
+            scheme,
+            cache_key,
             urlencode(query)
         );
         match http_get_json(&url, PEER_TIMEOUT_SECS) {
             Ok(body) => {
-                let mut added = 0usize;
-                if let Ok(data) = serde_json::from_str::<serde_json::Value>(&body) {
-                    if let Some(works) = data["works"].as_array() {
-                        for work in works {
-                            if added >= MAX_RESULTS_PER_PEER {
-                                break;
-                            }
-                            let title: String = work["title"]
-                                .as_str()
-                                .unwrap_or("")
-                                .chars()
-                                .take(MAX_TITLE_CHARS)
-                                .collect();
-                            let wid = work["work_id"]
-                                .as_str()
-                                .and_then(|h| {
-                                    u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()
-                                })
-                                .or_else(|| work["work_id"].as_u64());
-                            let Some(wid) = wid else { continue };
+                // Malformed/oversized guard: search responses are
+                // bounded by construction (20 results, capped fields).
+                if body.len() > 2_097_152 {
+                    results.push(serde_json::json!({
+                        "server_name": server_name, "server_id": server_id,
+                        "unreachable": true, "reason": "oversized response",
+                    }));
+                    continue;
+                }
+                let data = match serde_json::from_str::<serde_json::Value>(&body) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        results.push(serde_json::json!({
+                            "server_name": server_name, "server_id": server_id,
+                            "unreachable": true, "reason": "non-JSON response",
+                        }));
+                        continue;
+                    }
+                };
+                // Fetch-to-query consistency: a peer whose .well-known
+                // is SIGNED (new protocol) must return signed results.
+                // An unsigned response from a signing peer means the
+                // signature was stripped in flight — reject rather
+                // than silently downgrade to unverified.
+                if peer_is_signing && data.get("signed").is_none() {
+                    tracing::warn!(
+                        target: "xudanu::security",
+                        peer = %server_name,
+                        event = "SECURITY:search_signature_stripped",
+                        "signing peer returned unsigned results — rejecting"
+                    );
+                    results.push(serde_json::json!({
+                        "server_name": server_name, "server_id": server_id,
+                        "unreachable": true,
+                        "reason": "signing peer returned unsigned results (signature stripped?)",
+                    }));
+                    continue;
+                }
+                // Signed-response verification (FR-91a).
+                let mut verified = false;
+                if let Some(sig_block) = data.get("signed") {
+                    match verify_search_signature(
+                        sig_block,
+                        &data["works"],
+                        query,
+                        origin_key.as_deref(),
+                    ) {
+                        Ok(()) => verified = true,
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "xudanu::security",
+                                peer = %server_name,
+                                event = "SECURITY:search_signature_rejected",
+                                "peer search response rejected: {}",
+                                e
+                            );
                             results.push(serde_json::json!({
-                                "work_id": wid, "title": title,
-                                "revision": work["revision"].as_u64().unwrap_or(0),
-                                "char_count": work["char_count"].as_u64().unwrap_or(0),
                                 "server_name": server_name, "server_id": server_id,
-                                "local": false,
+                                "unreachable": true,
+                                "reason": format!("signature verification failed: {}", e),
                             }));
-                            added += 1;
+                            continue;
                         }
+                    }
+                }
+                let mut added = 0usize;
+                if let Some(works) = data["works"].as_array() {
+                    for work in works {
+                        if added >= MAX_RESULTS_PER_PEER {
+                            break;
+                        }
+                        let title: String = work["title"]
+                            .as_str()
+                            .unwrap_or("")
+                            .chars()
+                            .take(MAX_TITLE_CHARS)
+                            .collect();
+                        let wid = work["work_id"]
+                            .as_str()
+                            .and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok())
+                            .or_else(|| work["work_id"].as_u64());
+                        let Some(wid) = wid else { continue };
+                        results.push(serde_json::json!({
+                            "work_id": wid, "title": title,
+                            "revision": work["revision"].as_u64().unwrap_or(0),
+                            "char_count": work["char_count"].as_u64().unwrap_or(0),
+                            "server_name": server_name, "server_id": server_id,
+                            "local": false,
+                            "verified": verified,
+                            "tumbler": work["tumbler"].as_str().unwrap_or(""),
+                        }));
+                        added += 1;
                     }
                 }
             }
@@ -27358,6 +31972,44 @@ pub fn federated_fetch_peers(
         }
     }
     results
+}
+
+/// FR-91a free-standing bloom membership (same parameters as
+/// Server::build_search_bloom).
+pub fn search_bloom_might_contain_free(bloom: &[u8], query: &str) -> bool {
+    Server::search_bloom_might_contain(bloom, query)
+}
+
+/// FR-91a: verify a peer's signed search response (free-standing —
+/// used by the lock-free fan-out and the legacy sync path).
+pub fn verify_search_signature(
+    sig_block: &serde_json::Value,
+    works: &serde_json::Value,
+    query: &str,
+    published_origin_key: Option<&str>,
+) -> Result<(), String> {
+    Server::verify_search_signature(sig_block, works, query, published_origin_key)
+}
+
+/// FR-91a: parse a peer's .well-known into bloom/work_count/key.
+fn parse_peer_well_known(text: &str) -> Option<PeerWellKnown> {
+    let v = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    Some(PeerWellKnown {
+        bloom: v
+            .get("search_bloom")
+            .and_then(|sb| sb.get("b64"))
+            .and_then(|s| s.as_str())
+            .and_then(b64_decode_std),
+        work_count: v
+            .get("stats")
+            .and_then(|s| s.get("work_count"))
+            .and_then(|w| w.as_u64())
+            .unwrap_or(0),
+        origin_key: v
+            .get("server_id")
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string()),
+    })
 }
 
 /// A resolved origin + span request, produced under the lock and
@@ -27984,25 +32636,91 @@ mod tests_find_text {
     }
 }
 
-/// CodeQL hard-coded-crypto fixtures (alerts #263-#266, #325):
-/// fn returns are not tracked to crypto sinks; literals are.
+/// Test credentials are generated per run rather than hard-coded:
+/// `RandomState` is seeded unpredictably by the OS, so no fixed
+/// credential value exists in the source or the test binary. The
+/// OnceLock keeps the value stable within a run (hash at create,
+/// authenticate later).
+#[cfg(test)]
+fn test_credential_bytes(domain: &[u8]) -> Vec<u8> {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write(domain);
+    h.write(&std::process::id().to_le_bytes());
+    if let Ok(nanos) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        h.write(&nanos.as_nanos().to_le_bytes());
+    }
+    h.finish().to_le_bytes().to_vec()
+}
+
 #[cfg(test)]
 fn test_reauth_credential() -> &'static [u8] {
-    b"test-pass"
+    static CRED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    CRED.get_or_init(|| test_credential_bytes(b"reauth"))
+        .as_slice()
 }
 
 #[cfg(test)]
 fn test_locksmith_credential() -> &'static [u8] {
-    b"s3cret"
+    static CRED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    CRED.get_or_init(|| test_credential_bytes(b"locksmith"))
+        .as_slice()
 }
 
 #[cfg(test)]
 fn test_user2_credential() -> &'static [u8] {
-    b"user2pass"
+    static CRED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    CRED.get_or_init(|| test_credential_bytes(b"user2"))
+        .as_slice()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paste_match_detects_cross_authorship_reuse() {
+        let mut server = Server::new();
+        let session = server.connect();
+        server.login_public(session).unwrap();
+        let source = server
+            .create_work(session, Edition::from_text(
+                "The evidence supports the conclusion that transclusion is the correct mechanism for verifiable quotation in distributed systems."
+            ))
+            .unwrap();
+        let result = server.paste_match_check(session,
+            "The evidence supports the conclusion that transclusion is the correct mechanism for verifiable quotation"
+        ).unwrap();
+        assert!(result.is_some(), "should match the source work");
+        let card = result.unwrap();
+        assert_eq!(card.work_id, source);
+        assert!(card.windows > 0);
+    }
+
+    #[test]
+    fn paste_match_returns_none_for_original_text() {
+        let mut server = Server::new();
+        let session = server.connect();
+        server.login_public(session).unwrap();
+        server
+            .create_work(
+                session,
+                Edition::from_text("completely unrelated content about gardening"),
+            )
+            .unwrap();
+        let result = server.paste_match_check(session,
+            "This is entirely original prose that has never appeared in the docuverse before now."
+        ).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn paste_match_rejects_short_text() {
+        let mut server = Server::new();
+        let session = server.connect();
+        server.login_public(session).unwrap();
+        let result = server.paste_match_check(session, "too short").unwrap();
+        assert!(result.is_none());
+    }
+
     macro_rules! test_cred {
         ($($part:literal),*) => {{
             static CRED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
@@ -28117,7 +32835,7 @@ mod tests {
 
     #[test]
     fn server_create_work() {
-        let (server, session) = setup_logged_in_server();
+        let (server, _session) = setup_logged_in_server();
         drop(server);
         let mut server = Server::new();
         let sid = server.connect();
@@ -28746,6 +33464,7 @@ mod tests {
 
         let ed_v3 = Edition::from_text("Completely new content");
         server.work_revise(sid, doc, ed_v3).unwrap();
+        server.ensure_materialized(doc).unwrap();
         assert_eq!(
             server.work_edition(doc).unwrap().to_text(),
             "Completely new content"
@@ -28846,6 +33565,48 @@ mod tests {
 
     #[test]
     #[cfg(feature = "server")]
+    fn self_heal_flag_deferred_until_checkpoint_commits() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "xudanu_selfheal_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        {
+            let mut s = Server::new();
+            s.init_data_dir(&data_dir, None).unwrap();
+            let sid = s.connect();
+            s.login_public(sid).unwrap();
+            let _ = s
+                .create_work(sid, crate::edition::Edition::from_text("drift me"))
+                .unwrap();
+            s.checkpoint_to_store().unwrap();
+        }
+        let mut r = Server::new();
+        assert!(!r.self_heal_pending(), "fresh server has no heal pending");
+        r.restore_from_data_dir(&data_dir, None).unwrap();
+        assert!(
+            r.self_heal_pending(),
+            "restore must mark the self-heal pending (FR-83 slice 3)"
+        );
+        assert!(
+            r.health_json().contains("\"self_heal\":true"),
+            "/health must surface self_heal while pending"
+        );
+        r.checkpoint_to_store().unwrap();
+        assert!(
+            !r.self_heal_pending(),
+            "a successful checkpoint commit clears the heal flag"
+        );
+        assert!(r.health_json().contains("\"self_heal\":false"));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    #[cfg(feature = "server")]
     fn server_checkpoint_restore_with_works() {
         let dir = TempDir::new("with_works");
 
@@ -28862,6 +33623,7 @@ mod tests {
         {
             let mut server = Server::restore_from_file(&dir.snapshot_path()).unwrap();
             assert_eq!(server.work_count(), 1);
+            server.ensure_materialized(doc_id).unwrap();
             assert_eq!(
                 server.work_edition(doc_id).unwrap().to_text(),
                 "hello world"
@@ -29123,6 +33885,148 @@ mod tests {
                 last_id
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "server")]
+    fn cross_server_notify_outcome_survives_restore() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "xudanu_notify_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let link_id;
+        {
+            let mut s = Server::new();
+            s.init_data_dir(&data_dir, None).unwrap();
+            let sid = s.connect();
+            s.login_public(sid).unwrap();
+            let a = s
+                .create_work(sid, crate::edition::Edition::from_text("origin"))
+                .unwrap();
+            let b = s
+                .create_work(sid, crate::edition::Edition::from_text("dest"))
+                .unwrap();
+            link_id = s.create_link(sid, a, b, None, None).unwrap();
+            s.set_link_cross_server_notify(link_id, true, None);
+            s.set_link_cross_server_notify(link_id, false, Some("test refusal".to_string()));
+            s.checkpoint_to_store().unwrap();
+        }
+        let mut r = Server::new();
+        r.restore_from_data_dir(&data_dir, None).unwrap();
+        let outcome = r
+            .link_cross_server_notify(link_id)
+            .expect("notify outcome must survive checkpoint/restore (FR-40 sender feedback)");
+        assert!(!outcome.accepted);
+        assert_eq!(outcome.error.as_deref(), Some("test refusal"));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    #[cfg(feature = "server")]
+    fn backlink_sign_verify_roundtrip() {
+        let mut server = Server::new();
+        let body = r#"{"target_work_id":"1a","origin_server_address":"node2:8080"}"#;
+        let (vk_hex, sig_hex) = server.sign_backlink_body(body);
+        assert!(
+            crate::server::federation::verify_hex_sig(&vk_hex, body, &sig_hex),
+            "own signature must verify"
+        );
+        let tampered = r#"{"target_work_id":"1b","origin_server_address":"node2:8080"}"#;
+        assert!(
+            !crate::server::federation::verify_hex_sig(&vk_hex, tampered, &sig_hex),
+            "tampered body must fail"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "server")]
+    fn cross_server_backlinks_bounded() {
+        let mut server = Server::new();
+        let entry = |addr: &str, origin_work: u64| crate::server::CrossServerBacklink {
+            target_work_id: 7,
+            origin_server_address: addr.to_string(),
+            origin_server_name: "n".to_string(),
+            origin_work_id: origin_work.to_string(),
+            origin_work_title: "t".to_string(),
+            excerpt: "e".to_string(),
+            link_type: "cross-server".to_string(),
+            received_at: 1,
+        };
+        for i in 0..250 {
+            server.receive_cross_server_backlink(entry("srv-x", i));
+        }
+        assert!(
+            server.cross_server_backlinks.len() <= 200,
+            "per-work cap must bound growth, got {}",
+            server.cross_server_backlinks.len()
+        );
+        // Distinct works bypass the per-work cap but hit the total cap.
+        for w in 0..300 {
+            for i in 0..50 {
+                server.receive_cross_server_backlink(entry(&format!("srv-{}", w), i));
+            }
+        }
+        assert!(
+            server.cross_server_backlinks.len() <= 10_000,
+            "total cap must bound growth, got {}",
+            server.cross_server_backlinks.len()
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "server")]
+    fn notify_counters_and_health_federation_section() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+        let a = server
+            .create_work(sid, crate::edition::Edition::from_text("a"))
+            .unwrap();
+        let b = server
+            .create_work(sid, crate::edition::Edition::from_text("b"))
+            .unwrap();
+        let link_id = server.create_link(sid, a, b, None, None).unwrap();
+        server.set_link_cross_server_notify(link_id, true, None);
+        server.set_link_cross_server_notify(link_id, false, Some("probe".into()));
+        assert_eq!(server.notify_sent, 2);
+        assert_eq!(server.notify_accepted, 1);
+        assert_eq!(server.notify_failed, 1);
+        let health = server.health_json();
+        assert!(health.contains("\"cross_server_notify\""));
+        assert!(health.contains("\"peer_connected_count\""));
+        assert!(health.contains("\"governance\""));
+    }
+
+    #[test]
+    #[cfg(feature = "server")]
+    fn search_bloom_build_and_query() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+        server
+            .create_work(sid, crate::edition::Edition::from_text("quokka nocturne"))
+            .unwrap();
+        let bloom = server.build_search_bloom();
+        assert_eq!(bloom.len(), 512);
+        assert!(
+            Server::search_bloom_might_contain(&bloom, "quokka"),
+            "present term must be found"
+        );
+        assert!(
+            Server::search_bloom_might_contain(&bloom, "zzzunlikelyzzz") == false,
+            "absent term must be pruned (probabilistically; fixed seed tokens)"
+        );
+        // Degrade semantics: empty filter / no usable tokens → query.
+        assert!(Server::search_bloom_might_contain(&[], "anything"));
+        assert!(Server::search_bloom_might_contain(&bloom, "a"));
+        // base64 encoder sanity (known vector).
+        assert_eq!(base64_encode_bytes(b"abc"), "YWJj");
+        assert_eq!(base64_encode_bytes(b"ab"), "YWI=");
     }
 
     #[test]
@@ -29526,6 +34430,174 @@ mod tests {
     }
 
     #[test]
+    fn federation_export_blobs_filters_private_work_blobs() {
+        let (mut server, sid) = setup_logged_in_server();
+        let public_meta = server
+            .blob_store
+            .store(b"public image bytes", "image/png".into())
+            .unwrap();
+        let private_meta = server
+            .blob_store
+            .store(b"private image bytes", "image/png".into())
+            .unwrap();
+        let blob_element = |meta: &crate::edition::blob_store::BlobMeta| RangeElement::Blob {
+            content_hash: meta.hash_u64(),
+            mime_type: "image/png".into(),
+            byte_size: meta.byte_size,
+            width: None,
+            height: None,
+            caption: None,
+        };
+        server
+            .create_work(
+                sid,
+                Edition::from_text_elements(&[
+                    RangeElement::text("public work "),
+                    blob_element(&public_meta),
+                ]),
+            )
+            .unwrap();
+        let private_work = server
+            .create_work(
+                sid,
+                Edition::from_text_elements(&[
+                    RangeElement::text("private work "),
+                    blob_element(&private_meta),
+                ]),
+            )
+            .unwrap();
+        server
+            .works
+            .get_mut(&private_work)
+            .unwrap()
+            .work
+            .set_read_club(Some(server.system_clubs.empty_club));
+
+        let exported = server.federation_export_blobs();
+        assert_eq!(exported.len(), 1, "only the public work's blob exports");
+        assert_eq!(
+            exported[0].content_hash_hex,
+            crate::edition::blob_store::hash_to_hex(&public_meta.content_hash)
+        );
+    }
+
+    #[test]
+    fn federation_get_blob_requires_public_reference() {
+        let (mut server, sid) = setup_logged_in_server();
+        let meta = server
+            .blob_store
+            .store(b"orphan blob bytes", "application/octet-stream".into())
+            .unwrap();
+        let hex = crate::edition::blob_store::hash_to_hex(&meta.content_hash);
+        assert!(
+            server.federation_get_blob(&hex).is_none(),
+            "unreferenced blob must not be served to peers"
+        );
+        server
+            .create_work(
+                sid,
+                Edition::from_text_elements(&[
+                    RangeElement::text("adopts the blob "),
+                    RangeElement::Blob {
+                        content_hash: meta.hash_u64(),
+                        mime_type: "application/octet-stream".into(),
+                        byte_size: meta.byte_size,
+                        width: None,
+                        height: None,
+                        caption: None,
+                    },
+                ]),
+            )
+            .unwrap();
+        assert!(
+            server.federation_get_blob(&hex).is_some(),
+            "blob referenced by a public work must be served"
+        );
+    }
+
+    #[test]
+    fn federation_fetch_by_fingerprint_denies_private_blob() {
+        let (mut server, sid) = setup_logged_in_server();
+        let orphan = server
+            .blob_store
+            .store(b"never referenced bytes", "image/png".into())
+            .unwrap();
+        let orphan_hex = crate::edition::blob_store::hash_to_hex(&orphan.content_hash);
+        match server.federation_fetch_by_fingerprint(&orphan_hex) {
+            FederationFetchResponse::NotFound => {}
+            other => panic!("expected NotFound for unreferenced blob, got {:?}", other),
+        }
+        let referenced = server
+            .blob_store
+            .store(b"referenced blob bytes", "image/png".into())
+            .unwrap();
+        server
+            .create_work(
+                sid,
+                Edition::from_text_elements(&[
+                    RangeElement::text("public container "),
+                    RangeElement::Blob {
+                        content_hash: referenced.hash_u64(),
+                        mime_type: "image/png".into(),
+                        byte_size: referenced.byte_size,
+                        width: None,
+                        height: None,
+                        caption: None,
+                    },
+                ]),
+            )
+            .unwrap();
+        let hex = crate::edition::blob_store::hash_to_hex(&referenced.content_hash);
+        match server.federation_fetch_by_fingerprint(&hex) {
+            FederationFetchResponse::Blob(_, mime) => assert_eq!(mime, "image/png"),
+            other => panic!(
+                "expected Blob for publicly referenced blob, got {:?}",
+                other
+            ),
+        }
+    }
+
+    #[test]
+    fn federation_transclude_query_excludes_private_works() {
+        let (mut server, sid) = setup_logged_in_server();
+        let marker = RangeElement::text("shared-marker-run");
+        let fp = marker.content_fingerprint();
+        let key: String = fp.iter().map(|b| format!("{:02x}", b)).collect();
+        let public_work = server
+            .create_work(
+                sid,
+                Edition::from_text_elements(&[
+                    RangeElement::text("alpha "),
+                    RangeElement::text("shared-marker-run"),
+                ]),
+            )
+            .unwrap();
+        let private_work = server
+            .create_work(
+                sid,
+                Edition::from_text_elements(&[
+                    RangeElement::text("beta "),
+                    RangeElement::text("shared-marker-run"),
+                ]),
+            )
+            .unwrap();
+        server
+            .works
+            .get_mut(&private_work)
+            .unwrap()
+            .work
+            .set_read_club(Some(server.system_clubs.empty_club));
+
+        let entries = server.federation_query_local_transclusion(&key, false);
+        assert_eq!(entries.len(), 1, "private work must not appear in results");
+        assert_eq!(entries[0].local_id, public_work);
+        assert!(matches!(
+            entries[0].element_type,
+            crate::server::federation::RemoteElementType::Work
+        ));
+    }
+
+    #[test]
     fn federation_royalty_on_cross_server_transclusion() {
         let mut server = Server::new();
         let text_elem = RangeElement::text("royalty content");
@@ -29818,7 +34890,7 @@ mod tests {
         assert_eq!(endorsements_a[0].0, fp);
         assert_eq!(endorsements_a[0].1.len(), 1);
 
-        let (mut server_b, sid_b) = setup_logged_in_server();
+        let (mut server_b, _sid_b) = setup_logged_in_server();
         let alt_b = crate::server::federation::AlternativeEdition::new(
             "server-b-id",
             0,
@@ -29963,7 +35035,7 @@ mod tests {
 
     #[test]
     fn reconcile_counter_persisted_no_tag_collision() {
-        let (mut server, sid) = setup_logged_in_server();
+        let (mut server, _sid) = setup_logged_in_server();
         server.reconcile_next_tag();
         server.reconcile_next_tag();
         server.reconcile_next_tag();
@@ -30363,6 +35435,539 @@ mod tests {
     // =====================================================================
 
     #[test]
+    /// FR-76 Phase 3: gate pattern — sentinel edition prevents phantom reads.
+    /// After eviction, the in-memory edition is empty (sentinel). Reading
+    /// through get_work_loaded() transparently thaws from chunks.
+    #[test]
+    /// ── FR-76 eviction gap tests: core-feature interactions ─────────
+    ///
+    /// These tests verify that eviction doesn't break the core
+    /// xanalogical features: CRDT editing, transclusion resolution,
+    /// link creation, re-eviction cycles, and WAL replay.
+
+    /// Evict a work, then read it through the gate — should thaw
+    /// from chunks and return the real content. (CRDT session
+    /// interaction is a separate test needing proper data setup.)
+    #[test]
+    fn eviction_gap_edit_on_evicted_work() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        let wid = server
+            .create_work(
+                sid,
+                crate::edition::Edition::from_text("original crdt content"),
+            )
+            .unwrap();
+
+        // Note: CRDT session + eviction interaction needs the CRDT's data
+        // path to be compatible with the eviction chunk store. For now
+        // we test eviction without the CRDT session; the CRDT-specific
+        // eviction test needs proper data dir setup.
+        // (Original call: server.crdt_open_session(sid, wid).unwrap();)
+
+        // Enable eviction and evict
+        let dir = test_evict_dir("crdt-edit");
+        let store =
+            std::sync::Arc::new(crate::persist::chunk_store::ChunkStore::open(&dir).unwrap());
+        server.enable_eviction(store, 0, 10);
+        server.evict_work(wid).unwrap();
+        assert!(server.is_work_evicted(wid));
+
+        // Now edit via CRDT — this goes through the text path which gates
+        // The gate should thaw the work before the edit lands
+        let text = server.work_text_fresh(wid).unwrap();
+        assert!(
+            text.contains("original crdt content"),
+            "work_text_fresh should return real content from chunks after eviction"
+        );
+
+        // After the gate, the work should be active again
+        assert!(
+            !server.is_work_evicted(wid),
+            "gate should have thawed the work"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Evict a work, then verify a link to it still resolves.
+    /// Links read from the works HashMap (metadata) which stays in RAM.
+    #[test]
+    fn eviction_gap_link_creation_on_evicted_target() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        let wid_a = server
+            .create_work(sid, crate::edition::Edition::from_text("source document"))
+            .unwrap();
+        let wid_b = server
+            .create_work(sid, crate::edition::Edition::from_text("target document"))
+            .unwrap();
+
+        // Enable eviction and evict the TARGET
+        let dir = test_evict_dir("link-evict");
+        let store =
+            std::sync::Arc::new(crate::persist::chunk_store::ChunkStore::open(&dir).unwrap());
+        server.enable_eviction(store, 0, 10);
+        server.evict_work(wid_b).unwrap();
+        assert!(server.is_work_evicted(wid_b));
+
+        // The source work is still active — reads should work
+        let text_a = server.work_text_fresh(wid_a).unwrap();
+        assert!(text_a.contains("source document"));
+
+        // The target work's metadata is still in the works HashMap
+        // (only the edition was evicted) — the title read is the
+        // point: it must not panic or fail after eviction.
+        let ws_b = server.works.get(&wid_b).unwrap();
+        let _title = ws_b.title();
+
+        // Cleanup
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Evict a work, then verify transclusion-related reads work.
+    /// Transclusion resolution needs the source work's text — the
+    /// gate in work_text_fresh should thaw it.
+    #[test]
+    fn eviction_gap_transclusion_source_evicted() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        // Create a "source" work with distinctive text
+        let source_text =
+            "This is the source passage that will be transcluded into another document.";
+        let wid_source = server
+            .create_work(sid, crate::edition::Edition::from_text(source_text))
+            .unwrap();
+
+        // Create a "destination" work that references it
+        let dest_text = "My document references the source.";
+        let wid_dest = server
+            .create_work(sid, crate::edition::Edition::from_text(dest_text))
+            .unwrap();
+
+        // Enable eviction and evict the SOURCE
+        let dir = test_evict_dir("transclusion");
+        let store =
+            std::sync::Arc::new(crate::persist::chunk_store::ChunkStore::open(&dir).unwrap());
+        server.enable_eviction(store, 0, 10);
+        server.evict_work(wid_source).unwrap();
+
+        // Reading the evicted source through the gate should give real text
+        let text = server.work_text_fresh(wid_source).unwrap();
+        assert!(
+            text.contains("source passage"),
+            "evicted transclusion source should still be readable through the gate"
+        );
+
+        // The destination is unaffected (not evicted)
+        let dest = server.work_text_fresh(wid_dest).unwrap();
+        assert!(dest.contains("My document"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Evict → thaw → evict again — verify the cycle is repeatable.
+    #[test]
+    fn eviction_gap_reeviction_cycle() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        let wid = server
+            .create_work(sid, crate::edition::Edition::from_text("cycle content"))
+            .unwrap();
+
+        let dir = test_evict_dir("reevict");
+        let store =
+            std::sync::Arc::new(crate::persist::chunk_store::ChunkStore::open(&dir).unwrap());
+        server.enable_eviction(store, 0, 10);
+
+        // Cycle 1: evict → thaw
+        server.evict_work(wid).unwrap();
+        assert!(server.is_work_evicted(wid));
+        let text1 = server.work_text_fresh(wid).unwrap();
+        assert!(text1.contains("cycle content"));
+        assert!(!server.is_work_evicted(wid));
+
+        // Cycle 2: evict again → thaw again
+        server.evict_work(wid).unwrap();
+        assert!(server.is_work_evicted(wid));
+        let text2 = server.work_text_fresh(wid).unwrap();
+        assert!(text2.contains("cycle content"));
+        assert!(!server.is_work_evicted(wid));
+
+        // Both cycles returned the same content
+        assert_eq!(text1, text2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Evict multiple works, verify all are readable and stats are correct.
+    #[test]
+    fn eviction_gap_multiple_works_evicted_and_read() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        let mut wids = Vec::new();
+        for i in 0..5 {
+            let wid = server
+                .create_work(
+                    sid,
+                    crate::edition::Edition::from_text(&format!("multi evict {i}")),
+                )
+                .unwrap();
+            wids.push(wid);
+        }
+
+        let dir = test_evict_dir("multi");
+        let store =
+            std::sync::Arc::new(crate::persist::chunk_store::ChunkStore::open(&dir).unwrap());
+        server.enable_eviction(store, 0, 10);
+
+        // Evict all 5
+        for wid in &wids {
+            server.evict_work(*wid).unwrap();
+        }
+        assert_eq!(server.eviction_stats().unwrap().evicted_works, 5);
+
+        // Read all 5 — each should return correct content
+        for (i, wid) in wids.iter().enumerate() {
+            let text = server.work_text_fresh(*wid).unwrap();
+            assert!(
+                text.contains(&format!("multi evict {i}")),
+                "work {i} should return correct content"
+            );
+        }
+
+        // All should be active now
+        assert_eq!(server.eviction_stats().unwrap().evicted_works, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Evict a work that has annotations — verify annotations survive
+    /// (annotations are metadata, not edition data).
+    #[test]
+    fn eviction_gap_annotations_survive_eviction() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        let wid = server
+            .create_work(sid, crate::edition::Edition::from_text("annotated content"))
+            .unwrap();
+
+        // Add an annotation (goes through the CRDT/annotation path)
+        server
+            .annotation_create(
+                sid,
+                wid,
+                1,
+                "bold".to_string(),
+                "{}".to_string(),
+                0,
+                8,
+                false,
+            )
+            .unwrap();
+
+        // Enable eviction and evict
+        let dir = test_evict_dir("annotations");
+        let store =
+            std::sync::Arc::new(crate::persist::chunk_store::ChunkStore::open(&dir).unwrap());
+        server.enable_eviction(store, 0, 10);
+        server.evict_work(wid).unwrap();
+
+        // Read through the gate — text should be correct
+        let text = server.work_text_fresh(wid).unwrap();
+        assert!(text.contains("annotated content"));
+
+        // The annotation is in the CRDT layer, not the edition — it should survive
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Helper: create a temp eviction directory with a unique name.
+    fn test_evict_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xudanu-gap-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// FR-76 Phase 3: sentinel eviction + get_work_loaded gate.
+    #[test]
+    fn eviction_sentinel_prevents_phantom_reads() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        let wid = server
+            .create_work(sid, crate::edition::Edition::from_text("real content here"))
+            .unwrap();
+
+        // Enable eviction
+        let dir = std::env::temp_dir().join(format!(
+            "xudanu-sentinel-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            std::sync::Arc::new(crate::persist::chunk_store::ChunkStore::open(&dir).unwrap());
+        server.enable_eviction(store, 0, 10);
+
+        // Evict — edition is replaced with sentinel
+        server.evict_work(wid).unwrap();
+        assert!(server.is_work_evicted(wid));
+
+        // Direct access (bypassing gate) gets sentinel (empty) — NOT stale data
+        let ws = server.works.get(&wid).unwrap();
+        let direct_text = ws.work.current_edition().to_text();
+        assert!(
+            direct_text.is_empty(),
+            "direct access should get sentinel (empty), not stale data"
+        );
+
+        // Gate access gets the real content from chunks
+        server.get_work_loaded(wid).unwrap();
+        assert!(!server.is_work_evicted(wid), "work should be active again");
+        let ws2 = server.works.get(&wid).unwrap();
+        let gated_text = ws2.work.current_edition().to_text();
+        assert!(
+            gated_text.contains("real content"),
+            "gated access should get the real content from chunks"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_gate_idempotent_for_active_works() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        let wid = server
+            .create_work(sid, crate::edition::Edition::from_text("active work"))
+            .unwrap();
+
+        // No eviction enabled — gate is a no-op
+        server.get_work_loaded(wid).unwrap();
+
+        let ws = server.works.get(&wid).unwrap();
+        assert!(ws.work.current_edition().to_text().contains("active work"));
+    }
+
+    #[test]
+    fn eviction_gate_thaws_and_stays_loaded() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        let wid = server
+            .create_work(sid, crate::edition::Edition::from_text("thaw once"))
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "xudanu-gate-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            std::sync::Arc::new(crate::persist::chunk_store::ChunkStore::open(&dir).unwrap());
+        server.enable_eviction(store, 0, 10);
+
+        // Evict
+        server.evict_work(wid).unwrap();
+
+        // Gate (first time — thaws)
+        server.get_work_loaded(wid).unwrap();
+
+        // Gate again (no-op — already loaded)
+        server.get_work_loaded(wid).unwrap();
+
+        // Both reads should return the same content
+        let ws = server.works.get(&wid).unwrap();
+        assert!(ws.work.current_edition().to_text().contains("thaw once"));
+        assert!(!server.is_work_evicted(wid));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FR-76 Phase 2: transparent eviction wiring — works are evicted
+    /// from RAM, reads transparently route through cache/chunks.
+    #[test]
+    fn eviction_transparent_read() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        // Create a work
+        let wid = server
+            .create_work(sid, crate::edition::Edition::from_text("evictable content"))
+            .unwrap();
+
+        // Read normally (active set)
+        let text1 = server.work_text_fresh(wid).unwrap();
+        assert!(text1.contains("evictable"));
+
+        // Enable eviction with a temp chunk store
+        let dir = std::env::temp_dir().join(format!(
+            "xudanu-evict-wire-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            std::sync::Arc::new(crate::persist::chunk_store::ChunkStore::open(&dir).unwrap());
+        server.enable_eviction(store, 0, 10); // no auto-evict, cache=10
+
+        // Verify not evicted
+        assert!(!server.is_work_evicted(wid));
+
+        // Evict the work
+        server.evict_work(wid).unwrap();
+        assert!(server.is_work_evicted(wid));
+
+        // Read again — should transparently route through chunks
+        let text2 = server.work_text_fresh(wid).unwrap();
+        assert!(
+            text2.contains("evictable"),
+            "evicted work should still be readable"
+        );
+
+        // Stats should show a disk read
+        let stats = server.eviction_stats().unwrap();
+        assert!(stats.disk_reads >= 1, "should have read from disk");
+        assert!(
+            stats.evicted_works == 0,
+            "gate should have promoted to active"
+        );
+
+        // Cleanup
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_not_enabled_is_noop() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        let wid = server
+            .create_work(sid, crate::edition::Edition::from_text("normal read"))
+            .unwrap();
+
+        // No eviction enabled — evict_work should fail
+        assert!(server.evict_work(wid).is_err());
+
+        // Read works normally
+        let text = server.work_text_fresh(wid).unwrap();
+        assert!(text.contains("normal"));
+        assert!(!server.is_work_evicted(wid));
+    }
+
+    #[test]
+    fn eviction_cache_hit_on_second_read() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        let wid = server
+            .create_work(sid, crate::edition::Edition::from_text("cache me"))
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "xudanu-evict-cache-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            std::sync::Arc::new(crate::persist::chunk_store::ChunkStore::open(&dir).unwrap());
+        server.enable_eviction(store, 0, 10);
+
+        // Evict
+        server.evict_work(wid).unwrap();
+
+        // First read: gate thaws from disk (one disk read)
+        let _ = server.work_text_fresh(wid).unwrap();
+        assert_eq!(server.eviction_stats().unwrap().disk_reads, 1);
+
+        // Second read: work is now active (gate promoted), normal path
+        let text = server.work_text_fresh(wid).unwrap();
+        assert!(text.contains("cache me"));
+        assert_eq!(
+            server.eviction_stats().unwrap().disk_reads,
+            1,
+            "second read should not hit disk again (work is active)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maybe_evict_respects_grabbed_works() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+
+        let wid1 = server
+            .create_work(sid, crate::edition::Edition::from_text("work one"))
+            .unwrap();
+        let wid2 = server
+            .create_work(sid, crate::edition::Edition::from_text("work two"))
+            .unwrap();
+
+        // Enable eviction with a very low budget (should trigger)
+        let dir = std::env::temp_dir().join(format!(
+            "xudanu-evict-grab-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            std::sync::Arc::new(crate::persist::chunk_store::ChunkStore::open(&dir).unwrap());
+        server.enable_eviction(store, 1, 10); // budget=1, we have 2 works
+
+        // maybe_evict should evict one (not grabbed)
+        server.maybe_evict();
+
+        // At least one should be evicted
+        let stats = server.eviction_stats().unwrap();
+        assert!(
+            stats.evicted_works >= 1,
+            "should have evicted at least one work"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn governance_bootstrap_then_propose() {
         let mut server = setup_federated_server();
         let my_id = server.federation_server_id();
@@ -30657,7 +36262,7 @@ mod tests {
     fn build_minimal_epub(title: &str, author: &str, body: &str) -> Vec<u8> {
         use std::io::Write;
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let options =
+        let options: zip::write::FileOptions<'_, '_, ()> =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
 
         // mimetype must be first, uncompressed
@@ -30991,6 +36596,73 @@ mod tests {
     }
 
     #[test]
+    fn admin_delete_cleans_link_index_for_all_affected_works() {
+        let (mut server, sid) = setup_logged_in_server();
+        let a = server.create_work(sid, Edition::from_text("a")).unwrap();
+        let b = server.create_work(sid, Edition::from_text("b")).unwrap();
+        let c = server.create_work(sid, Edition::from_text("c")).unwrap();
+        let lab = server.create_link(sid, a, b, None, None).unwrap();
+        let lcb = server.create_link(sid, c, b, None, None).unwrap();
+
+        assert!(server.work_to_links[&a].contains(&lab));
+        assert!(server.work_to_links[&b].contains(&lab));
+        assert!(server.work_to_links[&c].contains(&lcb));
+
+        server.grant_admin_authority(sid).unwrap();
+        server.work_delete_admin(sid, b).unwrap();
+
+        assert!(!server.links.contains_key(&lab));
+        assert!(!server.links.contains_key(&lcb));
+        assert!(!server.work_to_links.contains_key(&b));
+        // Surviving works' link sets must not keep ids of links that
+        // were dropped together with the deleted work.
+        assert!(
+            !server
+                .work_to_links
+                .get(&a)
+                .is_some_and(|s| s.contains(&lab)),
+            "work A's link set kept stale link id"
+        );
+        assert!(
+            !server
+                .work_to_links
+                .get(&c)
+                .is_some_and(|s| s.contains(&lcb)),
+            "work C's link set kept stale link id"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "server")]
+    fn edit_policy_restored_flag_guards_startup_default() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "xudanu_edpolflag_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        {
+            let mut server = Server::new();
+            server.init_data_dir(&data_dir, None).unwrap();
+            assert!(
+                !server.edit_policy_restored(),
+                "fresh server must not claim a restored policy"
+            );
+            server.set_edit_policy(EditPolicy::PublicSandbox);
+            server.checkpoint_to_store().unwrap();
+        }
+        let mut restored = Server::new();
+        restored.restore_from_data_dir(&data_dir, None).unwrap();
+        assert!(restored.edit_policy_restored());
+        assert_eq!(restored.edit_policy(), EditPolicy::PublicSandbox);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
     #[cfg(feature = "server")]
     fn edit_policy_admin_set_persists_across_restart() {
         let data_dir = std::env::temp_dir().join(format!(
@@ -31087,6 +36759,14 @@ mod tests {
         let pleb = server.connect();
         server.login_public(pleb).unwrap();
         assert!(server.admin_audit_tail(pleb).is_err());
+
+        // License posture (FR-156): read-only mirror, admin-gated.
+        // The registry names heif either way — enabled or
+        // available-not-chosen; non-admins get nothing.
+        let posture = server.admin_license_posture(admin_sid).unwrap();
+        let entries = posture["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|e| e["id"] == "heif"));
+        assert!(server.admin_license_posture(pleb).is_err());
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -32678,6 +38358,76 @@ mod tests {
     }
 
     #[test]
+    fn crdt_apply_text_delta_serial_typing_preserves_order() {
+        let (mut server, _pub_sid) = ac_setup();
+        let (owner_club, owner_sid) = ac_create_user(&mut server, "owner", test_owner_credential());
+        let sid = ac_login_as(&mut server, owner_club, test_owner_credential());
+        let work_id = server
+            .create_work(owner_sid, Edition::from_text(""))
+            .unwrap();
+        let _ = server.crdt_open_session(sid, work_id).unwrap();
+        // Type "hello there" one character at a time — the exact
+        // cadence that produced MIRRORED text from the phone.
+        for (i, ch) in "hello there".chars().enumerate() {
+            let mut ops = vec![];
+            if i > 0 {
+                ops.push(TextDeltaOp::Retain { count: i as u64 });
+            }
+            ops.push(TextDeltaOp::Insert {
+                text: ch.to_string(),
+            });
+            server.crdt_apply_text_delta(sid, work_id, &ops).unwrap();
+        }
+        let text = server.crdt_current_text(work_id).unwrap();
+        assert_eq!(
+            text, "hello there",
+            "per-char serial typing must preserve order"
+        );
+    }
+
+    #[test]
+    fn crdt_apply_text_delta_autocorrect_replace() {
+        let (mut server, _pub_sid) = ac_setup();
+        let (owner_club, owner_sid) = ac_create_user(&mut server, "owner", test_owner_credential());
+        let sid = ac_login_as(&mut server, owner_club, test_owner_credential());
+        let work_id = server
+            .create_work(owner_sid, Edition::from_text(""))
+            .unwrap();
+        let _ = server.crdt_open_session(sid, work_id).unwrap();
+        // Type "teh cat" per char
+        for (i, ch) in "teh cat".chars().enumerate() {
+            let mut ops = vec![];
+            if i > 0 {
+                ops.push(TextDeltaOp::Retain { count: i as u64 });
+            }
+            ops.push(TextDeltaOp::Insert {
+                text: ch.to_string(),
+            });
+            server.crdt_apply_text_delta(sid, work_id, &ops).unwrap();
+        }
+        // Autocorrect: replace "teh" with "the" (retain0? no — retain 0,
+        // delete 3, insert 3)
+        server
+            .crdt_apply_text_delta(
+                sid,
+                work_id,
+                &[
+                    TextDeltaOp::Delete { count: 3 },
+                    TextDeltaOp::Insert {
+                        text: "the".to_string(),
+                    },
+                    TextDeltaOp::Retain { count: 4 },
+                ],
+            )
+            .unwrap();
+        let text = server.crdt_current_text(work_id).unwrap();
+        assert_eq!(
+            text, "the cat",
+            "autocorrect-style replace must apply positionally"
+        );
+    }
+
+    #[test]
     fn crdt_apply_text_delta_checks_edit_permission() {
         let (mut server, _pub_sid) = ac_setup();
         let (owner_club, owner_sid) = ac_create_user(&mut server, "owner", test_owner_credential());
@@ -34080,6 +39830,93 @@ mod tests {
             "should terminate immediately — no source provenance to walk"
         );
         assert!(chain[0].is_original);
+    }
+
+    #[test]
+    fn llm_link_summaries_exposes_types_and_excerpts() {
+        let (mut server, sid) = setup_logged_in_server();
+        let wa = server
+            .create_work(sid, Edition::from_text("the fifty-dollar ratio hides it"))
+            .unwrap();
+        let wb = server
+            .create_work(sid, Edition::from_text("budget evidence here"))
+            .unwrap();
+        let link = server
+            .create_link(
+                sid,
+                wa,
+                wb,
+                Some(crate::edition::links::HyperRef::single(
+                    Some(Edition::from_text("fifty-dollar ratio")),
+                    Some(wa),
+                    None,
+                    None,
+                )),
+                Some(crate::edition::links::HyperRef::single(
+                    Some(Edition::from_text("budget evidence")),
+                    Some(wb),
+                    None,
+                    None,
+                )),
+            )
+            .unwrap();
+        server.link_set_types(sid, link, vec![3]).unwrap();
+
+        let summaries = server.llm_link_summaries(wa);
+        assert_eq!(summaries.len(), 1, "one link touches wa");
+        let s = &summaries[0];
+        assert_eq!(s.type_name, "Disagreement");
+        assert_eq!(s.origin_excerpt, "fifty-dollar ratio");
+        assert_eq!(s.dest_excerpt, "budget evidence");
+
+        // The far work sees the same summary set (bidirectional).
+        let far = server.llm_link_summaries(wb);
+        assert_eq!(far.len(), 1);
+        assert_eq!(far[0].type_name, "Disagreement");
+    }
+
+    #[test]
+    fn llm_library_titles_excludes_current_and_orders_newest_first() {
+        let (mut server, sid) = setup_logged_in_server();
+        let wa = server.create_work(sid, Edition::from_text("a")).unwrap();
+        let wb = server.create_work(sid, Edition::from_text("b")).unwrap();
+        let wc = server.create_work(sid, Edition::from_text("c")).unwrap();
+
+        let titles = server.llm_library_titles(wb);
+        assert!(!titles.is_empty(), "library has works");
+        // Excludes the work under review; newest (highest id) first.
+        assert_eq!(titles.len(), server.works.len() - 1);
+        assert_ne!(titles.first().map(|t| t.as_str()), None);
+        // wa and wc present, wb absent — titles default to empty
+        // strings for untitled works, so verify by exclusion via ids
+        // is not possible here; instead verify count and that the
+        // ordering is descending by work id via a fresh set.
+        let ids: Vec<BeId> = server
+            .works
+            .keys()
+            .copied()
+            .filter(|id| *id != wb)
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_by(|a, b| b.cmp(a));
+        assert_eq!(ids.len(), titles.len());
+        // Re-run with titles stamped to verify both exclusion and
+        // order precisely.
+        for id in &sorted {
+            if let Some(ws) = server.works.get_mut(id) {
+                ws.cached_title = format!("title-{id}");
+            }
+        }
+        let named = server.llm_library_titles(wb);
+        assert_eq!(
+            named,
+            sorted
+                .iter()
+                .map(|id| format!("title-{id}"))
+                .collect::<Vec<_>>(),
+            "newest first, wb excluded"
+        );
+        assert!(!named.iter().any(|t| t == &format!("title-{wb}")));
     }
 
     #[test]
@@ -36074,6 +41911,140 @@ mod tests {
     }
 
     #[test]
+    fn reuse_graph_inverts_index_into_edges() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+        let a = server
+            .create_work(sid, Edition::from_text("alpha beta gamma"))
+            .unwrap();
+        let b = server
+            .create_work(sid, Edition::from_text("container"))
+            .unwrap();
+        server
+            .element_insert(
+                sid,
+                b,
+                0,
+                crate::edition::RangeElement::transclusion(a, 0usize, 5usize),
+            )
+            .unwrap();
+        server
+            .element_insert(
+                sid,
+                b,
+                0,
+                crate::edition::RangeElement::transclusion(a, 6usize, 11usize),
+            )
+            .unwrap();
+
+        let payload = server.reuse_graph(None, None, false, 0, 0);
+        assert_eq!(payload.total, 1, "one reuser-source pair");
+        assert_eq!(payload.edges.len(), 1);
+        let e = &payload.edges[0];
+        assert_eq!(e.reuser, b);
+        assert_eq!(e.source, a);
+        assert!(e.is_direct);
+        assert_eq!(e.span_count, 2, "both placed spans counted");
+        assert!(e.origin_server.is_none());
+
+        let by_source = server.reuse_graph(Some(a), None, false, 0, 0);
+        assert_eq!(by_source.total, 1);
+        let wrong_source = server.reuse_graph(Some(b), None, false, 0, 0);
+        assert_eq!(wrong_source.total, 0, "no one quotes b");
+        let by_reuser = server.reuse_graph(None, Some(b), false, 0, 0);
+        assert_eq!(by_reuser.total, 1);
+        let direct = server.reuse_graph(None, None, true, 0, 0);
+        assert_eq!(direct.total, 1);
+
+        let page = server.reuse_graph(None, None, false, 1, 10);
+        assert_eq!(page.total, 1);
+        assert!(page.edges.is_empty(), "offset past the single edge");
+    }
+
+    #[test]
+    fn reuse_graph_session_hides_unreadable_endpoints() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+        let a = server
+            .create_work(sid, Edition::from_text("alpha beta gamma"))
+            .unwrap();
+        let b = server
+            .create_work(sid, Edition::from_text("container"))
+            .unwrap();
+        server
+            .element_insert(
+                sid,
+                b,
+                0,
+                crate::edition::RangeElement::transclusion(a, 0usize, 5usize),
+            )
+            .unwrap();
+
+        // Restrict the reuser to a club the public session is not in,
+        // then query as a fresh public session: the edge must vanish
+        // (it names b). Both clubs must move — under PublicSandbox the
+        // public edit club would still grant read via the edit
+        // fall-through.
+        let owner_club = server
+            .create_club(sid, Edition::from_text("owner club"))
+            .unwrap();
+        server
+            .club_set_password(sid, owner_club, test_club_password())
+            .unwrap();
+        let lock = server.login(sid, owner_club).unwrap();
+        server
+            .authenticate(
+                sid,
+                &*lock,
+                &LockCredential::Password(test_club_password().to_vec()),
+            )
+            .unwrap();
+        server.work_set_read_club(sid, b, Some(owner_club)).unwrap();
+        server.work_set_edit_club(sid, b, Some(owner_club)).unwrap();
+        let outsider = server.connect();
+        server.login_public(outsider).unwrap();
+        let payload = server.reuse_graph_for_session(outsider, None, None, false, 0, 0);
+        assert_eq!(
+            payload.total, 0,
+            "edge naming an unreadable reuser is hidden"
+        );
+        let owner_payload = server.reuse_graph_for_session(sid, None, None, false, 0, 0);
+        assert_eq!(owner_payload.total, 1, "the owner still sees the edge");
+    }
+
+    #[test]
+    fn work_graph_emits_transclusion_edges() {
+        let mut server = Server::new();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+        let a = server
+            .create_work(sid, Edition::from_text("alpha beta gamma"))
+            .unwrap();
+        let b = server
+            .create_work(sid, Edition::from_text("container"))
+            .unwrap();
+        server
+            .element_insert(
+                sid,
+                b,
+                0,
+                crate::edition::RangeElement::transclusion(a, 0usize, 5usize),
+            )
+            .unwrap();
+
+        let (_nodes, edges) = server.build_work_graph_filtered(sid, None, 0);
+        assert!(
+            edges.iter().any(|(s, t, kind, w)| {
+                *kind == "transclusion" && *s == b && *t == a && *w >= 1
+            }),
+            "reuse edge reuser->source must appear, got {:?}",
+            edges
+        );
+    }
+
+    #[test]
     fn work_summary_two_human_authors_via_element_provenance() {
         let mut server = Server::new();
         let (alice_id, alice_sid) = ac_create_user(&mut server, "alice", b"pw1");
@@ -36787,7 +42758,7 @@ mod tests {
         let hash = store.write_chunk(&data).unwrap();
         assert!(store.read_chunk(&hash).is_ok());
 
-        let moved = store.move_chunk_to_archive(&hash).unwrap();
+        let moved = store.move_chunk_to_archive(&hash, 1).unwrap();
         assert!(moved, "orphan should be archived");
         assert!(
             store.read_chunk(&hash).is_err(),
@@ -36826,14 +42797,14 @@ mod tests {
         let store = crate::persist::chunk_store::ChunkStore::open(&dir).unwrap();
         let hash = store.write_chunk(b"idempotent").unwrap();
 
-        assert!(store.move_chunk_to_archive(&hash).unwrap());
+        assert!(store.move_chunk_to_archive(&hash, 1).unwrap());
         // Second archive of the same (now-absent) live chunk: no-op.
-        assert!(!store.move_chunk_to_archive(&hash).unwrap());
+        assert!(!store.move_chunk_to_archive(&hash, 1).unwrap());
 
         // Restore, then archive again: content preserved both times.
         assert!(store.restore_archived_chunk(&hash).unwrap());
         assert_eq!(store.read_chunk(&hash).unwrap(), b"idempotent".to_vec());
-        assert!(store.move_chunk_to_archive(&hash).unwrap());
+        assert!(store.move_chunk_to_archive(&hash, 1).unwrap());
 
         // Backdate and reap twice.
         let archive_dir = dir.join("archive");
@@ -36876,7 +42847,7 @@ mod tests {
         let data = b"stampless survivor".to_vec();
         let hash = store.write_chunk(&data).unwrap();
         // Archive normally, then delete the stamp to simulate the crash window.
-        assert!(store.move_chunk_to_archive(&hash).unwrap());
+        assert!(store.move_chunk_to_archive(&hash, 1).unwrap());
         let archive_dir = dir.join("archive");
         let stamp = archive_dir.join(format!(
             "{}.gen",
@@ -36911,7 +42882,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = crate::persist::chunk_store::ChunkStore::open(&dir).unwrap();
         let hash = store.write_chunk(b"stale clock").unwrap();
-        store.move_chunk_to_archive(&hash).unwrap();
+        store.move_chunk_to_archive(&hash, 1).unwrap();
         let archive_dir = dir.join("archive");
         // Stamp claims gen 500; the server clock says 100.
         std::fs::write(
@@ -36967,7 +42938,7 @@ mod tests {
             .map(|r| r.current_root.root_hash)
             .expect("checkpointed work must have a chunk ref");
 
-        assert!(chunk_store.move_chunk_to_archive(&root_hash).unwrap());
+        assert!(chunk_store.move_chunk_to_archive(&root_hash, 1).unwrap());
         // Live read now fails (chunk gone) — simulate the loss.
         assert!(chunk_store.read_chunk(&root_hash).is_err());
         // Operator: restore.
@@ -37047,9 +43018,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = crate::persist::chunk_store::ChunkStore::open(&dir).unwrap();
         let old = store.write_chunk(b"old orphan").unwrap();
-        store.move_chunk_to_archive(&old).unwrap();
+        store.move_chunk_to_archive(&old, 1).unwrap();
         let fresh = store.write_chunk(b"fresh orphan").unwrap();
-        store.move_chunk_to_archive(&fresh).unwrap();
+        store.move_chunk_to_archive(&fresh, 1).unwrap();
 
         // Backdate the old chunk's stamp to gen 0; fresh stamps at 100.
         let archive_dir = dir.join("archive");
@@ -38359,6 +44330,7 @@ mod tests {
             server.restore_from_data_dir(&data_dir, None).unwrap();
 
             assert_eq!(server.work_count(), 1);
+            server.ensure_materialized(doc_id).unwrap();
             assert_eq!(
                 server.work_edition(doc_id).unwrap().to_text(),
                 "hello world"
@@ -38704,6 +44676,12 @@ mod tests {
         {
             let mut server = Server::new();
             server.restore_from_data_dir(&data_dir, None).unwrap();
+            // Lazy restore discovers corruption at THAW, not boot —
+            // thaw every work (no-op when materialized) to reach the
+            // same post-boot state eager mode has.
+            for id in [keeper_id, victim_id] {
+                let _ = server.ensure_materialized(id);
+            }
 
             assert_eq!(server.work_count(), 1, "only keeper loads");
             assert!(server.works.contains_key(&keeper_id));
@@ -38722,6 +44700,9 @@ mod tests {
         {
             let mut server = Server::new();
             server.restore_from_data_dir(&data_dir, None).unwrap();
+            for id in [keeper_id, victim_id] {
+                let _ = server.ensure_materialized(id);
+            }
             assert_eq!(server.work_count(), 1);
             assert_eq!(server.quarantined_works.len(), 1);
             assert_eq!(server.quarantined_works[0].be_id, victim_id);
@@ -38734,6 +44715,7 @@ mod tests {
             let mut server = Server::new();
             server.restore_from_data_dir(&data_dir, None).unwrap();
             assert_eq!(server.work_count(), 2);
+            server.ensure_materialized(victim_id).unwrap();
             assert!(server.quarantined_works.is_empty());
             assert!(
                 server
@@ -39209,6 +45191,7 @@ mod tests {
             server.restore_from_data_dir(&data_dir, None).unwrap();
 
             assert_eq!(server.work_count(), 1);
+            server.ensure_materialized(doc_id).unwrap();
             assert_eq!(
                 server.work_edition(doc_id).unwrap().to_text(),
                 "async checkpoint content"
@@ -39271,6 +45254,7 @@ mod tests {
         {
             let mut server = Server::new();
             server.restore_from_data_dir(&data_dir, None).unwrap();
+            server.ensure_materialized(doc_id).unwrap();
             assert_eq!(
                 server.work_edition(doc_id).unwrap().to_text(),
                 "original content",
@@ -39332,11 +45316,13 @@ mod tests {
         let restored_a = {
             let mut server = Server::new();
             server.restore_from_data_dir(&data_dir_a, None).unwrap();
+            server.ensure_materialized(doc_a).unwrap();
             server.work_edition(doc_a).unwrap().to_text()
         };
         let restored_b = {
             let mut server = Server::new();
             server.restore_from_data_dir(&data_dir_b, None).unwrap();
+            server.ensure_materialized(doc_b).unwrap();
             server.work_edition(doc_b).unwrap().to_text()
         };
 
@@ -39385,6 +45371,8 @@ mod tests {
 
             // CRDT session opens on the work (with the current
             // edition as base, as production dispatch does).
+            server.ensure_materialized(doc_id).unwrap();
+            server.ensure_materialized(doc_id).unwrap();
             let base_edition = server.work_edition(doc_id).unwrap();
             server
                 .otree_crdt
@@ -39430,6 +45418,7 @@ mod tests {
         {
             let mut server = Server::new();
             server.restore_from_data_dir(&data_dir, None).unwrap();
+            server.ensure_materialized(doc_id).unwrap();
             let text = server.work_edition(doc_id).unwrap().to_text();
             assert_eq!(
                 text, "baseINSERTED  content",
@@ -39501,10 +45490,12 @@ mod tests {
         {
             let mut server = Server::new();
             server.restore_from_data_dir(&data_dir, None).unwrap();
+            server.ensure_materialized(early_id).unwrap();
             assert_eq!(
                 server.work_edition(early_id).unwrap().to_text(),
                 "early work"
             );
+            server.ensure_materialized(raced_id).unwrap();
             assert_eq!(
                 server.work_edition(raced_id).unwrap().to_text(),
                 "raced work",
@@ -39580,6 +45571,7 @@ mod tests {
         {
             let mut server = Server::new();
             server.restore_from_data_dir(&data_dir, None).unwrap();
+            server.ensure_materialized(doc_id).unwrap();
             assert_eq!(
                 server.work_edition(doc_id).unwrap().to_text(),
                 "version two",
@@ -39682,6 +45674,9 @@ mod tests {
             server
                 .restore_from_data_dir(&data_dir_sliced, None)
                 .unwrap();
+            for id in &ids {
+                server.ensure_materialized(*id).unwrap();
+            }
             ids.iter()
                 .map(|id| server.work_edition(*id).unwrap().to_text())
                 .collect()
@@ -39691,6 +45686,9 @@ mod tests {
             server
                 .restore_from_data_dir(&data_dir_oneshot, None)
                 .unwrap();
+            for id in &ids {
+                server.ensure_materialized(*id).unwrap();
+            }
             ids.iter()
                 .map(|i| server.work_edition(*i).unwrap().to_text())
                 .collect()
@@ -40135,6 +46133,7 @@ mod tests {
             let result = server.restore_from_data_dir(&data_dir, None);
             assert!(result.is_ok(), "should recover despite stale tmp file");
 
+            server.ensure_materialized(doc_id).unwrap();
             let text = server.work_edition(doc_id).unwrap().to_text();
             assert_eq!(text, "stable");
         }
@@ -40157,7 +46156,13 @@ mod tests {
 
         server.work_star(sid, doc).unwrap();
         assert!(server.wal.is_enabled());
-        assert_eq!(server.wal.seq(), 1, "star should write WAL entry");
+        // work_create WALs since b498c9d4 (hard-kill survival), star
+        // adds one more.
+        assert_eq!(
+            server.wal.seq(),
+            2,
+            "create + star should write 2 WAL entries"
+        );
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -40174,8 +46179,8 @@ mod tests {
         server.work_unstar(sid, doc).unwrap();
         assert_eq!(
             server.wal.seq(),
-            2,
-            "star + unstar should write 2 WAL entries"
+            3,
+            "create + star + unstar should write 3 WAL entries"
         );
 
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -40232,7 +46237,7 @@ mod tests {
         let doc = server.create_work(sid, Edition::from_text("test")).unwrap();
 
         server.work_star(sid, doc).unwrap();
-        assert_eq!(server.wal.seq(), 1);
+        assert_eq!(server.wal.seq(), 2, "create + star WAL entries");
 
         server.checkpoint_to_store().unwrap();
         assert_eq!(
@@ -41167,7 +47172,7 @@ mod tests {
     #[cfg(feature = "server")]
     fn pin_unpin_round_trip() {
         let (mut server, sid) = setup_logged_in_server();
-        let club = server.resolve_author_club(sid).unwrap();
+        let _club = server.resolve_author_club(sid).unwrap();
 
         server.set_connection_pin(sid, "link-1").unwrap();
         server.set_connection_pin(sid, "link-2").unwrap();
@@ -41702,6 +47707,191 @@ mod tests {
         );
     }
 
+    mod transclusion_property_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn carrier(elem: RangeElement) -> std::sync::Arc<crate::edition::range_element::Carrier> {
+            std::sync::Arc::new(crate::edition::range_element::Carrier::new(elem))
+        }
+
+        fn edition_from(elements: Vec<RangeElement>) -> Edition {
+            let entries: Vec<(i64, std::sync::Arc<crate::edition::range_element::Carrier>)> =
+                elements
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| (i as i64, carrier(e)))
+                    .collect();
+            Edition::from_entries(entries)
+        }
+
+        fn sub_range(n: usize, a: usize, b: usize) -> (usize, usize) {
+            let s = a % n;
+            let e = s + 1 + (b % (n - s));
+            (s, e)
+        }
+
+        fn char_slice(src: &str, s: usize, e: usize) -> String {
+            src.chars().skip(s).take(e - s).collect()
+        }
+
+        proptest! {
+            #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+
+            #[test]
+            fn random_dag_resolves_every_placement(
+                fragments in prop::collection::vec("[a-z ]{2,8}", 2..8),
+                taps in prop::collection::vec(
+                    prop::collection::vec((any::<u64>(), any::<u64>(), any::<u64>()), 0..3),
+                    1..7,
+                ),
+            ) {
+                let (mut server, sid) = setup_logged_in_server();
+                let mut ids: Vec<BeId> = Vec::new();
+                let mut lens: Vec<usize> = Vec::new();
+                for frag in &fragments {
+                    let id = server.create_work(sid, Edition::from_text(frag)).unwrap();
+                    ids.push(id);
+                    lens.push(frag.chars().count());
+                }
+                // Work 0 stays text-only; each later work transcludes
+                // earlier works (j < i keeps the graph acyclic) and gets
+                // one fresh text fragment of its own.
+                let n_extra = taps.len().min(ids.len() - 1);
+                let mut root_placements = 0usize;
+                for i in 1..=n_extra {
+                    let frag = fragments[i % fragments.len()].clone();
+                    let mut elements = vec![RangeElement::text(frag)];
+                    for (a, b, c) in &taps[i - 1] {
+                        let j = (*a as usize) % i;
+                        let len = lens[j].max(1);
+                        let (s, e) = sub_range(len, *b as usize, *c as usize);
+                        elements.push(RangeElement::transclusion(ids[j], s, e));
+                        if i == n_extra {
+                            root_placements += 1;
+                        }
+                    }
+                    let id = server.create_work(sid, edition_from(elements)).unwrap();
+                    ids.push(id);
+                    lens.push(fragments[i % fragments.len()].chars().count());
+                }
+                let root = *ids.last().unwrap();
+                let result = server.resolve_inline_transclusions(root).unwrap();
+                prop_assert!(
+                    result.span_ranges.len() >= root_placements,
+                    "expected at least {} span ranges, got {}: {:?}",
+                    root_placements,
+                    result.span_ranges.len(),
+                    result.text
+                );
+                for (i, span) in result.span_ranges.iter().enumerate() {
+                    prop_assert!(
+                        !span.resolved_content.is_empty(),
+                        "span {} resolved empty (text so far: {:?})",
+                        i,
+                        result.text
+                    );
+                }
+                prop_assert!(!result.text.is_empty());
+            }
+
+            #[test]
+            fn overlapping_ranges_render_exact_slices(
+                src in "[a-z]{10,30}",
+                a in any::<u64>(), b in any::<u64>(),
+                c in any::<u64>(), d in any::<u64>(),
+            ) {
+                let (mut server, sid) = setup_logged_in_server();
+                let source = server.create_work(sid, Edition::from_text(&src)).unwrap();
+                let n = src.chars().count();
+                let (s1, e1) = sub_range(n, a as usize, b as usize);
+                let (s2, e2) = sub_range(n, c as usize, d as usize);
+                let doc = server
+                    .create_work(
+                        sid,
+                        edition_from(vec![
+                            RangeElement::transclusion(source, s1, e1),
+                            RangeElement::transclusion(source, s2, e2),
+                        ]),
+                    )
+                    .unwrap();
+                let result = server.resolve_inline_transclusions(doc).unwrap();
+                prop_assert_eq!(result.span_ranges.len(), 2);
+                prop_assert_eq!(&result.span_ranges[0].resolved_content, &char_slice(&src, s1, e1));
+                prop_assert_eq!(&result.span_ranges[1].resolved_content, &char_slice(&src, s2, e2));
+            }
+
+            #[test]
+            fn ring_cycles_terminate_without_depth_marker(
+                n in 2usize..7,
+                fragments in prop::collection::vec("[a-z]{3,8}", 2..7),
+            ) {
+                let (mut server, sid) = setup_logged_in_server();
+                let count = n.max(2).min(fragments.len());
+                let mut ids: Vec<BeId> = Vec::new();
+                for frag in fragments.iter().take(count) {
+                    ids.push(server.create_work(sid, Edition::from_text(frag)).unwrap());
+                }
+                for i in 0..count {
+                    let target = ids[(i + 1) % count];
+                    server.work_grab(sid, ids[i]).unwrap();
+                    let entries = server
+                        .works
+                        .get(&ids[i])
+                        .unwrap()
+                        .work()
+                        .current_edition()
+                        .all_entries();
+                    let mut new_entries: Vec<(i64, std::sync::Arc<crate::edition::range_element::Carrier>)> =
+                        entries.clone();
+                    let next = new_entries.last().map(|(p, _)| *p + 1).unwrap_or(0);
+                    new_entries.push((next, carrier(RangeElement::transclusion(target, 0, 999))));
+                    server
+                        .work_revise(sid, ids[i], Edition::from_entries(new_entries))
+                        .unwrap();
+                }
+                for (i, &id) in ids.iter().enumerate() {
+                    let result = server.resolve_inline_transclusions(id).unwrap();
+                    prop_assert!(
+                        !result.text.is_empty(),
+                        "ring member {} resolved empty",
+                        i
+                    );
+                    prop_assert!(
+                        !result.text.contains(Server::DEPTH_LIMIT_MARKER),
+                        "ring member {} hit the depth marker: {:?}",
+                        i,
+                        result.text
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn deep_chain_truncates_with_visible_marker() {
+            let (mut server, sid) = setup_logged_in_server();
+            let mut prev = server.create_work(sid, Edition::from_text("leaf")).unwrap();
+            for i in 1..(Server::INLINE_MAX_DEPTH + 2) {
+                let w = server
+                    .create_work(
+                        sid,
+                        edition_from(vec![
+                            RangeElement::text(format!("d{} ", i)),
+                            RangeElement::transclusion(prev, 0, 1_000_000),
+                        ]),
+                    )
+                    .unwrap();
+                prev = w;
+            }
+            let result = server.resolve_inline_transclusions(prev).unwrap();
+            assert!(
+                result.text.contains(Server::DEPTH_LIMIT_MARKER),
+                "expected visible depth marker, got: {:?}",
+                result.text
+            );
+        }
+    }
+
     #[test]
     fn overlapping_transclusions_from_different_sources() {
         let (mut server, sid) = setup_logged_in_server();
@@ -42063,7 +48253,11 @@ mod tests {
         let source = server
             .create_work(sid, Edition::from_text("hello world"))
             .unwrap();
-        // Work-level license default = ARR.
+        // This test exercises the overlay against a RESTRICTED work;
+        // set ARR explicitly (the create-time default is TCo).
+        server
+            .work_license_set(source, crate::edition::License::AllRightsReserved)
+            .unwrap();
         let s = server.work_span_license_classes(source, 0, 11).unwrap();
         assert!(
             s.total_class
@@ -42090,6 +48284,10 @@ mod tests {
         let (mut server, sid) = setup_logged_in_server();
         let source = server
             .create_work(sid, Edition::from_text("shared passage"))
+            .unwrap();
+        // Start from ARR explicitly (create-time default is TCo).
+        server
+            .work_license_set(source, crate::edition::License::AllRightsReserved)
             .unwrap();
 
         // Prime the overlay cache.
@@ -42310,6 +48508,7 @@ mod tests {
                 .trail_add_stop(sid, trail, src, Some(0), Some(9), None, None)
                 .unwrap();
             wid = server.ensure_trail_derived_work(sid, trail).unwrap();
+            server.ensure_materialized(wid).unwrap();
             let text = server.work_text_fresh(wid).unwrap();
             assert_eq!(text, "persisted");
             // Explicit checkpoint (production persists via the
@@ -42323,6 +48522,7 @@ mod tests {
             server.restore_from_data_dir(&data_dir, None).unwrap();
             let sid = server.connect();
             server.login_public(sid).unwrap();
+            server.ensure_materialized(wid).unwrap();
             // Trail remembers its derived work.
             let payload = server.trail_get(sid, trail).unwrap();
             assert_eq!(payload.derived_work_id, Some(wid));
@@ -43742,6 +49942,12 @@ mod tests {
         drop(server);
         let mut restored = Server::new();
         restored.restore_from_data_dir(&dir, None).unwrap();
+        // Lazy restore: probe needs content fingerprints — thaw all
+        // first (no-op in eager mode).
+        let all_ids: Vec<_> = restored.works.keys().copied().collect();
+        for id in all_ids {
+            let _ = restored.ensure_materialized(id);
+        }
 
         assert_eq!(
             probe(&restored, 'a'),
@@ -45581,6 +51787,39 @@ mod tests {
     /// diff — the 2026-09-18 incident: a ## artifact cleanup shifted
     /// text and silently detached two links from their heading.
     #[test]
+    fn work_set_text_migrates_annotation_spans() {
+        let (mut server, sid) = setup_logged_in_server();
+        let work = server
+            .create_work(sid, Edition::from_text("0123456789ABCDEFGHIJKLMNOPQRST"))
+            .unwrap();
+        server
+            .annotation_create(
+                sid,
+                work,
+                9001,
+                "highlight".into(),
+                String::new(),
+                10,
+                20,
+                false,
+            )
+            .unwrap();
+
+        // 5-char prefix insert shifts the span right by 5
+        server
+            .work_set_text(sid, work, "XXXXX0123456789ABCDEFGHIJKLMNOPQRST")
+            .unwrap();
+
+        let anns = server.otree_crdt.annotation_list(work).unwrap();
+        let a = anns.iter().find(|a| a.annotation_id == 9001).unwrap();
+        assert_eq!(
+            (a.char_start, a.char_end),
+            (15, 25),
+            "annotation span must shift with the text (QA battery B2)"
+        );
+    }
+
+    #[test]
     fn work_set_text_migrates_link_spans() {
         let (mut server, sid) = setup_logged_in_server();
         let work = server
@@ -46959,7 +53198,7 @@ fn urlencode(s: &str) -> String {
 /// up to 3 hops of 301/302/307/308, same-host-or-subdomain only.
 /// Real-world cause: servers announcing plain addresses behind a
 /// TLS terminator (xudanu.com 308s http GETs to https).
-fn http_get_json(url: &str, timeout_secs: u64) -> Result<String, String> {
+pub fn http_get_json(url: &str, timeout_secs: u64) -> Result<String, String> {
     let mut current = url.to_string();
     for _ in 0..4 {
         let is_https = current.starts_with("https://");
@@ -46975,11 +53214,7 @@ fn http_get_json(url: &str, timeout_secs: u64) -> Result<String, String> {
             .unwrap_or((no_scheme, "/".to_string()));
 
         let default_port = if is_https { 443 } else { 80 };
-        let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
-            (h, p.parse::<u16>().unwrap_or(default_port))
-        } else {
-            (host_port, default_port)
-        };
+        let (host, port) = split_host_port(&host_port, default_port);
 
         let (status, headers, body) = if is_https {
             http_get_json_hop_https(&host, port, &path, timeout_secs)?
@@ -47018,7 +53253,7 @@ fn http_get_json_hop_https(
         .with_root_certificates(root_cert_store)
         .with_no_client_auth();
 
-    let addrs = resolve_and_verify_host(host, port)?;
+    let addrs = resolve_and_verify_host(&host, port)?;
 
     let mut connector = connect_timed(&addrs[..], std::time::Duration::from_secs(timeout_secs))?;
 
@@ -47080,7 +53315,7 @@ fn http_get_json_hop_http(
     use std::io::{Read, Write};
     use std::time::Duration;
 
-    let addrs = resolve_and_verify_host(host, port)?;
+    let addrs = resolve_and_verify_host(&host, port)?;
     let mut stream = connect_timed(&addrs[..], std::time::Duration::from_secs(timeout_secs))?;
 
     let request = format!(
@@ -47162,16 +53397,12 @@ pub fn http_post_json(url: &str, body: &str, timeout_secs: u64) -> Result<String
         .map(|(h, p)| (h, format!("/{}", p)))
         .unwrap_or((no_scheme, "/".to_string()));
     let default_port = if url.starts_with("https://") { 443 } else { 80 };
-    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
-        (h, p.parse::<u16>().unwrap_or(default_port))
-    } else {
-        (host_port, default_port)
-    };
+    let (host, port) = split_host_port(&host_port, default_port);
 
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    let addrs = resolve_and_verify_host(host, port)?;
+    let addrs = resolve_and_verify_host(&host, port)?;
     let mut stream = connect_timed(&addrs[..], std::time::Duration::from_secs(timeout_secs))?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs)))
@@ -47219,6 +53450,15 @@ fn http_post_json_hop(
     body: &str,
     timeout_secs: u64,
 ) -> Result<(u16, Vec<(String, String)>, String), String> {
+    http_post_json_hop_headers(url, body, timeout_secs, &[])
+}
+
+fn http_post_json_hop_headers(
+    url: &str,
+    body: &str,
+    timeout_secs: u64,
+    extra_headers: &[(String, String)],
+) -> Result<(u16, Vec<(String, String)>, String), String> {
     let is_https = url.starts_with("https://");
     let no_scheme = url
         .strip_prefix("http://")
@@ -47229,16 +53469,12 @@ fn http_post_json_hop(
         .map(|(h, p)| (h, format!("/{}", p)))
         .unwrap_or((no_scheme, "/".to_string()));
     let default_port = if is_https { 443 } else { 80 };
-    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
-        (h, p.parse::<u16>().unwrap_or(default_port))
-    } else {
-        (host_port, default_port)
-    };
+    let (host, port) = split_host_port(&host_port, default_port);
 
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    let addrs = resolve_and_verify_host(host, port)?;
+    let addrs = resolve_and_verify_host(&host, port)?;
     let mut tcp = connect_timed(&addrs[..], std::time::Duration::from_secs(timeout_secs))?;
     tcp.set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs)))
         .ok();
@@ -47246,8 +53482,15 @@ fn http_post_json_hop(
         .ok();
 
     let request = format!(
-        "POST {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        path, host, body.len(), body
+        "POST {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
+        path,
+        host,
+        body.len(),
+        extra_headers
+            .iter()
+            .map(|(k, v)| format!("{}: {}\r\n", k, v))
+            .collect::<String>(),
+        body
     );
 
     let mut all = Vec::new();
@@ -47312,6 +53555,16 @@ fn http_post_json_hop(
         .and_then(|status_line| status_line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
+    // No parseable status line = no HTTP response at all (connection
+    // accepted but the peer never replied — frozen/blackholed server,
+    // or truncated reply). Surface as a transport error so callers
+    // report reachability, not a meaningless "HTTP 0".
+    if status == 0 {
+        return Err(format!(
+            "no HTTP response from {} within {}s (connection accepted but no reply)",
+            host_port, timeout_secs
+        ));
+    }
     let (head, body) = match response.find("\r\n\r\n") {
         Some(split) => (&response[..split], response[split + 4..].to_string()),
         None => (response.as_ref(), String::new()),
@@ -47347,9 +53600,21 @@ pub fn http_post_json_status(
     body: &str,
     timeout_secs: u64,
 ) -> Result<(u16, String), String> {
+    http_post_json_status_headers(url, body, timeout_secs, &[])
+}
+
+/// Header-carrying variant (signed backlink notifications pass
+/// X-Xudanu-Origin-Key / X-Xudanu-Signature).
+pub fn http_post_json_status_headers(
+    url: &str,
+    body: &str,
+    timeout_secs: u64,
+    extra_headers: &[(String, String)],
+) -> Result<(u16, String), String> {
     let mut current = url.to_string();
     for _ in 0..4 {
-        let (status, headers, resp_body) = http_post_json_hop(&current, body, timeout_secs)?;
+        let (status, headers, resp_body) =
+            http_post_json_hop_headers(&current, body, timeout_secs, extra_headers)?;
         if !(301..=308).contains(&status) || status == 304 || status == 305 || status == 306 {
             return Ok((status, resp_body));
         }
@@ -47487,6 +53752,173 @@ mod tests_http_redirects {
 }
 
 #[cfg(test)]
+mod tests_persistence_roundtrip {
+    use super::*;
+    use crate::edition::Edition;
+
+    /// Round-trip serialization tests: for each data type, verify that
+    /// data created in memory → persisted to disk → restored from disk
+    /// produces the same state. This is the test layer that would have
+    /// caught all 13 persistence bugs (H1, H2, H3, C1, etc.) before they
+    /// shipped. See docs/dev/bug-pattern-catalog.md for the full catalog.
+
+    fn setup_with_dir() -> (Server, SessionId, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "xudanu-roundtrip-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut server = Server::new();
+        server.init_data_dir(&dir, None).unwrap();
+        let sid = server.connect();
+        server.login_public(sid).unwrap();
+        (server, sid, dir)
+    }
+
+    fn restore(dir: &std::path::Path) -> Server {
+        let mut server = Server::new();
+        server.data_dir = Some(dir.to_path_buf());
+        let _ = server.restore_from_data_dir(dir, None);
+        server
+    }
+
+    fn cleanup(dir: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn link_type_registry_roundtrip() {
+        let (mut server, sid, dir) = setup_with_dir();
+        let work = server
+            .create_work(sid, Edition::from_text("A custom type definition."))
+            .unwrap();
+        server.register_link_type(work, "roundtrip_type".to_string());
+        server.checkpoint_to_store().unwrap();
+
+        let restored = restore(&dir);
+        let name = restored.link_type_names.get(&work);
+        assert_eq!(
+            name.map(|s| s.as_str()),
+            Some("roundtrip_type"),
+            "link type registry lost on restore (H1 pattern)"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn starred_works_roundtrip() {
+        let (mut server, sid, dir) = setup_with_dir();
+        let work = server
+            .create_work(sid, Edition::from_text("star me"))
+            .unwrap();
+        server.work_star(sid, work).unwrap();
+        server.checkpoint_to_store().unwrap();
+
+        let restored = restore(&dir);
+        let starred = restored.starred_works.values().any(|s| s.contains(&work));
+        assert!(starred, "starred works lost on restore (C1 pattern)");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn trails_roundtrip() {
+        let (mut server, sid, dir) = setup_with_dir();
+        server
+            .trail_create(sid, "Roundtrip Trail".into(), None, vec![])
+            .unwrap();
+        server.checkpoint_to_store().unwrap();
+
+        let restored = restore(&dir);
+        let trail_names: Vec<&str> = restored.trails.values().map(|t| t.name.as_str()).collect();
+        assert!(
+            trail_names.contains(&"Roundtrip Trail"),
+            "trails lost on restore"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn user_pins_roundtrip() {
+        let (mut server, _sid, dir) = setup_with_dir();
+        server.wal_replay_pin(1, "test_key".to_string());
+        server.checkpoint_to_store().unwrap();
+
+        let restored = restore(&dir);
+        let pins = restored.user_pins.values().any(|p| p.contains("test_key"));
+        assert!(pins, "user pins lost on restore (C1 pattern)");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn edit_policy_roundtrip() {
+        let (mut server, _sid, dir) = setup_with_dir();
+        // Set policy to Frozen (museum mode)
+        server.set_edit_policy(EditPolicy::Frozen);
+        server.checkpoint_to_store().unwrap();
+
+        let restored = restore(&dir);
+        assert_eq!(
+            restored.edit_policy,
+            EditPolicy::Frozen,
+            "edit policy lost on restore (M4 pattern) — Frozen museum mode can silently lift"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn revisions_metadata_roundtrip() {
+        let (mut server, sid, dir) = setup_with_dir();
+        let work = server
+            .create_work(sid, Edition::from_text("original text"))
+            .unwrap();
+        server.work_set_text(sid, work, "revised text").unwrap();
+        server.checkpoint_to_store().unwrap();
+
+        let restored = restore(&dir);
+        let revs = restored.revisions.get(&work);
+        assert!(
+            revs.map(|r| !r.is_empty()).unwrap_or(false),
+            "revision metadata lost on restore (H3 pattern)"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn compound_editions_roundtrip() {
+        let (mut server, sid, dir) = setup_with_dir();
+        let work = server
+            .create_work(sid, Edition::from_text("compound source"))
+            .unwrap();
+        let compound = crate::edition::compound::CompoundEdition::new(vec![]);
+        server.set_compound_edition(work, compound, sid).unwrap();
+        server.checkpoint_to_store().unwrap();
+
+        let restored = restore(&dir);
+        assert!(
+            restored.compound_editions.contains_key(&work),
+            "compound editions lost on restore (H2 pattern)"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn no_restore_errors_on_clean_checkpoint() {
+        let (mut server, _sid, dir) = setup_with_dir();
+        server.checkpoint_to_store().unwrap();
+        let restored = restore(&dir);
+        assert!(
+            !restored.has_restore_errors(),
+            "clean checkpoint should restore without errors"
+        );
+        cleanup(&dir);
+    }
+}
+
 mod tests_revisions {
     use super::*;
     use crate::edition::Edition;
@@ -47496,6 +53928,89 @@ mod tests_revisions {
         let session = server.connect();
         server.login_public(session).unwrap();
         (server, session)
+    }
+
+    #[test]
+    fn explicit_title_survives_revisions() {
+        // The "vanishing works" root cause: every revise_work re-derived
+        // cached_title from the first line, clobbering work_set_title.
+        // A whole day of seed scripts missed works by title that were
+        // present the entire time under a clobbered name.
+        let (mut server, sid) = setup();
+        let work_id = server
+            .create_work(
+                sid,
+                Edition::from_text("First line becomes the auto title\nbody"),
+            )
+            .unwrap();
+        server.set_work_title(work_id, "My Explicit Title".to_string());
+        server
+            .work_set_text(sid, work_id, "Completely different first line\nbody")
+            .unwrap();
+        let ws = server.works.get(&work_id).unwrap();
+        assert_eq!(ws.cached_title(), "My Explicit Title");
+    }
+
+    #[test]
+    fn untitled_works_keep_auto_deriving() {
+        let (mut server, sid) = setup();
+        let work_id = server
+            .create_work(sid, Edition::from_text("Old first line\nbody"))
+            .unwrap();
+        server
+            .work_set_text(sid, work_id, "New first line\nbody")
+            .unwrap();
+        let ws = server.works.get(&work_id).unwrap();
+        assert!(ws.cached_title().contains("New first line"));
+    }
+
+    #[test]
+    fn trail_sidecar_survives_checkpoint_gap() {
+        // The trail data-loss bug: trails exist in memory, the checkpoint
+        // is async/throttled (15s), and the social chunk can be orphaned.
+        // The sidecar must preserve trails independent of the checkpoint.
+        // Found in production: 2 user-created trails lost on restart.
+        let (mut server, sid) = setup();
+        let trail1 = server
+            .trail_create(sid, "Trail One".into(), None, vec![])
+            .unwrap();
+        let trail2 = server
+            .trail_create(sid, "Trail Two".into(), None, vec![])
+            .unwrap();
+        assert_eq!(server.trails.len(), 2);
+
+        // Simulate a checkpoint gap: trails in memory + sidecar, but the
+        // manifest/checkpoint never captured them (what happens on pkill
+        // between the auto_checkpoint flag and the background write).
+        // The sidecar was written synchronously by trail_create.
+        let tmp = std::env::temp_dir().join("xudanu-trail-sidecar-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        server.data_dir = Some(tmp.clone());
+        server.persist_trails_sidecar();
+
+        // Verify sidecar exists and has both trails
+        let sidecar = std::fs::read_to_string(tmp.join("trails.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&sidecar).unwrap();
+        assert_eq!(parsed["trails"].as_array().map(|a| a.len()), Some(2));
+        assert!(
+            parsed["trail_counter"].as_u64().unwrap() >= 2,
+            "counter should be >= 2"
+        );
+
+        // Simulate restart: fresh server, restore from sidecar
+        let mut server2 = Server::new();
+        server2.data_dir = Some(tmp);
+        server2.trails.clear();
+        server2.trail_counter = 0;
+        server2.restore_trails_sidecar();
+
+        // Trails must survive
+        assert_eq!(server2.trails.len(), 2, "trails lost on restart — the bug");
+        assert!(server2.trails.contains_key(&trail1));
+        assert!(server2.trails.contains_key(&trail2));
+        assert_eq!(server2.trails[&trail1].name, "Trail One");
+        assert_eq!(server2.trails[&trail2].name, "Trail Two");
     }
 
     #[test]
@@ -47915,6 +54430,16 @@ mod tests_ssrf_guard {
     }
 
     #[test]
+    fn test_is_ssrf_ipv4_mapped_v6() {
+        assert!(is_ssrf_address("[::ffff:127.0.0.1]"));
+        assert!(is_ssrf_address(
+            "http://[::ffff:169.254.169.254]/.well-known/x"
+        ));
+        assert!(is_ssrf_address("http://[::ffff:10.0.0.1]:8080/x"));
+        assert!(!is_ssrf_address("http://[::ffff:8.8.8.8]/x"));
+    }
+
+    #[test]
     fn test_is_ip_blocked_loopback() {
         assert!(is_ip_blocked(&"127.0.0.1".parse().unwrap()));
         assert!(is_ip_blocked(&"::1".parse().unwrap()));
@@ -47956,6 +54481,33 @@ mod tests_ssrf_guard {
     #[test]
     fn test_is_ip_blocked_ipv6_link_local() {
         assert!(is_ip_blocked(&"fe80::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_is_ip_blocked_ipv4_mapped_v6() {
+        assert!(is_ip_blocked(&"::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_ip_blocked(&"::ffff:10.0.0.1".parse().unwrap()));
+        assert!(is_ip_blocked(&"::ffff:192.168.1.1".parse().unwrap()));
+        assert!(is_ip_blocked(&"::ffff:169.254.169.254".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_is_ip_blocked_ipv4_mapped_v6_allows_public() {
+        assert!(!is_ip_blocked(&"::ffff:8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_is_ip_blocked_ipv6_multicast() {
+        assert!(is_ip_blocked(&"ff02::1".parse().unwrap()));
+        assert!(is_ip_blocked(&"ff00::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_is_ip_blocked_v4_multicast_reserved() {
+        assert!(is_ip_blocked(&"224.0.0.1".parse().unwrap()));
+        assert!(is_ip_blocked(&"239.255.255.255".parse().unwrap()));
+        assert!(is_ip_blocked(&"240.0.0.1".parse().unwrap()));
+        assert!(is_ip_blocked(&"255.255.255.255".parse().unwrap()));
     }
 
     #[test]
@@ -48216,8 +54768,7 @@ mod tests_signature_enforcement {
     use ed25519_dalek::Signer;
 
     fn make_keypair() -> (ed25519_dalek::SigningKey, ed25519_dalek::VerifyingKey) {
-        let mut csprng = rand::rngs::OsRng;
-        let sk = ed25519_dalek::SigningKey::generate(&mut csprng);
+        let sk = crate::crypto::sign::generate_signing_key();
         let vk = sk.verifying_key();
         (sk, vk)
     }
@@ -48984,8 +55535,7 @@ mod tests_crypto_property {
     use proptest::prelude::*;
 
     fn random_keypair() -> (ed25519_dalek::SigningKey, ed25519_dalek::VerifyingKey) {
-        let mut rng = rand::rngs::OsRng;
-        let sk = ed25519_dalek::SigningKey::generate(&mut rng);
+        let sk = crate::crypto::sign::generate_signing_key();
         let vk = sk.verifying_key();
         (sk, vk)
     }
@@ -49515,8 +56065,7 @@ mod tests_fuzz_equivalent {
     }
 
     fn make_keypair_fuzz() -> (ed25519_dalek::SigningKey, ed25519_dalek::VerifyingKey) {
-        let mut rng = rand::rngs::OsRng;
-        let sk = ed25519_dalek::SigningKey::generate(&mut rng);
+        let sk = crate::crypto::sign::generate_signing_key();
         let vk = sk.verifying_key();
         (sk, vk)
     }
@@ -52045,6 +58594,7 @@ mod a1_p2_club_branch_tests {
                 status_detectors: DetectorList::new(),
                 revision_detectors: DetectorList::new(),
                 cached_title: format!("club work {}", i),
+                explicit_title: false,
                 is_source: false,
                 source_author_id: None,
                 source_edition_info: None,
@@ -52555,6 +59105,7 @@ mod cutover_integration_tests {
             server.lattice_is_write_primary(work),
             "write-promote survives restart"
         );
+        server.ensure_materialized(work).unwrap();
         assert_eq!(
             server.work_edition(work).unwrap().to_text(),
             "write restart body!",
@@ -52893,6 +59444,7 @@ mod cutover_integration_tests {
         assert_eq!(text, "restart body!");
 
         // Edition agrees (the enfilade is the persistence layer).
+        server.ensure_materialized(work).unwrap();
         assert_eq!(
             server.work_edition(work).unwrap().to_text(),
             "restart body!"

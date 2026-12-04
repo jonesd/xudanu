@@ -1577,8 +1577,8 @@ mod tests {
     #[test]
     fn span_survives_edit_inside_author_region() {
         use ed25519_dalek::SigningKey;
-        let author_a = SigningKey::generate(&mut rand::rngs::OsRng);
-        let author_b = SigningKey::generate(&mut rand::rngs::OsRng);
+        let author_a = crate::crypto::sign::generate_signing_key();
+        let author_b = crate::crypto::sign::generate_signing_key();
         let text_a = "AAAA".repeat(30);
         let text_b = "BBBB".repeat(30);
 

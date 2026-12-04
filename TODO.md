@@ -45,6 +45,38 @@ could cause noticeable latency spikes every 50th operation.
 or tokio task. Use a `Mutex` or `RwLock` to avoid writing during concurrent mutations.
 Alternatively, snapshot the state (clone the serializable parts) and write asynchronously.
 
+### Migrate to curve25519-dalek 5.1+ (RUSTSEC-2026-0620) — DONE 2026-12-03
+
+**Status:** Complete. The workspace now resolves curve25519-dalek 5.1.0
+via ed25519-dalek 3.0 / x25519-dalek 3.0; `cargo audit` passes with an
+empty ignore list (`.cargo/audit.toml`).
+
+What the migration changed:
+
+- `ed25519-dalek` 2 → 3 (workspace root + legacy tree) and
+  `x25519-dalek` 2.0 → 3.0 (legacy tree), together — any 2.x dalek
+  would have kept curve 4.1.3 in the unified lockfile.
+- `rand` stays at 0.8 by design: ed25519-dalek 3's `generate` wants
+  rand_core 0.10 traits, so every `SigningKey::generate(&mut OsRng)`
+  site became a seed + `from_bytes` call (the pattern
+  `crypto::sign::generate_signing_key()` already used). No import
+  churn, no rand major bump.
+- wasm target-gated `getrandom` pins moved 0.2/`js` → 0.4/`wasm_js`
+  (legacy tree + `crates/wasm`) for ed25519-dalek 3's getrandom.
+- The `rand_core` feature was dropped from both ed25519-dalek deps.
+
+Data compatibility, verified empirically (deterministic RFC 8032 test
+vector signed under 2.2.0 and 3.0.0): key and signature bytes are
+bit-identical across the boundary, and every persisted format in the
+server is raw bytes (key_history, rotation proofs, chunk store, locks,
+identities' custom serde) — unaffected. ONE format delta exists:
+`ed25519_dalek::Signature`'s own serde now writes a hex string in JSON
+where 2.x wrote a 64-number array. The only type affected is the
+unreleased new-engine `Change::signature` (crates/types) — no
+production data uses it, but if that engine gains a persistence layer,
+give the field a raw-bytes serde module first (see
+`server_identity.rs::signature_serde` for the pattern).
+
 ## v0.2 (medium-term)
 
 ### Related Concepts persistence

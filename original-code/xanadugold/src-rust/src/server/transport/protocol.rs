@@ -181,6 +181,22 @@ pub enum OperationCode {
     WorkStar,
     WorkSetSource,
     WebFetchSanitize,
+    WebShadow,
+    DetectorCreate,
+    DetectorList,
+    DetectorAck,
+    DetectorDelete,
+    /// Signed backup manifest: digest every file in the data dir,
+    /// sign the manifest head with the server key. Detects any
+    /// downstream modification of offsite copies.
+    BackupManifest,
+    RestoreExamples,
+    ContentSets,
+    ContentSetRecord,
+    /// FR-86: LLM as reader-critic — propose typed connections
+    /// for a work (server-side LLM; human confirms before links
+    /// are created).
+    LlmProposeConnections,
     LatticeShadowEnroll,
     LatticeShadowStatus,
     LatticeShadowClear,
@@ -190,6 +206,7 @@ pub enum OperationCode {
     LatticeWriteDemote,
     SuggestionQuery,
     SuggestionConfigSet,
+    PasteMatchCheck,
     RevisionCompare,
     OtsAnchorStatus,
     OtsAnchorSetEnabled,
@@ -286,6 +303,7 @@ pub enum OperationCode {
     LinkEndAddAttachment,
     LinkEndRemoveAttachment,
     LinkSetTypes,
+    LinkSetRespondsTo,
     LinkTypeRegister,
     LinkTypeList,
     LinkQuery,
@@ -305,6 +323,7 @@ pub enum OperationCode {
     CompoundFollowBack,
     CompoundResolveSegments,
     WorkDiffRegions,
+    ReuseGraph,
 
     ServerStats,
     MetricsSnapshot,
@@ -450,10 +469,24 @@ pub enum OperationCode {
     AdminEditPolicySet,
     AdminSessionKick,
     AdminAuditTail,
+    AdminSecurityLogVerify,
     AdminClubsList,
     AdminGrantAdmin,
     AdminRevokeAdmin,
     AdminNetworkStatus,
+    AdminLicensePosture,
+    TranslateCapabilities,
+    AdminRateLimitGet,
+    AdminRateLimitSet,
+    TranslationSubmit,
+    TranslationEndorse,
+    TranslationUnendorse,
+    TranslationList,
+    SkillClaimSubmit,
+    SkillEndorse,
+    SkillUnendorse,
+    SkillList,
+    SkillClaimRetract,
     AdminServerProbe,
     #[cfg(feature = "serde")]
     CrossServerResolve,
@@ -580,6 +613,7 @@ impl OperationCode {
         (0x0366, OperationCode::LatticeWriteDemote),
         (0x0358, OperationCode::SuggestionQuery),
         (0x0359, OperationCode::SuggestionConfigSet),
+        (0x0367, OperationCode::PasteMatchCheck),
         (0x035a, OperationCode::RevisionCompare),
         (0x035b, OperationCode::OtsAnchorStatus),
         (0x035c, OperationCode::OtsAnchorSetEnabled),
@@ -691,6 +725,7 @@ impl OperationCode {
         (0x0808, OperationCode::CompoundFollowBack),
         (0x080a, OperationCode::CompoundResolveSegments),
         (0x0805, OperationCode::WorkDiffRegions),
+        (0x080b, OperationCode::ReuseGraph),
         (0x0601, OperationCode::ServerStats),
         (0x0602, OperationCode::MetricsSnapshot),
         (0x0901, OperationCode::BlobUpload),
@@ -841,6 +876,31 @@ impl OperationCode {
         (0x0f14, OperationCode::AdminEditPolicySet),
         (0x0f15, OperationCode::AdminSessionKick),
         (0x0f16, OperationCode::AdminAuditTail),
+        (0x0f20, OperationCode::AdminSecurityLogVerify),
+        (0x0f21, OperationCode::WebShadow),
+        (0x0f22, OperationCode::DetectorCreate),
+        (0x0f23, OperationCode::DetectorList),
+        (0x0f24, OperationCode::DetectorAck),
+        (0x0f25, OperationCode::DetectorDelete),
+        (0x0f26, OperationCode::BackupManifest),
+        (0x0f27, OperationCode::RestoreExamples),
+        (0x0f28, OperationCode::ContentSets),
+        (0x0f29, OperationCode::ContentSetRecord),
+        (0x0f2a, OperationCode::LlmProposeConnections),
+        (0x0f2b, OperationCode::LinkSetRespondsTo),
+        (0x0f2c, OperationCode::AdminLicensePosture),
+        (0x0f2d, OperationCode::TranslateCapabilities),
+        (0x0f2e, OperationCode::AdminRateLimitGet),
+        (0x0f2f, OperationCode::AdminRateLimitSet),
+        (0x0f30, OperationCode::TranslationSubmit),
+        (0x0f31, OperationCode::TranslationEndorse),
+        (0x0f32, OperationCode::TranslationUnendorse),
+        (0x0f33, OperationCode::TranslationList),
+        (0x0f34, OperationCode::SkillClaimSubmit),
+        (0x0f35, OperationCode::SkillEndorse),
+        (0x0f36, OperationCode::SkillUnendorse),
+        (0x0f37, OperationCode::SkillList),
+        (0x0f38, OperationCode::SkillClaimRetract),
         (0x0f17, OperationCode::AdminClubsList),
         (0x0f18, OperationCode::AdminGrantAdmin),
         (0x0f19, OperationCode::AdminRevokeAdmin),
@@ -858,6 +918,35 @@ impl OperationCode {
             .iter()
             .find(|(c, _)| *c == code)
             .map(|(_, v)| v.clone())
+    }
+
+    /// Safe wire-code allocation for NEW operations: the next code
+    /// ABOVE the highest used code in `[floor, ceiling]`. Append-only
+    /// by design — old gaps stay gaps (they may be reserved for
+    /// historical layouts), and allocation stays monotonic within a
+    /// block. Use this, never hand-pick a code (the table predates
+    /// this helper with 26 historical duplicate codes;
+    /// `op_code_table_is_sound` catches collisions, this prevents
+    /// them).
+    ///
+    /// When registering a new op: run `OperationCode::next_free_code`
+    /// in a test or scratch main, use the returned code, and update
+    /// `next_free_code_matches_current_allocation` so the tripwire
+    /// stays honest.
+    pub fn next_free_code(floor: u16, ceiling: u16) -> Option<u16> {
+        let mut max = floor.saturating_sub(1); // empty block → allocate at floor
+        for (c, _) in Self::OP_CODE_TABLE {
+            if *c >= floor && *c <= ceiling && *c > max {
+                max = *c;
+            }
+        }
+        let candidate = max.checked_add(1).filter(|c| *c <= ceiling)?;
+        let taken = Self::OP_CODE_TABLE.iter().any(|(t, _)| *t == candidate);
+        if taken {
+            None
+        } else {
+            Some(candidate)
+        }
     }
 
     pub fn to_u16(self) -> u16 {
@@ -1032,6 +1121,60 @@ pub enum WireRequest {
         )]
         title: Option<String>,
     },
+    /// FR-79 Stage 1: create (or return) a web shadow — a
+    /// content-addressed mirror of a fetched page, stored as a work of
+    /// kind WebShadow. Idempotent by URL; refresh appends a revision.
+    WebShadow {
+        url: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        refresh: Option<bool>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        max_chars: Option<u64>,
+    },
+    /// FR-80: post a detector — a persistent watch on a work. Link
+    /// detectors collect new links landing on the work (optionally
+    /// filtered by a SET of types, direction, and authoring clubs);
+    /// revision detectors collect new revisions. The match is a
+    /// predicate object, never a single value (Gold's FeFillDetector
+    /// matched one exact element; Miller's link detectors one type —
+    /// the limitation this shape exists to avoid).
+    DetectorCreate {
+        work_id: BeId,
+        /// "links" | "revisions"
+        kind: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        r#match: Option<DetectorMatchWire>,
+    },
+    DetectorList {},
+    BackupManifest {},
+    RestoreExamples {},
+    ContentSets {},
+    ContentSetRecord {
+        name: String,
+        version: String,
+    },
+    /// FR-86: LLM as reader-critic — ask the server's LLM to read
+    /// a work and its connected works, then propose typed
+    /// connections. The proposals return for human confirm/edit/
+    /// reject; no links are created by this op.
+    LlmProposeConnections {
+        work_id: BeId,
+    },
+    DetectorAck {
+        detector_id: u64,
+    },
+    DetectorDelete {
+        detector_id: u64,
+    },
     LatticeShadowEnroll {
         work_id: BeId,
     },
@@ -1057,6 +1200,9 @@ pub enum WireRequest {
     },
     SuggestionConfigSet {
         enabled: bool,
+    },
+    PasteMatchCheck {
+        text: String,
     },
     RevisionCompare {
         work_id: BeId,
@@ -1491,6 +1637,14 @@ pub enum WireRequest {
         link_id: BeId,
         link_types: Vec<u64>,
     },
+    /// FR-85 Phase 3: mark (or clear, with None) this link as a
+    /// response to another link — exact argument-chain semantics.
+    /// The chain computation prefers the property and falls back to
+    /// the client heuristic for legacy links.
+    LinkSetRespondsTo {
+        link_id: BeId,
+        responds_to: Option<BeId>,
+    },
     LinkTypeRegister {
         type_id: u64,
         name: String,
@@ -1560,6 +1714,20 @@ pub enum WireRequest {
     WorkDiffRegions {
         work_a: BeId,
         work_b: BeId,
+    },
+    /// FR-164: corpus-wide reuse graph — invert the reuse index into
+    /// work-to-work transclusion edges (reuser, source, is_direct,
+    /// span_count, origin_server for remote reusers), filterable by
+    /// endpoint work and directness, paginated.
+    ReuseGraph {
+        source: Option<BeId>,
+        reuser: Option<BeId>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        direct_only: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        offset: u64,
+        #[cfg_attr(feature = "serde", serde(default))]
+        limit: u64,
     },
 
     ServerStats,
@@ -2114,6 +2282,12 @@ pub enum WireRequest {
     },
     #[cfg(feature = "serde")]
     AdminAuditTail,
+    /// Authoritative security/attribution chain verification (the
+    /// full walk, same as the verify-security-log CLI). Admin-gated.
+    /// Read-only. The audit tail's quick check may warn; only this
+    /// op's result may carry a tampering verdict.
+    #[cfg(feature = "serde")]
+    AdminSecurityLogVerify,
     #[cfg(feature = "serde")]
     AdminGrantAdmin {
         club_id: BeId,
@@ -2124,6 +2298,96 @@ pub enum WireRequest {
     },
     #[cfg(feature = "serde")]
     AdminNetworkStatus,
+    #[cfg(feature = "serde")]
+    AdminLicensePosture,
+    TranslateCapabilities,
+    /// Admin view of the public-read rate limiter: current per-IP
+    /// budget, window, and tracked-IP counts.
+    #[cfg(feature = "serde")]
+    AdminRateLimitGet,
+    /// Admin adjustment of the public-read per-IP budget. Takes
+    /// effect immediately, is audit-logged, and resets at restart to
+    /// the default (120) or XUDANU_RATE_GET_LIMIT.
+    #[cfg(feature = "serde")]
+    AdminRateLimitSet {
+        get_limit: u32,
+    },
+    /// FR-155 Stage A: submit a whole-document, span-aligned human
+    /// rendition. Validation anchors to the source: every
+    /// translatable span must be covered exactly once and every
+    /// source hash must match the work's current text.
+    #[cfg(feature = "serde")]
+    TranslationSubmit {
+        /// Work id as lowercase hex (the public API's addressing).
+        work_id: String,
+        target_lang: String,
+        /// FR-24 license the translator declares for the rendition.
+        license: String,
+        /// Engine model the translator started from, if any.
+        #[cfg_attr(feature = "serde", serde(default))]
+        derived_from_model: Option<String>,
+        spans: Vec<HumanSpanPayload>,
+    },
+    /// Endorse a human submission (one per identity, two-person rule
+    /// enforced; moves it to human-reviewed).
+    #[cfg(feature = "serde")]
+    TranslationEndorse {
+        submission: String,
+    },
+    /// Retract an endorsement.
+    #[cfg(feature = "serde")]
+    TranslationUnendorse {
+        submission: String,
+    },
+    /// Human submissions for (work, lang), strongest first.
+    #[cfg(feature = "serde")]
+    TranslationList {
+        work_id: String,
+        lang: String,
+    },
+    /// FR-158 Stage A: file a skills claim about yourself, anchored
+    /// to evidence artifacts. Subject must be the caller (self-
+    /// claims only in this stage); peers endorse via skill_endorse.
+    /// `supersedes` optionally points at the claim this one
+    /// corrects (the claim's id is its content, so a changed claim
+    /// is a different claim).
+    #[cfg(feature = "serde")]
+    SkillClaimSubmit {
+        subject: u64,
+        skill: String,
+        summary: String,
+        evidence: Vec<SkillEvidencePayload>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        supersedes: Option<String>,
+    },
+    /// Endorse a skills claim (one per identity, two-person rule;
+    /// moves it claimed → verified).
+    #[cfg(feature = "serde")]
+    SkillEndorse {
+        claim: String,
+    },
+    /// Retract a skills endorsement.
+    #[cfg(feature = "serde")]
+    SkillUnendorse {
+        claim: String,
+    },
+    /// Claims by club or by skill — exactly one filter required.
+    /// The by-skill form is the expertise-location query.
+    #[cfg(feature = "serde")]
+    SkillList {
+        #[cfg_attr(feature = "serde", serde(default))]
+        club: Option<u64>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        skill: Option<String>,
+    },
+    /// Retract your own claim — subject-only, and only while it has
+    /// zero endorsements: once someone vouched, it is social fact,
+    /// not just the subject's assertion (the two-person rule's
+    /// symmetry).
+    #[cfg(feature = "serde")]
+    SkillClaimRetract {
+        claim: String,
+    },
     #[cfg(feature = "serde")]
     AdminServerProbe {
         server_key: String,
@@ -2221,6 +2485,7 @@ impl WireRequest {
             self,
             Self::SessionConnect
                 | Self::WorkGetEdition { .. }
+                | Self::TranslateCapabilities
                 | Self::WorkIsGrabbed { .. }
                 | Self::WorkGrabber { .. }
                 | Self::WorkGrabWaiters { .. }
@@ -2243,6 +2508,7 @@ impl WireRequest {
                 | Self::WorkEndorsements { .. }
                 | Self::WorkSummary { .. }
                 | Self::WorkVersionTimeline { .. }
+                | Self::ReuseGraph { .. }
                 | Self::EditionGet { .. }
                 | Self::EditionEndorsements { .. }
                 | Self::EditionVisibleEndorsements { .. }
@@ -2448,6 +2714,7 @@ pub enum ResponseValue {
     CrossServerBacklinksResult(Vec<CrossServerBacklinkPayload>),
     ExcerptPositions(Vec<ExcerptPositionPayload>),
     TransclusionResults(Vec<TransclusionResultPayload>),
+    ReuseGraphResult(ReuseGraphPayload),
     WorkIds(Vec<BeId>),
     TextTransclusionResults(Vec<TextTransclusionResultPayload>),
     RenderedTransclusions(Vec<RenderedElementPayload>),
@@ -2821,6 +3088,25 @@ pub enum ResponseValue {
     },
 
     WebFetchSanitizeResult(WebFetchSanitizePayload),
+    WebShadowResult(WebShadowPayload),
+    DetectorCreateResult(DetectorInfoPayload),
+    DetectorListResult {
+        detectors: Vec<DetectorInfoPayload>,
+    },
+    DetectorAckResult {
+        acked: u64,
+    },
+    DetectorDeleteResult {
+        deleted: bool,
+    },
+    BackupManifestResult(BackupManifestPayload),
+    RestoreExamplesResult {
+        seeded: u64,
+    },
+    ContentSetsResult {
+        sets: serde_json::Value,
+    },
+    ContentSetRecordResult {},
 
     SourceDetectResult {
         source_type: String,
@@ -3163,6 +3449,11 @@ pub struct WorkListEntry {
     pub is_grabbed: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub char_count: u64,
+    /// FR-79: the work's kind (document, note, web-shadow, …) so
+    /// clients can render kind-specific chrome (the shadow banner)
+    /// without a second round trip.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kind: String,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "String::is_empty")
@@ -3209,6 +3500,16 @@ pub struct WorkListEntry {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub content_crum: Option<String>,
+    /// Abstract rung (semantic zoom): first ~140 chars of the work's
+    /// text, whitespace-collapsed — the "medium" size between title
+    /// and full document for library rows and hover popups. Empty
+    /// for very large works (graceful title-only) and hand-built
+    /// payloads.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "String::is_empty")
+    )]
+    pub preview: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3234,6 +3535,44 @@ pub struct CrossServerTransclusionPayload {
     pub text_len: u64,
 }
 
+/// One evidence reference inside a `SkillClaimSubmit` — the
+/// artifact a skills claim anchors to. `work_id` is the work's hex
+/// id; `note` says what about it demonstrates the skill.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillEvidencePayload {
+    pub work_id: String,
+    pub note: String,
+}
+
+/// One translated span inside a `TranslationSubmit`. `source_hash`
+/// is blake3 of the exact source text translated — the server
+/// re-checks it against the work's current spans; a mismatch means
+/// the source changed and the submission is rejected (retranslate).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HumanSpanPayload {
+    pub char_start: usize,
+    pub char_end: usize,
+    pub source_hash: String,
+    pub rendition: String,
+}
+
+/// One endorser on a link: the club, its display name (resolved
+/// server-side so clients avoid N+1 lookups), the endorsement kind,
+/// and when. Names are presentation-only; the trust claim is the
+/// club id — the viewer decides whose vouches they weigh.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkEndorserPayload {
+    pub club_id: BeId,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub name: Option<String>,
+    /// "vouch" | "author" | "type"
+    pub kind: String,
+    pub timestamp: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkPayload {
     pub link_id: BeId,
@@ -3246,6 +3585,14 @@ pub struct LinkPayload {
     /// never as a broken link.
     #[cfg_attr(feature = "serde", serde(default))]
     pub is_open: bool,
+    /// Reputation surfacing (Miller 1994): who vouched for this link.
+    /// Named endorsers first, counts secondary — sybils can mint
+    /// identities but can't become someone the viewer already trusts.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub endorsements: Vec<LinkEndorserPayload>,
     pub origin_ref: Option<HyperRefPayload>,
     pub destination_ref: Option<HyperRefPayload>,
     /// Ghost metadata for the origin endpoint (archived state + title + owner),
@@ -3296,6 +3643,13 @@ pub struct LinkPayload {
     /// True when at least one vouch has been withdrawn (contested).
     #[cfg_attr(feature = "serde", serde(default))]
     pub link_contested: bool,
+    /// FR-85 Phase 3: the link this link responds to, when it is a
+    /// response in an argument chain (exact semantics).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub responds_to: Option<BeId>,
     /// All named ends on the link (including LeftEnd/RightEnd + any custom ends).
     #[cfg_attr(
         feature = "serde",
@@ -3354,6 +3708,30 @@ pub struct LinkPayload {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub cross_server_notify_error: Option<String>,
+    /// Derived navigation view: where a click on this link's marker
+    /// should land, from the REQUESTING work's perspective (the far
+    /// main end's work + span, delivered as one unit). Bakes the
+    /// work/span pairing into the server so clients never assemble
+    /// it themselves — mixing a work id from one end with span
+    /// coordinates from another produced nonsense navigations (the
+    /// gathered-end bug class). Present only when a complete target
+    /// exists; absent otherwise (clients fall back to their own
+    /// derivation).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub jump_target: Option<JumpTargetPayload>,
+}
+
+/// A complete, self-consistent navigation target: the span lives IN
+/// work_id. All three fields present or the whole target is absent —
+/// half-pairs cannot exist by construction.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JumpTargetPayload {
+    pub work_id: BeId,
+    pub start: i64,
+    pub end: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4348,6 +4726,23 @@ pub struct TransclusionResultPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReuseEdgePayload {
+    pub reuser: BeId,
+    pub source: BeId,
+    pub is_direct: bool,
+    pub span_count: u64,
+    /// Present when the reuser is a remote work (the id names a work
+    /// on `origin_server`, not a local one).
+    pub origin_server: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReuseGraphPayload {
+    pub total: u64,
+    pub edges: Vec<ReuseEdgePayload>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextTransclusionResultPayload {
     pub work_id: BeId,
     pub owner: Option<BeId>,
@@ -4517,6 +4912,10 @@ pub struct ServerInfoPayload {
     pub version: String,
     pub session_count: usize,
     pub work_count: usize,
+    /// Soft-deleted (archived) works — reversible deletions. Admins
+    /// need corpus-churn visibility: deletions are quiet otherwise.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub archived_work_count: usize,
     pub club_count: usize,
     pub edition_count: usize,
     pub is_accepting_connections: bool,
@@ -4539,6 +4938,97 @@ pub struct WebFetchSanitizePayload {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub imported_work_id: Option<BeId>,
+}
+
+/// FR-79 web shadow result: everything the client needs to render the
+/// honest banner and know which revision spans anchor to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebShadowPayload {
+    pub work_id: BeId,
+    /// BLAKE3 of the sanitized text — the content's identity.
+    pub content_hash: String,
+    pub final_url: String,
+    pub fetched_at: u64,
+    /// The revision number spans should reference; survives refreshes.
+    pub anchor_revision: u64,
+    /// True when this call created the shadow (vs returning existing).
+    pub created: bool,
+    /// True when refresh fetched changed content and appended a
+    /// revision. False on refresh with unchanged content.
+    pub revised: bool,
+}
+
+/// FR-80: the detector match predicate. Additive by design — clients
+/// treat unknown fields as "no additional filter", so span-level
+/// (region), authority, and endorsement fields can arrive later
+/// without a wire break (the fossil engine's RecorderQuery already
+/// models them).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectorMatchWire {
+    /// A SET of link type ids — empty/absent means ALL types. Never a
+    /// single value (see FR-80: Gold's single-value limitation).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_types: Vec<u64>,
+    /// "in" (links landing on the work), "out" (links from it),
+    /// "any". Absent = "in".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    /// Only collect links authored by these clubs. Absent = anyone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_clubs: Vec<BeId>,
+}
+
+/// One collected hit: what fired, when, and who did it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectorHitPayload {
+    pub at: u64,
+    pub link_id: Option<u64>,
+    pub by_club: Option<BeId>,
+    pub revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectorInfoPayload {
+    pub detector_id: u64,
+    pub work_id: BeId,
+    /// "links" | "revisions"
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#match: Option<DetectorMatchWire>,
+    pub created_at: u64,
+    /// Hits since the last ack (the unread collection).
+    pub hits: Vec<DetectorHitPayload>,
+    pub unread: u64,
+}
+
+/// Signed backup manifest: every file in the data dir at a point in
+/// time, BLAKE3-digested, with the manifest's own head hash signed
+/// by the server's Ed25519 key. Ships with offsite copies so ANY
+/// downstream modification (bitrot, bad transfer, ransomware on the
+/// backup box, third-party edits) is detectable — and each backup
+/// generation is individually identifiable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupManifestEntry {
+    /// Path relative to the data dir, forward slashes.
+    pub path: String,
+    pub size: u64,
+    /// BLAKE3 of file contents, hex.
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupManifestPayload {
+    pub created_at: u64,
+    pub file_count: u64,
+    /// BLAKE3 of the canonical manifest body (everything except this
+    /// head/signature/public-key block), hex — the signed value.
+    pub head: String,
+    /// Ed25519 signature over the head, hex.
+    pub signature: String,
+    /// Server verifying key at signing time, hex (also verifiable
+    /// against key_history epochs).
+    pub public_key: String,
+    pub files: Vec<BackupManifestEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4581,6 +5071,7 @@ pub enum ErrorCode {
     Unauthorized,
     ServerShuttingDown,
     NotAcceptingConnections,
+    RateLimited,
     IrrevocablyRemoved,
     #[cfg(feature = "serde")]
     ProvJsonExportFailed,
@@ -4926,6 +5417,46 @@ mod lattice_shadow_wire_tests {
     use super::*;
 
     #[test]
+    fn op_codes_globally_unique() {
+        let mut seen: std::collections::HashMap<u16, String> = std::collections::HashMap::new();
+        for (wire, code) in OperationCode::OP_CODE_TABLE {
+            let name = format!("{:?}", code);
+            if let Some(prev) = seen.get(wire) {
+                let max = OperationCode::OP_CODE_TABLE
+                    .iter()
+                    .map(|(w, _)| *w)
+                    .max()
+                    .unwrap();
+                panic!(
+                    "OP CODE COLLISION: 0x{:04X} maps to both {} and {}.\n\
+                     Fix: use OperationCode::next_free_code(0x0300, 0x03FF) — never hand-pick.\n\
+                     Current highest: 0x{:04X}",
+                    wire, prev, name, max
+                );
+            }
+            seen.insert(*wire, name);
+        }
+    }
+
+    #[test]
+    fn next_free_code_is_above_all_used() {
+        let next = OperationCode::next_free_code(0x0300, 0x03FF)
+            .expect("next_free_code should return a value");
+        let max_used = OperationCode::OP_CODE_TABLE
+            .iter()
+            .map(|(w, _)| *w)
+            .filter(|w| *w >= 0x0300 && *w <= 0x03FF)
+            .max()
+            .unwrap_or(0x0300);
+        assert!(
+            next > max_used,
+            "next_free_code (0x{:04X}) must be above the highest used code (0x{:04X})",
+            next,
+            max_used
+        );
+    }
+
+    #[test]
     fn op_codes_round_trip() {
         for code in [
             OperationCode::LatticeShadowEnroll,
@@ -4937,6 +5468,7 @@ mod lattice_shadow_wire_tests {
             OperationCode::LatticeWriteDemote,
             OperationCode::SuggestionQuery,
             OperationCode::SuggestionConfigSet,
+            OperationCode::PasteMatchCheck,
             OperationCode::RevisionCompare,
             OperationCode::OtsAnchorStatus,
             OperationCode::OtsAnchorSetEnabled,
@@ -4984,6 +5516,23 @@ mod lattice_shadow_wire_tests {
     }
 
     #[test]
+    fn next_free_code_matches_current_allocation() {
+        // Allocation tripwire: the next free code in the 0x0f00 admin/
+        // API block. When you register a new op there, this test fails
+        // until you update the expectation — forcing you to have used
+        // the allocator rather than hand-picking.
+        let next = OperationCode::next_free_code(0x0f00, 0x0fff)
+            .expect("the 0x0f00 block must not be exhausted");
+        assert_eq!(
+            next, 0x0f39,
+            "next free 0x0f-block code moved — update this expectation after registering"
+        );
+        // The helper's result is by construction absent from the table.
+        let taken = OperationCode::OP_CODE_TABLE.iter().any(|(c, _)| *c == next);
+        assert!(!taken);
+    }
+
+    #[test]
     fn shadow_codes_do_not_collide() {
         // The three new codes must be unique among all decodes.
         let targets = [
@@ -5007,6 +5556,7 @@ mod lattice_shadow_wire_tests {
             (0x0364, OperationCode::WorkDuplicate),
             (0x0365, OperationCode::LatticeWritePromote),
             (0x0366, OperationCode::LatticeWriteDemote),
+            (0x0367, OperationCode::PasteMatchCheck),
         ];
         for (wire, want) in targets {
             assert_eq!(OperationCode::from_u16(wire), Some(want));

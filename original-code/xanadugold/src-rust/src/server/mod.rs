@@ -8,6 +8,9 @@ pub mod club;
 pub mod crdt_manager;
 #[cfg(feature = "server")]
 pub mod detector;
+pub mod detectors;
+#[cfg(feature = "server")]
+pub mod epub;
 #[cfg(feature = "server")]
 pub mod error;
 #[cfg(feature = "server")]
@@ -19,23 +22,38 @@ pub mod identity;
 #[cfg(feature = "server")]
 pub mod keymaster;
 #[cfg(feature = "server")]
+pub mod license;
+#[cfg(feature = "server")]
 pub mod lock;
+#[cfg(feature = "server")]
+pub mod mcp;
+#[cfg(feature = "server")]
+pub mod mcp_ws;
 #[cfg(feature = "server")]
 pub mod otree_crdt;
 #[cfg(feature = "server")]
 pub mod rate_limiter;
+#[cfg(feature = "server")]
+pub mod skills;
+#[cfg(feature = "server")]
+pub mod translate;
 
 pub mod daily_history;
 pub mod forensics;
 pub mod hg_profile;
 pub mod ots_anchor;
+pub mod overlay_anchor;
 pub mod reuse_match;
+pub mod stylometric;
+pub mod stylometric_cross_tests;
 
 #[cfg(feature = "server")]
 pub mod ollama;
 pub mod seed_compound_demo;
 #[cfg(feature = "server")]
 pub mod seed_demo;
+#[cfg(feature = "server")]
+pub mod seed_gallery;
 pub mod server;
 pub mod server_directory;
 #[cfg(feature = "server")]
@@ -47,6 +65,7 @@ pub mod source_matcher;
 
 #[cfg(feature = "server")]
 pub mod transport;
+pub mod upgrade;
 
 #[cfg(feature = "server")]
 pub mod verification;

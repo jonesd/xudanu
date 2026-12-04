@@ -1,0 +1,14 @@
+# cargo-audit policy (read by `cargo audit` from the repo root).
+# CI's audit gate fails only on vulnerabilities; unmaintained/unsound/
+# yanked warnings stay non-failing by default.
+#
+# Any ignore entry must carry its justification and a removal plan —
+# keep entries rare and short-lived.
+
+[advisories]
+ignore = []
+
+# 2026-12-03: the RUSTSEC-2026-0620 exception (curve25519-dalek
+# AVX-512) is closed — the workspace moved to ed25519-dalek 3.0 /
+# x25519-dalek 3.0 (curve25519-dalek 5.1.0) in the dalek 2->3
+# migration; see the TODO.md history and the migration commit.

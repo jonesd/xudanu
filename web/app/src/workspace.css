@@ -133,6 +133,38 @@
   cursor: pointer;
 }
 
+/* Back along the reading path (work + position stack). Sits between
+   the brand and search; disabled at the path's start. */
+.ws-nav-history {
+  display: inline-flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.ws-nav-back {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
+  /* Reading-path affordance: darker than body text-dim — it must
+     read as a button, not decoration. */
+  color: var(--text-strong, var(--text, #e6edf3));
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.ws-nav-back:hover:not(:disabled) {
+  background: var(--surface-hover, rgba(139, 148, 158, 0.12));
+  border-color: var(--border-strong, var(--border));
+}
+.ws-nav-back:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
 .ws-search-trigger {
   flex: 0 1 400px;
   background: var(--bg);
@@ -251,6 +283,10 @@
   grid-area: body;
   display: grid;
   grid-template-columns: 240px minmax(320px, 1fr) 320px;
+  /* Force the single row to the body's height — without this, the
+     implicit auto row grows to content size and the right panel
+     never overflows (it just pushes beyond the viewport, clipped). */
+  grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
   min-height: 0;
 }
@@ -1413,7 +1449,12 @@
   border-left: 1px solid var(--border);
   display: flex;
   flex-direction: column;
+  /* Let the tab content scroll: the panel constrains its own bounds
+     (flex child of ws-body), but must not clip the scrolling
+     container inside it. min-height:0 makes the flex child
+     shrinkable so ws-tab-content's overflow: auto engages. */
   overflow: hidden;
+  min-height: 0;
 }
 .ws-right-panel .ws-rail-collapse {
   left: -10px;
@@ -1448,7 +1489,8 @@
 
 .ws-tab-content {
   flex: 1;
-  overflow: auto;
+  min-height: 0; /* flex child must shrink for overflow to engage */
+  overflow-y: auto;
   padding: 12px;
 }
 
@@ -1836,12 +1878,24 @@
     padding: 6px 8px;
     font-size: 12px;
   }
-  /* Selection toolbar: wrap instead of overflow. */
+  /* Selection + format toolbars: ONE horizontally-scrollable row
+     each on phones (wrapping stacked 3+ rows and ate the screen).
+     Buttons keep touch targets; the row scrolls with momentum. */
   .ws-selection-toolbar,
   .ws-format-bar {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
     max-width: calc(100vw - 16px);
-    row-gap: 4px;
+    row-gap: 0;
+  }
+  .ws-selection-toolbar::-webkit-scrollbar,
+  .ws-format-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .ws-sel-btn {
+    flex: 0 0 auto;
   }
   .ws-sel-btn {
     padding: 4px 8px;
@@ -1878,9 +1932,28 @@
   }
   .ws-doc-header {
     padding: 8px 16px;
+    /* Scroll-responsive: collapses away while reading down */
+    max-height: 320px;
+    transition: max-height 0.18s ease-out, padding 0.18s ease-out, opacity 0.18s ease-out;
+    overflow: hidden;
+  }
+  .ws-doc-header.ws-doc-header-collapsed {
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    opacity: 0;
+    border-bottom-color: transparent;
   }
   .ws-doc-scroll {
-    padding: 16px;
+    padding: 10px 12px 24px;
+  }
+  /* Reading mode: the meta/stats row goes chromeless on phones —
+     the title line is the only permanent chrome. */
+  .ws-doc-surface.reading-mode .ws-doc-meta {
+    display: none;
+  }
+  .ws-doc-surface.reading-mode .ws-doc-scroll {
+    line-height: 1.6;
   }
   .ws-doc-pid {
     display: none;
@@ -3735,7 +3808,10 @@
   width: 100%;
   height: 100%;
   pointer-events: none;
-  z-index: 1;
+  /* FR-85: beams render ABOVE the document columns — the connections
+     are the story, not the background decoration. The hit paths
+     (transparent, stroke-width 14) re-enable clicking. */
+  z-index: 10;
 }
 .ws-beams-beam { fill: none; stroke-width: 2.5; opacity: 0.85; }
 .ws-beams-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; }
@@ -3751,6 +3827,10 @@
   border-radius: 4px;
   padding: 32px 36px;
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+  /* Let the beams show through where they cross the document —
+     the connections are visible ON the text, not hidden behind
+     the opaque background. */
+  background: color-mix(in srgb, var(--bg-document, #faf9f6) 92%, transparent);
 }
 .ws-beams-doc-head {
   display: flex;
@@ -4152,3 +4232,38 @@
 }
 .cb-badge-drift { color: var(--amber); font-size: 11px; }
 .cb-badge-ph { color: #f85149; font-size: 11px; }
+
+/* FR-84 pane divider — draggable (pointer capture, mouse + touch) */
+.ws-pane-divider {
+  flex: 0 0 10px;
+  cursor: col-resize;
+  touch-action: none; /* REQUIRED for touch drag */
+  background: linear-gradient(
+    to right,
+    transparent,
+    #30363d 40%,
+    #30363d 60%,
+    transparent
+  );
+  position: relative;
+}
+.ws-pane-divider::after {
+  content: "";
+  position: absolute;
+  inset: 0 3px;
+  border-radius: 3px;
+}
+.ws-pane-divider:hover::after,
+.ws-pane-divider:active::after {
+  background: rgba(88, 166, 255, 0.35);
+}
+
+/* iOS WebKit: force selectability inside the spike editor — any
+   ancestor interfering with user-select makes contentEditable
+   refuse focus entirely on iPhone. */
+.lexical-spike-editor,
+.lexical-spike-editor * {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}

@@ -252,6 +252,18 @@ impl ChunkStore {
     }
 
     fn cleanup_tmp_files(chunks_dir: &Path) {
+        // Only remove .tmp files older than the grace window. A concurrent
+        // writer (checkpoint, background verification opening its own
+        // handle) may be between File::create and rename right now; a
+        // fresh mtime means in-flight, not stale.
+        const TMP_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(TMP_GRACE)
+            .unwrap_or(std::time::UNIX_EPOCH);
+        Self::cleanup_tmp_files_with_cutoff(chunks_dir, cutoff);
+    }
+
+    pub(crate) fn cleanup_tmp_files_with_cutoff(chunks_dir: &Path, cutoff: std::time::SystemTime) {
         let mut cleaned = 0u64;
         if let Ok(entries) = std::fs::read_dir(chunks_dir) {
             for entry in entries.flatten() {
@@ -262,6 +274,14 @@ impl ChunkStore {
                     for sub in sub_entries.flatten() {
                         let name = sub.file_name();
                         if name.to_string_lossy().ends_with(".tmp") {
+                            let stale = sub
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .map(|mt| mt < cutoff)
+                                .unwrap_or(false);
+                            if !stale {
+                                continue;
+                            }
                             if std::fs::remove_file(sub.path()).is_ok() {
                                 cleaned += 1;
                             }
@@ -354,7 +374,11 @@ impl ChunkStore {
     /// #142 archive-first GC: move a chunk to the archive tier
     /// instead of deleting it. Content-preserving; recovery via
     /// `restore_archived_chunk`. Returns false if no live chunk existed.
-    pub fn move_chunk_to_archive(&self, hash: &[u8; 32]) -> Result<bool, ChunkError> {
+    pub fn move_chunk_to_archive(
+        &self,
+        hash: &[u8; 32],
+        generation: u64,
+    ) -> Result<bool, ChunkError> {
         let src = match resolve_chunk_path(&self.base_dir, hash) {
             Some(p) => p,
             None => return Ok(false),
@@ -374,7 +398,15 @@ impl ChunkStore {
             // before the stamp would strand an archive entry with no
             // stamp — reap treats stamp-less entries as never-expiring
             // (safety default), so no premature deletion either way.
-            std::fs::write(&stamp, b"0").map_err(|e| ChunkError::Io(e.to_string()))?;
+            //
+            // C3 FIX: write the ACTUAL generation, not "0". The old
+            // code stamped every archive entry with generation 0, so
+            // reap_expired_archive(current_gen, grace=50) saw every
+            // entry as 50+ generations old and hard-deleted them
+            // within minutes of uptime. The 50-generation undo
+            // horizon didn't exist.
+            let gen_bytes = generation.to_string().into_bytes();
+            std::fs::write(&stamp, &gen_bytes).map_err(|e| ChunkError::Io(e.to_string()))?;
             std::fs::rename(&src, &dst).map_err(|e| ChunkError::Io(e.to_string()))?;
         }
         {
@@ -647,6 +679,32 @@ mod tests {
 
         let read = store.read_chunk(&hash).unwrap();
         assert_eq!(read, data);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_tmp_files_survive_concurrent_open() {
+        // Regression: background verification (lazy restore) opens its
+        // own ChunkStore while a checkpoint may sit between File::create
+        // and rename. cleanup_tmp_files must never reap a fresh .tmp.
+        let dir = temp_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChunkStore::open(&dir).unwrap();
+        store.write_chunk(b"seed").unwrap();
+
+        let chunks_dir = dir.join("chunks");
+        let sub_dir = chunks_dir.join("zz");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let in_flight = sub_dir.join("deadbeef.tmp");
+        std::fs::write(&in_flight, b"in flight").unwrap();
+
+        let _second = ChunkStore::open(&dir).unwrap();
+
+        assert!(
+            in_flight.exists(),
+            "fresh .tmp chunk file was deleted by a concurrent open"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1206,7 +1264,7 @@ mod tests {
 
         store.reset_stats();
         let read_b = store.read_chunk(&h_b);
-        let (hits_after_b, misses_after_b, _, _) = store.cache_stats();
+        let (_, misses_after_b, _, _) = store.cache_stats();
         assert!(read_b.is_ok());
         assert!(
             misses_after_b >= 1,

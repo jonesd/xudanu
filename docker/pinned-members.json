@@ -1,0 +1,22 @@
+[
+  {
+    "server_id": "c88b41b7f8bddad0",
+    "verifying_key_hex": "c88b41b7f8bddad0747ee566ab19dba8ac53c55532cc4d59d2be2b679384a24b",
+    "recovery_key_hex": ""
+  },
+  {
+    "server_id": "b63204f5bebf3205",
+    "verifying_key_hex": "b63204f5bebf32052898d1f3983c7e402d295d5272e2063c2bb6f57858b8c641",
+    "recovery_key_hex": ""
+  },
+  {
+    "server_id": "23c2488955a64eeb",
+    "verifying_key_hex": "23c2488955a64eebe83eb5fcf817503c79ceff2c541f38dbd1cf60145fc5e75c",
+    "recovery_key_hex": ""
+  },
+  {
+    "server_id": "5fde494137cc4ac8",
+    "verifying_key_hex": "5fde494137cc4ac8ac39a39a6cdafbbeaa902e89372ae681a596ee1576050176",
+    "recovery_key_hex": ""
+  }
+]

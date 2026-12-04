@@ -7,6 +7,41 @@ use crate::persist::manifest::RevisionMeta;
 
 pub const ROOT_CHUNK_FORMAT_VERSION: u32 = 1;
 
+/// Migration system: version stamp written to data/VERSION alongside
+/// the root chunk. Records which binary wrote this data and which
+/// format schema the chunks follow. The upgrade command reads this to
+/// determine whether a migration is needed.
+///
+/// This is a sidecar (not embedded in the postcard root chunk) because
+/// postcard is positional — adding a field there breaks every older
+/// binary's ability to read the chunk. A text sidecar is safe.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VersionStamp {
+    pub format_version: u32,
+    pub server_version: String,
+    pub upgraded_at: Option<String>,
+}
+
+impl VersionStamp {
+    pub fn current() -> Self {
+        VersionStamp {
+            format_version: ROOT_CHUNK_FORMAT_VERSION,
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            upgraded_at: None,
+        }
+    }
+
+    pub fn write(&self, data_dir: &std::path::Path) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self).map_err(|e| std::io::Error::other(e))?;
+        std::fs::write(data_dir.join("VERSION"), json)
+    }
+
+    pub fn read(data_dir: &std::path::Path) -> Option<Self> {
+        let text = std::fs::read_to_string(data_dir.join("VERSION")).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+}
+
 pub const CHUNK_FORMAT_ROOT: u8 = 0x52;
 
 fn serialize_to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, RootChunkError> {
@@ -822,8 +857,31 @@ pub fn read_root_as_manifest(
                 kind: ws.kind,
                 license: ws.license,
                 custom_title: ws.custom_title,
+                // Recovery path: WorkStateChunk carries custom_title
+                // only; the effective title re-derives at restore.
+                title: String::new(),
             };
             all_work_entries.push(work_entry);
+        }
+    }
+
+    // ── H3 FIX: collect FR-23 revision metadata from WorkStateChunks ──
+    // The revisions were written per-work into WorkStateChunk.revisions
+    // but never mapped back into the Manifest's revisions map on read.
+    // This restored them as an empty map, losing all revision notes.
+    let mut all_revisions: std::collections::HashMap<
+        BeId,
+        Vec<crate::persist::manifest::RevisionMeta>,
+    > = std::collections::HashMap::new();
+    if let Some(idx_hash) = root.works_index_hash {
+        if let Ok(idx) = read_works_index_chunk(&idx_hash, store) {
+            for entry in &idx.entries {
+                if let Ok(ws) = read_work_state_chunk(&entry.work_state_hash, store) {
+                    if !ws.revisions.is_empty() {
+                        all_revisions.insert(ws.be_id, ws.revisions.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -871,42 +929,28 @@ pub fn read_root_as_manifest(
     }
 
     // ── Admin ──────────────────────────────────────────────────────────────────
-    let (admin_entry, accepting, shutdown, grants, server_name, server_desc, ns_id, pub_addr) =
-        if let Some(h) = root.admin_hash {
-            match read_admin_chunk(&h, store) {
-                Ok(ac) => (
-                    ac.admin,
-                    ac.accepting_connections,
-                    ac.shutdown_requested,
-                    ac.grants,
-                    ac.server_name,
-                    ac.server_description,
-                    ac.server_namespace_id,
-                    ac.public_address,
-                ),
-                Err(_) => (
-                    crate::persist::manifest::AdminEntry {
-                        accepting_connections: false,
-                        shutdown_requested: false,
-                        grants: vec![],
-
-                        network_enabled: false,
-
-                        external_links_enabled: false,
-
-                        edit_policy: String::new(),
-                    },
-                    false,
-                    false,
-                    vec![],
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
-            }
-        } else {
-            (
+    let (
+        admin_entry,
+        _accepting,
+        _shutdown,
+        _grants,
+        _server_name,
+        _server_desc,
+        _ns_id,
+        _pub_addr,
+    ) = if let Some(h) = root.admin_hash {
+        match read_admin_chunk(&h, store) {
+            Ok(ac) => (
+                ac.admin,
+                ac.accepting_connections,
+                ac.shutdown_requested,
+                ac.grants,
+                ac.server_name,
+                ac.server_description,
+                ac.server_namespace_id,
+                ac.public_address,
+            ),
+            Err(_) => (
                 crate::persist::manifest::AdminEntry {
                     accepting_connections: false,
                     shutdown_requested: false,
@@ -925,8 +969,30 @@ pub fn read_root_as_manifest(
                 None,
                 None,
                 None,
-            )
-        };
+            ),
+        }
+    } else {
+        (
+            crate::persist::manifest::AdminEntry {
+                accepting_connections: false,
+                shutdown_requested: false,
+                grants: vec![],
+
+                network_enabled: false,
+
+                external_links_enabled: false,
+
+                edit_policy: String::new(),
+            },
+            false,
+            false,
+            vec![],
+            None,
+            None,
+            None,
+            None,
+        )
+    };
 
     // ── System Clubs ──────────────────────────────────────────────────────
     let system_clubs = if let Some(h) = root.system_clubs_hash {
@@ -948,6 +1014,7 @@ pub fn read_root_as_manifest(
         checksum: String::new(),
         sequence: root.sequence,
         manifest_slot: 'a',
+        writer_tag: None,
         grand_map_id_counter: root.grand_map_id_counter,
         session_counter: root.session_counter,
         operation_counter: root.operation_counter,
@@ -995,7 +1062,7 @@ pub fn read_root_as_manifest(
         compound_segments: vec![],
         social_chunk_hash: root.social_hash,
         ticket_nonces: std::collections::HashMap::new(),
-        revisions: std::collections::HashMap::new(),
+        revisions: all_revisions,
         lattice_primary_works: root.lattice_primary_works.clone(),
         lattice_write_works: root.lattice_write_works.clone(),
     };
@@ -1368,6 +1435,59 @@ mod tests {
     }
 
     // ── WorkStateChunk roundtrip ────────────────────────────────────────
+
+    #[test]
+    fn version_stamp_write_read_roundtrip() {
+        let dir = temp_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stamp = VersionStamp {
+            format_version: ROOT_CHUNK_FORMAT_VERSION,
+            server_version: "9.9.9-test".to_string(),
+            upgraded_at: Some("2026-09-27T14:05:22+00:00".to_string()),
+        };
+        stamp.write(&dir).unwrap();
+
+        let back = VersionStamp::read(&dir).expect("stamp readable after write");
+        assert_eq!(back.format_version, stamp.format_version);
+        assert_eq!(back.server_version, "9.9.9-test");
+        assert_eq!(
+            back.upgraded_at.as_deref(),
+            Some("2026-09-27T14:05:22+00:00")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_stamp_current_carries_binary_version() {
+        let stamp = VersionStamp::current();
+        assert_eq!(stamp.format_version, ROOT_CHUNK_FORMAT_VERSION);
+        assert!(!stamp.server_version.is_empty());
+        assert!(stamp.upgraded_at.is_none());
+    }
+
+    #[test]
+    fn version_stamp_missing_file_is_none() {
+        let dir = temp_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(VersionStamp::read(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_stamp_corrupt_file_is_none_not_error() {
+        // A torn write must degrade to "stampless" (open normally,
+        // self-stamp later), never panic or wedge the server.
+        let dir = temp_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("VERSION"), "{not json").unwrap();
+        assert!(VersionStamp::read(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn work_state_chunk_roundtrip() {
@@ -1887,6 +2007,7 @@ mod tests {
             kind: Default::default(),
             license: Default::default(),
             custom_title: None,
+            title: String::new(),
         };
         let _ = mk_work_entry;
 

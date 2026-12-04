@@ -32,6 +32,8 @@ static SUBSCRIPTION_COUNTER: AtomicU16 = AtomicU16::new(1);
 #[derive(Debug, serde::Deserialize)]
 pub struct WorksListQuery {
     pub q: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub signed: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -58,7 +60,13 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/.well-known/xudanu-server.json", get(well_known_handler))
         .route("/.well-known/xanadu-server.json", get(well_known_handler))
         .route("/api/public/work/{work_id}", get(public_work_handler))
+        .route("/api/public/shadow/{work_id}", get(public_shadow_handler))
+        .route(
+            "/api/overlay/marks",
+            post(overlay_marks_handler).options(cors_preflight_handler),
+        )
         .route("/api/public/works", get(public_works_list_handler))
+        .route("/api/public/tumbler/{op}", get(tumbler_arith_handler))
         .route("/api/bloom-filter", get(bloom_filter_handler))
         .route("/api/public/identity", get(public_identity_handler))
         .route("/api/public/resolve", get(xan_resolve_handler))
@@ -160,13 +168,42 @@ async fn vendor_handler(
         _ => return axum::http::StatusCode::NOT_FOUND.into_response(),
     };
     (
-        [(axum::http::header::CONTENT_TYPE, mime)],
+        [
+            (axum::http::header::CONTENT_TYPE, mime),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
         axum::body::Body::from(bytes.to_vec()),
     )
         .into_response()
 }
 
-async fn index_handler(State(state): State<SharedState>) -> impl IntoResponse {
+/// v1.18.1 classic-first landing helper: translate a legacy workspace
+/// deep link (`?work=0x<hex>`) to the classic client's hash form.
+fn legacy_work_link(query: Option<&str>) -> Option<String> {
+    let v = query?.strip_prefix("work=0x")?;
+    let hex: String = v.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    let id = u64::from_str_radix(&hex, 16).ok()?;
+    Some(format!("/classic/index.html#w{}", id))
+}
+
+async fn index_handler(
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    State(state): State<SharedState>,
+) -> impl IntoResponse {
+    // v1.18.1 classic-first landing: when the static tree carries the
+    // classic client, "/" welcomes readers in the Xanadu posture; the
+    // workspace shell lives at /workspace (see static_fallback_handler).
+    if let Some(dir) = &state.static_dir {
+        if tokio::fs::metadata(dir.join("classic").join("index.html"))
+            .await
+            .is_ok()
+        {
+            if let Some(dest) = legacy_work_link(uri.query()) {
+                return axum::response::Redirect::temporary(&dest).into_response();
+            }
+            return axum::response::Redirect::temporary("/classic/").into_response();
+        }
+    }
     let html = match &state.static_dir {
         Some(dir) => match tokio::fs::read_to_string(dir.join("index.html")).await {
             Ok(content) => {
@@ -185,9 +222,13 @@ async fn index_handler(State(state): State<SharedState>) -> impl IntoResponse {
         None => EMBEDDED_INDEX_HTML.to_owned(),
     };
     (
-        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
         html,
     )
+        .into_response()
 }
 
 async fn health_handler(State(state): State<SharedState>) -> impl IntoResponse {
@@ -250,7 +291,14 @@ async fn health_handler(State(state): State<SharedState>) -> impl IntoResponse {
         );
     }
     (
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json"),
+            // CORS-open like the other public surfaces: the extension's
+            // "Test connection" pings /health BEFORE its host permission
+            // is granted — without ACAO the ping is CORS-blocked and the
+            // options flow dead-ends at Enable.
+            (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
         value.to_string(),
     )
 }
@@ -282,6 +330,7 @@ async fn well_known_handler(State(state): State<SharedState>) -> impl IntoRespon
                 "application/json; charset=utf-8",
             ),
             (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
         ],
         json,
     )
@@ -304,11 +353,21 @@ async fn public_works_list_handler(
         .server
         .with_server_ref(|srv| srv.public_work_list_search(query.q.as_deref()));
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "api_version": 1,
         "implementation": "xudanu",
         "works": works,
     });
+    // FR-91a: signed variant — binds (query, ts, works) with the
+    // server's Ed25519 key so federated searchers can reject
+    // forgeries, replays, and cross-query substitution.
+    if matches!(query.signed.as_deref(), Some("1") | Some("true")) {
+        let q = query.q.clone().unwrap_or_default();
+        let signed = state
+            .server
+            .with_server_ref(|srv| srv.sign_search_response(&body["works"], &q));
+        body["signed"] = signed;
+    }
 
     (
         axum::http::StatusCode::OK,
@@ -327,10 +386,19 @@ async fn public_works_list_handler(
         .into_response()
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct PublicWorkQuery {
+    /// FR-155: requested rendition language (`?lang=en`). Absent,
+    /// invalid, or with no provider configured → the response is
+    /// byte-identical to today.
+    pub lang: Option<String>,
+}
+
 async fn public_work_handler(
     State(state): State<SharedState>,
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(work_id_hex): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<PublicWorkQuery>,
 ) -> impl IntoResponse {
     if !crate::server::rate_limiter::validate_work_id_hex(&work_id_hex) {
         return (
@@ -351,6 +419,27 @@ async fn public_work_handler(
         Some(id) => id,
         None => return (axum::http::StatusCode::NOT_FOUND, "work not found").into_response(),
     };
+    // FR-155: the translated read is offered only when the reader
+    // asked, the tag is well-formed, and a provider is configured.
+    // Any failure below falls through to today's exact read — a
+    // sidecar being down must never break the public API.
+    let target_lang = query
+        .lang
+        .filter(|l| crate::server::translate::valid_language_tag(l));
+    if let Some(target) = target_lang {
+        if crate::server::translate::translate_enabled() {
+            if let Some(response) =
+                public_work_translated(&state, work_id, &work_id_hex, target).await
+            {
+                return response;
+            }
+        }
+    }
+    // FR-83: public reads serve real editions — thaw before the
+    // read-lock call (no-op when materialized).
+    state.server.with_server(|srv| {
+        let _ = srv.ensure_materialized(work_id);
+    });
 
     match state
         .server
@@ -375,9 +464,473 @@ async fn public_work_handler(
     }
 }
 
+/// FR-155: lazy translated public read. Lock discipline (the FR-86
+/// lesson): gather state under short locks, run the provider call in
+/// `spawn_blocking` with no server lock held, then re-sign under a
+/// short read lock. Returns None on any failure so the caller can
+/// serve the untranslated read instead.
+async fn public_work_translated(
+    state: &SharedState,
+    work_id: crate::edition::BeId,
+    work_id_hex: &str,
+    target_lang: String,
+) -> Option<axum::response::Response> {
+    let client = crate::server::translate::get_client()?;
+    let annotations = state.server.with_server(|srv| {
+        let _ = srv.ensure_materialized(work_id);
+        srv.public_language_annotations(work_id)
+    });
+    let (base, spans) = state.server.with_server_ref(|srv| {
+        Some((
+            srv.public_work_edition(work_id).ok()?,
+            srv.edition_text_spans(work_id),
+        ))
+    })?;
+    let original_text = base["text"].as_str().unwrap_or_default().to_string();
+
+    let assembly_target = target_lang.clone();
+    let assembly_work_hex = work_id_hex.to_string();
+    let assembly_spans = spans;
+    let assembly_annotations = annotations;
+    let assembly_store = state.renditions.clone();
+    let assembled = tokio::task::spawn_blocking(move || {
+        // Strongest human rendition for this (work, target), if any:
+        // preferred span-by-span over cache, disk, and engine.
+        let human = assembly_store
+            .as_ref()
+            .and_then(|s| s.best_human(&assembly_work_hex, &assembly_target));
+        crate::server::translate::assemble_translated_read(
+            &original_text,
+            &assembly_spans,
+            &assembly_annotations,
+            &assembly_target,
+            client,
+            assembly_store.as_ref(),
+            human.as_ref(),
+        )
+    })
+    .await
+    .ok()?;
+
+    let mut json = base;
+    let original_hash = json["content_hash_blake3"].clone();
+    let translated_hash = blake3::hash(assembled.text.as_bytes()).to_hex().to_string();
+    json["original_content_hash_blake3"] = original_hash;
+    json["content_hash_blake3"] = serde_json::json!(translated_hash);
+    json["text"] = serde_json::json!(assembled.text);
+    json["char_count"] = serde_json::json!(assembled.text.chars().count());
+    json["translation"] = assembled.block;
+    // The signature binds the served content: re-sign over the
+    // translated hash so verification still holds for this body.
+    let revision = json["revision"].as_u64().unwrap_or(0);
+    let namespace = json["server_namespace_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let sig_payload = format!("{}|{}|{}", translated_hash, namespace, revision);
+    let sig_hex = state.server.with_server_ref(|srv| {
+        srv.sign_data(sig_payload.as_bytes())
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<String>()
+    });
+    json["server_signature"] = serde_json::json!(sig_hex);
+
+    Some(
+        (
+            [
+                (
+                    axum::http::header::CONTENT_TYPE,
+                    "application/json; charset=utf-8",
+                ),
+                (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                (
+                    axum::http::header::HeaderName::from_static("x-xudanu-served-by"),
+                    "xudanu",
+                ),
+                (
+                    axum::http::header::HeaderName::from_static("x-xudanu-translation"),
+                    target_lang.as_str(),
+                ),
+            ],
+            json.to_string(),
+        )
+            .into_response(),
+    )
+}
+
 #[derive(Debug, serde::Deserialize)]
 pub struct IdentityQuery {
     pub q: Option<String>,
+}
+
+/// FR-79: public shadow read — /api/public/shadow/{id}. ETag keyed on
+/// the BLAKE3 content hash (immutable per revision) so caches and the
+/// Stage-2 extension fetch with If-None-Match for free.
+async fn public_shadow_handler(
+    State(state): State<SharedState>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::extract::Path(work_id_hex): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if !crate::server::rate_limiter::validate_work_id_hex(&work_id_hex) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid work ID format",
+        )
+            .into_response();
+    }
+    if !state.rate_limiter.check_get(addr.ip()) {
+        tracing::warn!(target: "xudanu::security", ip = %addr, event = "SECURITY:rate_limited_get", "public API rate limit exceeded");
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded",
+        )
+            .into_response();
+    }
+    let work_id = match parse_work_id(&work_id_hex) {
+        Some(id) => id,
+        None => return (axum::http::StatusCode::NOT_FOUND, "shadow not found").into_response(),
+    };
+    // FR-83: the shadow's text is the response — thaw first.
+    state.server.with_server(|srv| {
+        let _ = srv.ensure_materialized(work_id);
+    });
+
+    let json = match state
+        .server
+        .with_server_ref(|srv| srv.public_shadow(work_id))
+    {
+        Ok(j) => j,
+        Err(_) => return (axum::http::StatusCode::NOT_FOUND, "shadow not found").into_response(),
+    };
+    let etag = format!("\"{}\"", json["content_hash_blake3"].as_str().unwrap_or(""));
+
+    // If-None-Match against the content hash: a shadow's text is
+    // immutable within a revision, so a matching ETag is a free 304.
+    if let Some(inm) = headers.get(axum::http::header::IF_NONE_MATCH) {
+        if let Ok(inm_str) = inm.to_str() {
+            if inm_str.contains(etag.trim_matches('"')) {
+                return axum::response::Response::builder()
+                    .status(axum::http::StatusCode::NOT_MODIFIED)
+                    .header(axum::http::header::ETAG, &etag)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+            }
+        }
+    }
+
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/json; charset=utf-8",
+            ),
+            (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (axum::http::header::ETAG, &etag),
+            (axum::http::header::CACHE_CONTROL, "public, max-age=3600"),
+            (
+                axum::http::header::HeaderName::from_static("x-xudanu-served-by"),
+                "xudanu",
+            ),
+        ],
+        json.to_string(),
+    )
+        .into_response()
+}
+
+/// Parse Gold tumbler notation: `shift:d1,d2,...` (negative digits
+/// allowed, digits may be empty for zero). `1:5`, `2:7,8`, `0:1`.
+fn parse_tumbler_notation(s: &str) -> Option<crate::space::Sequence> {
+    let s = s.trim();
+    let (shift_s, digits_s) = s.split_once(':')?;
+    let shift: i64 = shift_s.trim().parse().ok()?;
+    let mut nums: Vec<i64> = Vec::new();
+    if !digits_s.trim().is_empty() {
+        for d in digits_s.split(',') {
+            nums.push(d.trim().parse::<i64>().ok()?);
+        }
+    }
+    Some(crate::space::Sequence::from_numbers_with_shift(nums, shift))
+}
+
+/// Format a Sequence back to Gold notation.
+fn format_tumbler_notation(seq: &crate::space::Sequence) -> String {
+    let digits: Vec<String> = seq.numbers().iter().map(|d| d.to_string()).collect();
+    format!("{}:{}", seq.shift(), digits.join(","))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct TumblerQuery {
+    pub a: Option<String>,
+    pub b: Option<String>,
+}
+
+/// CORS preflight for the overlay marks endpoint. The route is
+/// public and CORS-open by spec (FR-79 §2.3); JSON POSTs from
+/// browser contexts without host permission preflight first —
+/// without this, the OPTIONS 404s and the fetch fails.
+async fn cors_preflight_handler() -> impl axum::response::IntoResponse {
+    (
+        axum::http::StatusCode::NO_CONTENT,
+        [
+            (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (
+                axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+                "POST, OPTIONS",
+            ),
+            (
+                axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+                "Content-Type",
+            ),
+            (axum::http::header::ACCESS_CONTROL_MAX_AGE, "86400"),
+        ],
+    )
+}
+
+/// FR-79 Stage 2 (spec 2.3): POST /api/overlay/marks — the
+/// extension's one query. Body: { url, page_text? }. The SERVER
+/// resolves mark anchors against the exact page_text the extension
+/// extracted (one anchoring implementation), returning char-offset
+/// resolutions in that same text. Public, rate-limited (60/min/IP),
+/// CORS-open, ETag keyed on shadow hash + link set with a short
+/// max-age so the detector+overlay loop stays fresh.
+#[derive(Debug, serde::Deserialize)]
+pub struct OverlayMarksBody {
+    pub url: String,
+    pub page_text: Option<String>,
+}
+
+async fn overlay_marks_handler(
+    State(state): State<SharedState>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::Json(body): axum::Json<OverlayMarksBody>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if !state.rate_limiter.check_overlay(addr.ip()) {
+        tracing::warn!(target: "xudanu::security", ip = %addr, event = "SECURITY:rate_limited_overlay", "overlay marks rate limit exceeded");
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+            "rate limit exceeded",
+        )
+            .into_response();
+    }
+
+    let url_trim = body.url.trim().to_string();
+    if url_trim.is_empty() || url_trim.len() > 2048 {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+            "url must be 1..=2048 chars",
+        )
+            .into_response();
+    }
+    // FR-83: marks resolution reads the shadow's edition — thaw it
+    // server-side before the read-lock call (URL-keyed lookup).
+    {
+        let url_for_thaw = url_trim.clone();
+        state
+            .server
+            .with_server(|srv| srv.prethaw_shadow(&url_for_thaw));
+    }
+    if let Some(ref pt) = body.page_text {
+        // Mirrors web_fetch's cap: text spines are readable text, not
+        // payloads. (The default body limit already bounds the JSON
+        // envelope; this bounds the field explicitly.)
+        if pt.len() > 2 * 1024 * 1024 {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                [(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+                "page_text exceeds 2 MB",
+            )
+                .into_response();
+        }
+    }
+
+    let json = match state
+        .server
+        .with_server_ref(|srv| srv.overlay_marks(&url_trim, body.page_text.as_deref()))
+    {
+        Ok(j) => j,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+                format!("bad request: {e}"),
+            )
+                .into_response()
+        }
+    };
+
+    // ETag over the shadow hash + mark identities + resolutions:
+    // changes when links change or the page resolves differently.
+    let etag_input = format!(
+        "{}|{}",
+        json["shadow"]["content_hash_blake3"].as_str().unwrap_or(""),
+        json["marks"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|m| {
+                        format!(
+                            "{}:{}",
+                            m["link_id"].as_str().unwrap_or("?"),
+                            m["resolution"]
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default()
+    );
+    let etag = format!("\"{}\"", blake3::hash(etag_input.as_bytes()).to_hex());
+
+    (
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/json; charset=utf-8",
+            ),
+            (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (axum::http::header::ETAG, etag.as_str()),
+            // Short: a link created a second ago should appear on the
+            // reader's next page view (the detector+overlay loop),
+            // but a 30s shared-cache window still absorbs refreshes.
+            (axum::http::header::CACHE_CONTROL, "public, max-age=30"),
+            (
+                axum::http::header::HeaderName::from_static("x-xudanu-served-by"),
+                "xudanu",
+            ),
+        ],
+        json.to_string(),
+    )
+        .into_response()
+}
+
+/// Public tumbler arithmetic — /api/public/tumbler/{op}?a=..&b=..
+///
+/// op ∈ `plus` | `minus` | `vectors`. Pure computation over the space
+/// algebra: no store access, no auth, read-only — the same public
+/// surface as /api/public/shadow. Exists so the Sequence arithmetic
+/// (Gold's Sequence>>plus:/minus:, independently derived here) can be
+/// checked against a RUNNING implementation with a single curl:
+///
+///   curl 'https://host/api/public/tumbler/minus?a=1:5&b=0:1'
+///   curl 'https://host/api/public/tumbler/vectors'
+///
+/// `vectors` runs the oracle set from Roger Gregory's six-
+/// implementations comparison (§5.5): the minus: transliteration bug
+/// vectors, plus the plus: control, plus the minus/plus round-trip.
+async fn tumbler_arith_handler(
+    State(state): State<SharedState>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::extract::Path(op): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<TumblerQuery>,
+) -> axum::response::Response {
+    if !state.rate_limiter.check_get(addr.ip()) {
+        tracing::warn!(target: "xudanu::security", ip = %addr, event = "SECURITY:rate_limited_get", "public API rate limit exceeded");
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded",
+        )
+            .into_response();
+    }
+
+    let json = match op.as_str() {
+        "plus" | "minus" => {
+            let (Some(a_s), Some(b_s)) = (q.a.as_deref(), q.b.as_deref()) else {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "query params a= and b= required (tumbler notation, e.g. a=1:5&b=0:1)",
+                )
+                    .into_response();
+            };
+            let (Some(a), Some(b)) = (parse_tumbler_notation(a_s), parse_tumbler_notation(b_s))
+            else {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "bad tumbler notation — expected shift:digits, e.g. 1:5 or 2:7,8",
+                )
+                    .into_response();
+            };
+            let result = if op == "plus" {
+                a.plus(&b)
+            } else {
+                a.minus(&b)
+            };
+            serde_json::json!({
+                "op": op,
+                "a": format_tumbler_notation(&a),
+                "b": format_tumbler_notation(&b),
+                "result": format_tumbler_notation(&result),
+                "roundtrip_minus_plus": if op == "minus" { serde_json::json!(a.minus(&b).plus(&b) == a) } else { serde_json::Value::Null },
+            })
+        }
+        "vectors" => {
+            // Oracle set: Gregory, "Six Implementations of Xanadu",
+            // §5.5 (September 2026). Buggy values are what the
+            // transliterations produced; ours must match `expected`.
+            let cases: Vec<(&str, &str, &str, &str)> = vec![
+                ("1:5", "0:1", "minus", "0:-1,5"),
+                ("2:7,8", "0:1", "minus", "0:-1,0,7,8"),
+                ("1:5", "0:1", "plus", "0:1,5"),
+            ];
+            let mut out = Vec::new();
+            let mut all = true;
+            for (a_s, b_s, o, expected) in cases {
+                let a = parse_tumbler_notation(a_s).unwrap();
+                let b = parse_tumbler_notation(b_s).unwrap();
+                let r = if o == "plus" { a.plus(&b) } else { a.minus(&b) };
+                let got = format_tumbler_notation(&r);
+                let m = got == expected;
+                all &= m;
+                out.push(serde_json::json!({
+                    "a": a_s, "b": b_s, "op": o,
+                    "result": got,
+                    "expected": expected,
+                    "match": m,
+                }));
+            }
+            let rt = parse_tumbler_notation("1:5").unwrap();
+            let rtb = parse_tumbler_notation("0:1").unwrap();
+            let roundtrip = rt.minus(&rtb).plus(&rtb) == rt;
+            all &= roundtrip;
+            serde_json::json!({
+                "vectors": out,
+                "roundtrip_minus_plus": roundtrip,
+                "all_match": all,
+                "source": "jonesd/xudanu space/sequence.rs (commit 42681848, 2026-04-26)",
+                "reference": "Gregory, Six Implementations of Xanadu, section 5.5",
+            })
+        }
+        _ => {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                "unknown op — use plus, minus, or vectors",
+            )
+                .into_response();
+        }
+    };
+
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/json; charset=utf-8",
+            ),
+            (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (
+                axum::http::header::HeaderName::from_static("x-xudanu-served-by"),
+                "xudanu",
+            ),
+        ],
+        json.to_string(),
+    )
+        .into_response()
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -658,6 +1211,7 @@ async fn introductions_handler(
 async fn backlink_notify_handler(
     State(state): State<SharedState>,
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: axum::http::HeaderMap,
     body: String,
 ) -> impl IntoResponse {
     #[derive(serde::Deserialize)]
@@ -694,6 +1248,197 @@ async fn backlink_notify_handler(
         )
             .into_response();
     }
+    if !crate::server::rate_limiter::validate_work_id_hex(&notify.origin_work_id) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid origin_work_id format",
+        )
+            .into_response();
+    }
+
+    // Sender authenticity (FR-40 hardening): the notify MUST be
+    // signed by the claimed origin's Ed25519 key. Verification is
+    // two-step — (1) signature over the raw body, (2) the claimed
+    // key matches the one the origin server publishes in its
+    // /.well-known/xudanu-server.json (cached). Without step 2 an
+    // attacker could self-generate a key and sign forgeries "from"
+    // any server they name.
+    let origin_key = headers
+        .get("x-xudanu-origin-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let origin_sig = headers
+        .get("x-xudanu-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if origin_key.is_empty() || origin_sig.is_empty() {
+        tracing::warn!(target: "xudanu::security", ip = %addr, event = "SECURITY:unsigned_backlink", "backlink notify without signature headers — rejected");
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            "unsigned backlink notification rejected (sender must sign: X-Xudanu-Origin-Key / X-Xudanu-Signature)",
+        )
+            .into_response();
+    }
+    if !crate::server::federation::verify_hex_sig(&origin_key, &body, &origin_sig) {
+        tracing::warn!(target: "xudanu::security", ip = %addr, event = "SECURITY:bad_backlink_signature", "backlink notify signature invalid");
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            "backlink signature invalid",
+        )
+            .into_response();
+    }
+    let claimed_origin = notify.origin_server_address.trim().to_string();
+    if claimed_origin.is_empty() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            "origin_server_address required for signed notifications",
+        )
+            .into_response();
+    }
+    // Trust-ladder symmetry: when the claimed origin is a DIRECTORY
+    // peer, the ADD-TIME PIN is the anchor — the signature key must
+    // BE the pinned key. No .well-known fetch needed (MITM-proof:
+    // no network trust at all); a mismatch is rotation outside the
+    // ceremony or substitution — loud 403.
+    let pin = state
+        .server
+        .with_server_ref(|srv| srv.directory_anchor_for_origin(&claimed_origin));
+    if let Some(pin) = pin {
+        if origin_key != pin {
+            tracing::warn!(
+                target: "xudanu::security",
+                ip = %addr,
+                origin = %claimed_origin,
+                event = "SECURITY:backlink_pin_mismatch",
+                "notify key does not match the directory pin for this origin — rejecting"
+            );
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                "origin key does not match the directory pin for this origin (rotation requires re-pinning or a published rotation proof)",
+            )
+                .into_response();
+        }
+        state
+            .server
+            .with_server(|srv| srv.record_backlink_origin_key(&claimed_origin, &origin_key));
+        // Pin-anchored: proceed to store the backlink.
+    } else {
+        let cached_key = state
+            .server
+            .with_server_ref(|srv| srv.backlink_origin_key_cached(&claimed_origin));
+        let published_key = match cached_key {
+            Some(k) => Some(k),
+            None => {
+                let base = if claimed_origin.starts_with("http") {
+                    claimed_origin.clone()
+                } else {
+                    format!("http://{}", claimed_origin)
+                };
+                // SSRF pre-check (CodeQL #538): this endpoint is
+                // unauthenticated and the origin address is
+                // attacker-choosable — a self-generated key signs a
+                // notify naming any target. Refuse private/loopback
+                // targets before the .well-known fetch (the fetch
+                // layer re-checks every resolved address; this is
+                // the fail-fast, auditable gate in front of it).
+                // Strict form + per-server opt-in: the guard keys
+                // off the server's own configuration
+                // (`--allow-loopback` couples it to the ambient
+                // global at startup), so the decision is
+                // deterministic per deployment instead of rereading
+                // process-global state at request time.
+                let loopback_ok = state
+                    .server
+                    .with_server_ref(|srv| srv.allow_loopback_cross_server);
+                if !loopback_ok && crate::server::server::is_ssrf_address_strict(&base) {
+                    tracing::warn!(target: "xudanu::security", ip = %addr, origin = %claimed_origin, event = "SECURITY:ssrf_blocked", "backlink origin .well-known fetch blocked: private/loopback target");
+                    return (
+                        axum::http::StatusCode::FORBIDDEN,
+                        "origin address rejected (private/loopback fetch targets are not allowed)",
+                    )
+                        .into_response();
+                }
+                let wk_url = format!(
+                    "{}/.well-known/xudanu-server.json",
+                    base.trim_end_matches('/')
+                );
+                let fetch = {
+                    let url = wk_url.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::server::server::http_get_json(&url, 4)
+                    })
+                    .await
+                };
+                match fetch {
+                    Ok(Ok(json_text)) => {
+                        match serde_json::from_str::<serde_json::Value>(&json_text) {
+                            Ok(v) => v
+                                .get("server_id")
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.to_string()),
+                            Err(e) => {
+                                tracing::warn!(
+                                    target: "xudanu::security",
+                                    origin = %claimed_origin,
+                                    "backlink origin .well-known parse failed: {}",
+                                    e
+                                );
+                                None
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            "backlink origin .well-known fetch failed: {} (url={})",
+                            e,
+                            wk_url
+                        );
+                        tracing::warn!(
+                            target: "xudanu::security",
+                            origin = %claimed_origin,
+                            url = %wk_url,
+                            "backlink origin .well-known fetch failed: {}",
+                            e
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "xudanu::security",
+                            origin = %claimed_origin,
+                            "backlink origin .well-known task failed: {:?}",
+                            e
+                        );
+                        None
+                    }
+                }
+            }
+        };
+        match published_key {
+            Some(ref pk) if pk == &origin_key => {
+                state.server.with_server(|srv| {
+                    srv.record_backlink_origin_key(&claimed_origin, &origin_key)
+                });
+            }
+            Some(_) => {
+                tracing::warn!(target: "xudanu::security", ip = %addr, origin = %claimed_origin, event = "SECURITY:backlink_key_mismatch", "backlink key does not match origin's published key");
+                return (
+                    axum::http::StatusCode::FORBIDDEN,
+                    "origin key mismatch (claimed key is not the one the origin server publishes)",
+                )
+                    .into_response();
+            }
+            None => {
+                return (
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    "could not fetch origin server identity (.well-known) to verify signature",
+                )
+                    .into_response();
+            }
+        }
+    } // end unanchored-origin path
 
     let server_id = if notify.origin_server_address.is_empty() {
         notify.origin_server_name.clone()
@@ -805,6 +1550,10 @@ async fn public_work_range_handler(
         Some(id) => id,
         None => return (axum::http::StatusCode::NOT_FOUND, "work not found").into_response(),
     };
+    // FR-83: the range serves edition text — thaw first.
+    state.server.with_server(|srv| {
+        let _ = srv.ensure_materialized(work_id);
+    });
 
     match state
         .server
@@ -1130,45 +1879,98 @@ async fn serve_index_html(state: &SharedState) -> axum::response::Response {
         None => EMBEDDED_INDEX_HTML.to_owned(),
     };
     (
-        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
         html,
     )
         .into_response()
+}
+
+/// Cache policy for static responses. Content-hashed build outputs
+/// (vite's assets/) are immutable by construction and may cache hard;
+/// everything else — HTML shells, vendored libs, the well-known
+/// document — must revalidate. With no stated policy browsers
+/// improvise: observed in production 2026-11-22, Safari pinned a
+/// months-old server_version (and its search bloom) from
+/// /.well-known/xanadu-server.json across reloads.
+fn cache_control_for(path: &str) -> &'static str {
+    if path.starts_with("assets/") || path.contains("/assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
 }
 
 async fn static_fallback_handler(
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     State(state): State<SharedState>,
 ) -> impl IntoResponse {
-    // Client-side routes (e.g. /explore, /doc/123) have no physical file
-    // behind them: serve the SPA shell so deep links and crawlers get a
-    // 200 + HTML instead of a 404. Extension misses (e.g. /missing.js)
-    // stay 404 so broken asset references remain diagnosable — but only
-    // on MISS: real files must be served whatever their extension.
+    // v1.18.1 classic-first landing: when the static tree carries the
+    // classic client, "/" welcomes readers in the Xanadu posture and
+    // the workspace shell lives at /workspace. Legacy workspace deep
+    // links (/?work=0x<hex>) translate to classic hashes (#w<decimal>).
+    // Embedded-app deployments (no static dir) keep the old behavior.
     let path = uri.path().trim_start_matches('/');
-    if path.is_empty() {
-        return serve_index_html(&state).await;
-    }
     let dir = match &state.static_dir {
-        Some(d) => d,
+        Some(d) => d.clone(),
         None => {
-            // No static dir (embedded-app deployments): nothing to serve
-            // but the shell. Asset-like paths still 404.
             if std::path::Path::new(path).extension().is_some() {
                 return axum::http::StatusCode::NOT_FOUND.into_response();
             }
             return serve_index_html(&state).await;
         }
     };
+    let has_classic = tokio::fs::metadata(dir.join("classic").join("index.html"))
+        .await
+        .is_ok();
+    if path.is_empty() {
+        if has_classic {
+            if let Some(dest) = legacy_work_link(uri.query()) {
+                return axum::response::Redirect::temporary(&dest).into_response();
+            }
+            return axum::response::Redirect::temporary("/classic/").into_response();
+        }
+        return serve_index_html(&state).await;
+    }
+    if has_classic && (path == "workspace" || path == "workspace/") {
+        return serve_index_html(&state).await;
+    }
+    // Directory requests with a trailing slash serve that directory's
+    // index.html (e.g. /classic/) instead of falling through to the
+    // workspace SPA shell.
+    if path.ends_with('/') {
+        let index = dir.join(format!("{}index.html", path));
+        if index.starts_with(&dir) {
+            if let Ok(bytes) = tokio::fs::read(&index).await {
+                let mime = mime_guess::from_path(&index).first_or_octet_stream();
+                return (
+                    [
+                        (axum::http::header::CONTENT_TYPE, mime.to_string()),
+                        (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
+                    ],
+                    bytes,
+                )
+                    .into_response();
+            }
+        }
+    }
     let file_path = dir.join(path);
-    if !file_path.starts_with(dir) {
+    if !file_path.starts_with(&dir) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
     match tokio::fs::read(&file_path).await {
         Ok(bytes) => {
             let mime = mime_guess::from_path(&file_path).first_or_octet_stream();
             (
-                [(axum::http::header::CONTENT_TYPE, mime.to_string())],
+                [
+                    (axum::http::header::CONTENT_TYPE, mime.to_string()),
+                    (
+                        axum::http::header::CACHE_CONTROL,
+                        cache_control_for(path).to_string(),
+                    ),
+                ],
                 bytes,
             )
                 .into_response()
@@ -1192,6 +1994,18 @@ async fn ws_handler(
     State(state): State<SharedState>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
+    {
+        let ua = headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        tracing::info!(
+            target: "xudanu::server",
+            remote_addr = %addr,
+            user_agent = %ua,
+            "WebSocket connect"
+        );
+    }
     if let Some(ref allowed) = state.allowed_origins {
         let origin = headers
             .get("origin")
@@ -1705,7 +2519,18 @@ async fn handle_socket(
                     let mut sec = state.security.lock().unwrap_or_else(|e| e.into_inner());
                     let threat = sec.on_request(session_id, remote_addr);
                     if threat == ThreatLevel::Critical {
-                        let _ = out_tx.send(vec![]);
+                        // Rate cap tripped. The check runs before decode,
+                        // so the request id is unknown (id 0). Still tell
+                        // the client WHY the connection dies — an empty
+                        // frame is unparseable and violates the
+                        // sender-feedback contract (FR-40).
+                        if let Ok(bytes) = codec.encode_error(
+                            0,
+                            ErrorCode::RateLimited,
+                            "request rate exceeded — connection closed; slow down and reconnect",
+                        ) {
+                            let _ = out_tx.send(bytes);
+                        }
                         break;
                     }
                 }
@@ -2110,6 +2935,36 @@ async fn blob_upload_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- tumbler notation ----
+
+    #[test]
+    fn tumbler_notation_roundtrip() {
+        for s in ["1:5", "2:7,8", "0:1", "0:-1,5", "3:", "0:-1,0,7,8"] {
+            let parsed = parse_tumbler_notation(s).unwrap_or_else(|| panic!("parse failed: {s}"));
+            assert_eq!(format_tumbler_notation(&parsed), s, "notation round-trip");
+        }
+    }
+
+    #[test]
+    fn tumbler_notation_rejects_garbage() {
+        assert!(parse_tumbler_notation("15").is_none());
+        assert!(parse_tumbler_notation("a:5").is_none());
+        assert!(parse_tumbler_notation("1:x").is_none());
+        assert!(parse_tumbler_notation("1:2,").is_none());
+    }
+
+    #[test]
+    fn tumbler_vectors_handler_math() {
+        // The §5.5 oracle set — same math the /vectors endpoint runs.
+        let a = parse_tumbler_notation("1:5").unwrap();
+        let b = parse_tumbler_notation("0:1").unwrap();
+        assert_eq!(format_tumbler_notation(&a.minus(&b)), "0:-1,5");
+        let a2 = parse_tumbler_notation("2:7,8").unwrap();
+        assert_eq!(format_tumbler_notation(&a2.minus(&b)), "0:-1,0,7,8");
+        assert_eq!(format_tumbler_notation(&a.plus(&b)), "0:1,5");
+        assert_eq!(a.minus(&b).plus(&b), a, "round-trip");
+    }
 
     // ---- parse_work_id ----
 

@@ -316,7 +316,7 @@ impl BackfollowEngine {
         // (crums, dagwood, assertions) is unchanged. Returns the
         // journalable delta.
         let delta = self.update_work_delta(work_id, old_edition, new_work);
-        let new_edition = new_work.current_edition();
+        let _new_edition = new_work.current_edition();
 
         let parent_tp = self
             .edition_metas
@@ -413,13 +413,17 @@ impl BackfollowEngine {
         old_edition
             .orgl
             .crum_diff_visit(&new_edition.orgl, &mut |carrier, removed| {
-                let key = super::transclusion::element_key(&carrier.element);
                 let fp = carrier.element.content_fingerprint();
+                for key in super::transclusion::registration_keys(&carrier.element) {
+                    if removed {
+                        *old_keys.entry(key).or_default() += 1;
+                    } else {
+                        *new_keys.entry(key).or_default() += 1;
+                    }
+                }
                 if removed {
-                    *old_keys.entry(key).or_default() += 1;
                     *old_fps.entry(fp).or_default() += 1;
                 } else {
-                    *new_keys.entry(key).or_default() += 1;
                     *new_fps.entry(fp).or_default() += 1;
                 }
             });
@@ -531,6 +535,22 @@ impl BackfollowEngine {
         }
         let endorsements = Self::compute_work_endorsements(work);
         BertProp::new(permissions, endorsements, false, false)
+    }
+
+    /// FR-83 lazy restore: prop for an unmaterialized work —
+    /// permissions only. Content endorsements derive from the
+    /// edition (wrapper specs scan content), which isn't in RAM yet;
+    /// the full prop installs at thaw (ensure_materialized →
+    /// register_work_with_prop).
+    pub fn make_work_prop_lazy(work: &Work) -> BertProp {
+        let mut permissions = Vec::new();
+        if let Some(rc) = work.read_club() {
+            permissions.push(super::grandmap::Id::global(rc as i64));
+        }
+        if let Some(ec) = work.edit_club() {
+            permissions.push(super::grandmap::Id::global(ec as i64));
+        }
+        BertProp::new(permissions, Vec::new(), false, false)
     }
 
     pub fn unregister_edition(&mut self, edition_id: u64, edition: &Edition) {
@@ -1264,7 +1284,11 @@ impl BackfollowEngine {
     /// entry-index walks — O(1) per work at restore after the
     /// snapshot import. The plain indexes came from the snapshot.
     pub fn register_work_meta_only(&mut self, work_id: u64, work: &Work) {
-        let prop = Self::make_work_prop(work, work.read_club(), work.edit_club());
+        let prop = if work.edition_materialized() {
+            Self::make_work_prop(work, work.read_club(), work.edit_club())
+        } else {
+            Self::make_work_prop_lazy(work)
+        };
         let flags = prop.flags();
         let bert_crum = self.bert_canopy.make_crum(flags);
         let sensor_crum = self.sensor_canopy.make_crum(0);

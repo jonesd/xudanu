@@ -94,6 +94,8 @@ fn usage() {
     );
     eprintln!("  --csrf-token             Require CSRF token for WebSocket connections");
     eprintln!("  --lattice-shadow         Enable the FR-51 dual-write lattice shadow (admin enrolls works)");
+    eprintln!("  --no-auto-migrate        Refuse older-format data with instructions instead of");
+    eprintln!("                           auto-migrating at startup (default: auto-migrate)");
     eprintln!("  --log-checkpoint-entries <n> Attribution checkpoint threshold (default 10000)");
     eprintln!("  --log-retention <n>      Keep files covered by the newest N checkpoints (default 0 = all)");
     eprintln!("  --log-retention-mode <m> Compaction mode: archive (default) or delete");
@@ -123,6 +125,81 @@ fn usage() {
     eprintln!("Ted Nelson, Project Xanadu, or the Udanax development team.");
 }
 
+/// Migration upgrade: backs up the data directory, applies format
+/// migrations if needed, verifies all data is intact, then stamps the
+/// new version. Refuses to proceed if verification fails. Thin CLI
+/// wrapper over the shared pipeline in xudanu::server::upgrade —
+/// startup auto-migration runs the identical code.
+fn cmd_upgrade(data_dir: &str) {
+    use xudanu::server::upgrade::{run_upgrade, UpgradeError};
+    let dir = std::path::PathBuf::from(data_dir);
+    println!("xudanu upgrade — checking {}", dir.display());
+
+    match run_upgrade(&dir) {
+        Ok(report) => {
+            println!(
+                "  Data version: {} (format v{}), binary: {} (format v{})",
+                report.data_version, report.from_format, report.binary_version, report.to_format
+            );
+            if report.already_current {
+                println!(
+                    "  Already at format v{} — no migration needed.",
+                    report.to_format
+                );
+                return;
+            }
+            if let Some(ref backup) = report.backup_dir {
+                println!("  Backed up to {}.", backup.display());
+            }
+            println!(
+                "  Migrated format v{} → v{} ({} step(s)).",
+                report.from_format, report.to_format, report.steps_applied
+            );
+            println!(
+                "  Verified: {} works, {} links, {} trails — all OK",
+                report.work_count, report.link_count, report.trail_count
+            );
+            println!(
+                "  Stamped: v{} (format v{})",
+                report.binary_version, report.to_format
+            );
+            println!("  Upgrade complete. Start the server normally.");
+        }
+        Err(UpgradeError::NotADataDir(p)) => {
+            eprintln!(
+                "ERROR: {} does not exist or is not a xudanu data directory",
+                p.display()
+            );
+            std::process::exit(1);
+        }
+        Err(UpgradeError::NewerThanBinary {
+            data_format,
+            binary_format,
+        }) => {
+            eprintln!(
+                "ERROR: data is format v{} but this binary supports v{}. Upgrade xudanu-server first.",
+                data_format, binary_format
+            );
+            std::process::exit(1);
+        }
+        Err(UpgradeError::LockHeld(p)) => {
+            eprintln!("ERROR: {}", p.display());
+            eprintln!("  Another migration holds the lock. Wait for it to finish.");
+            std::process::exit(1);
+        }
+        Err(UpgradeError::RolledBack { reason, backup }) => {
+            eprintln!("ERROR: {}", reason);
+            eprintln!("  Rolling back from {}...", backup.display());
+            eprintln!("  Rollback complete. Original data intact.");
+            std::process::exit(1);
+        }
+        Err(UpgradeError::Io(e)) => {
+            eprintln!("ERROR: upgrade io failure: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
 fn cmd_init(data_dir: &str, passphrase: Option<&[u8]>) {
     let path = std::path::PathBuf::from(data_dir);
     if path.join("manifest.json").exists() || path.join("server.json").exists() {
@@ -136,12 +213,21 @@ fn cmd_init(data_dir: &str, passphrase: Option<&[u8]>) {
     // Fresh deployments ship a published, public-read demo work so the
     // welcome-page button works for anonymous visitors. Library callers
     // (tests, programmatic init) get a clean dir.
-    server.seed_demo_work();
+    // The core set (demo + Getting Started) is the first-run content;
+    // --no-onboarding suppresses it for operators who want a blank slate.
+    let no_onboarding = std::env::args().any(|a| a == "--no-onboarding");
+    if !no_onboarding {
+        server.seed_demo_work();
+        server.restore_examples_public();
+    }
     if let Err(e) = server.checkpoint_to_store() {
         eprintln!("Warning: demo seed checkpoint failed: {}", e);
     } else {
         tracing::info!("Seeded interactive demo work (published, public-read)");
     }
+    // Migration: stamp VERSION so the upgrade command knows this
+    // data's format from the very first boot.
+    let _ = xudanu::persist::root_chunk::VersionStamp::current().write(&path);
 }
 
 fn cmd_hg_profile(data_dir: &str, region: Option<u64>, region_prefix: Option<Vec<u64>>) {
@@ -584,7 +670,12 @@ fn cmd_migrate_compound(data_dir: &str) {
     }
 
     if total_migrated > 0 {
-        let _ = server.checkpoint_to_store();
+        if let Err(e) = server.checkpoint_to_store() {
+            eprintln!(
+                "FATAL: final checkpoint failed — data since last autosave may be lost: {}",
+                e
+            );
+        }
         println!(
             "Done: {} spans migrated across {} works",
             total_migrated,
@@ -623,7 +714,8 @@ async fn main() {
         | "verify-security-log"
         | "checkpoint-logs"
         | "preflight"
-        | "recover" => args.get(2).cloned(),
+        | "recover"
+        | "upgrade" => args.get(2).cloned(),
         _ => None,
     };
     init_tracing(data_dir_for_tracing.as_deref());
@@ -639,6 +731,10 @@ async fn main() {
             let data_dir = args.get(2).map(|s| s.as_str()).unwrap_or("./data");
             let passphrase = std::env::var("XUDANU_KEY_PASSPHRASE").ok();
             cmd_init(data_dir, passphrase.as_deref().map(|s| s.as_bytes()));
+        }
+        "upgrade" => {
+            let data_dir = args.get(2).map(|s| s.as_str()).unwrap_or("./data");
+            cmd_upgrade(data_dir);
         }
         "hg-profile" => {
             let region = args
@@ -757,6 +853,7 @@ async fn main() {
             // companions) at startup — ships with the binary so end
             // users can recreate the demo with one flag.
             let mut seed_links_demo = false;
+            let mut seed_gallery = false;
             let mut seed_compound_demo_flag = false;
             let mut edit_policy: Option<xudanu::server::EditPolicy> =
                 std::env::var("XUDANU_EDIT_POLICY")
@@ -865,6 +962,12 @@ async fn main() {
                     }
                     "--dev" => {
                         dev_mode = true;
+                    }
+                    "--no-auto-migrate" => {
+                        // FR-82: refuse older-format data with
+                        // instructions instead of auto-migrating at
+                        // startup (operators, scripted upgrades).
+                        xudanu::server::upgrade::set_no_auto_migrate(true);
                     }
                     "--ots-anchor" => {
                         ots_anchor = true;
@@ -977,6 +1080,9 @@ async fn main() {
                     "--seed-links-demo" => {
                         seed_links_demo = true;
                     }
+                    "--seed-gallery" => {
+                        seed_gallery = true;
+                    }
                     "--edit-policy" => {
                         i += 1;
                         let raw = args.get(i).map(|s| s.clone()).unwrap_or_else(|| {
@@ -1059,10 +1165,10 @@ async fn main() {
                         );
                         std::process::exit(1);
                     }
-                    // Schema-drift self-heal: persist with current fields
-                    if let Err(e) = s.checkpoint_after_restore() {
-                        tracing::warn!("[restore] schema self-heal checkpoint failed: {}", e);
-                    }
+                    // FR-83 slice 3: the schema-drift self-heal
+                    // checkpoint is deferred to post-bind (see the
+                    // self-heal task below) — restore must not block
+                    // the port on write work.
                     let elapsed = start.elapsed();
                     tracing::info!(
                         "Restored in {:.2}ms: {}",
@@ -1091,6 +1197,12 @@ async fn main() {
             }
             if seed_links_demo {
                 xudanu::server::seed_demo::seed_links_demo(&mut server);
+                // The base demo gets everything: the gallery rides
+                // along with the links course.
+                xudanu::server::seed_gallery::seed_gallery(&mut server);
+            }
+            if seed_gallery {
+                xudanu::server::seed_gallery::seed_gallery(&mut server);
             }
             if lattice_shadow_enabled {
                 server.enable_lattice_shadow();
@@ -1122,13 +1234,24 @@ async fn main() {
                     tracing::info!("Edit policy: {} (operator-set)", policy.as_str());
                 }
                 None => {
-                    // Production servers are strict by default: only
-                    // signed-in identities can create/edit works.
-                    server.set_edit_policy(xudanu::server::EditPolicy::OwnerOnly);
-                    tracing::info!(
-                        "Edit policy: owner-only (default; anonymous sessions cannot create or edit works. \
-                         Pass --edit-policy public-sandbox for a wiki-style server.)"
-                    );
+                    if server.edit_policy_restored() {
+                        // The persisted policy wins over the default —
+                        // restarting a public-sandbox or frozen server
+                        // without repeating the flag must not silently
+                        // lock it down (or open it up).
+                        tracing::info!(
+                            "Edit policy: {} (persisted; kept)",
+                            server.edit_policy().as_str()
+                        );
+                    } else {
+                        // Fresh server: strict by default — only
+                        // signed-in identities can create/edit works.
+                        server.set_edit_policy(xudanu::server::EditPolicy::OwnerOnly);
+                        tracing::info!(
+                            "Edit policy: owner-only (default; anonymous sessions cannot create or edit works. \
+                             Pass --edit-policy public-sandbox for a wiki-style server.)"
+                        );
+                    }
                 }
             }
             if let Some(enabled) = network_flag {
@@ -1291,6 +1414,13 @@ async fn main() {
                         "[ots] OpenTimestamps anchoring enabled (attribution chain head -> Bitcoin)"
                     );
                 }
+                // FR-156: disclose license posture at boot — what this
+                // build opted into, and what it declined. Descriptive
+                // only; the registry mirrors Cargo/config choices.
+                tracing::info!(
+                    "license posture: {}",
+                    xudanu::server::license::startup_line()
+                );
                 if log_checkpoint_entries != 10_000 || log_retention_keep > 0 {
                     server.log_checkpoint_configure(
                         log_checkpoint_entries,
@@ -1303,6 +1433,39 @@ async fn main() {
                         },
                     );
                 }
+                // Release layouts ship the web app beside the binary —
+                // serve it without asking (found via the new-user
+                // walkthrough: the spartan embedded page greeted every
+                // downloader while dist/ sat unused).
+                let static_dir = match static_dir {
+                    Some(dir) => Some(dir),
+                    None => {
+                        let local = std::path::PathBuf::from("dist");
+                        let beside_exe = std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(|d| d.join("dist")));
+                        if local.is_dir() {
+                            tracing::info!("Serving frontend from ./dist (auto-detected)");
+                            Some(local)
+                        } else if let Some(dist) = beside_exe.filter(|p| p.is_dir()) {
+                            tracing::info!(
+                                "Serving frontend from {} (beside binary, auto-detected)",
+                                dist.display()
+                            );
+                            Some(dist)
+                        } else {
+                            tracing::warn!(
+                                "┌─ Web UI: serving the BUILT-IN MINIMAL PAGE\n\
+                                 │ The full web app was not found (no --static-dir, no ./dist beside\n\
+                                 │ the binary or working directory).\n\
+                                 │ FIX: extract the release archive fully so `dist/` sits next to\n\
+                                 │ `xudanu-server`, run the server from that directory, or pass\n\
+                                 │ `--static-dir <path-to-dist>`."
+                            );
+                            None
+                        }
+                    }
+                };
                 let app = AppState::new(server);
                 let app = match static_dir {
                     Some(ref dir) => {
@@ -1369,6 +1532,10 @@ async fn main() {
                 addr,
                 if tls_cert.is_some() { " (TLS)" } else { "" }
             );
+            tracing::info!(
+                "agents welcome: xudanu-mcp --server ws://{}  (read-only; guide: https://dgjones.info/xudanu/mcp-guide.html)",
+                addr
+            );
 
             let shutdown_state = state.clone();
             let shutdown_data_dir = data_dir.clone();
@@ -1434,6 +1601,27 @@ async fn main() {
             });
 
             {
+                // FR-83 slice 3: run the deferred schema-drift self-heal
+                // checkpoint post-bind. checkpoint_async slices the write
+                // lock, so serving interleaves instead of stalling; the
+                // pending flag (and /health `self_heal`) clears on commit.
+                // The short delay lets first clients connect and read
+                // before the write bursts begin (readers would otherwise
+                // queue behind the write-preferring rwlock).
+                let heal_state = state.clone();
+                tokio::spawn(async move {
+                    if !heal_state
+                        .server
+                        .with_server_ref(|srv| srv.self_heal_pending())
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                    tracing::info!("[self-heal] schema-drift checkpoint running post-bind");
+                    if let Err(e) = heal_state.server.checkpoint_async().await {
+                        tracing::warn!("[self-heal] schema-drift checkpoint failed: {}", e);
+                    }
+                });
                 let ots_state = state.clone();
                 tokio::spawn(async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));

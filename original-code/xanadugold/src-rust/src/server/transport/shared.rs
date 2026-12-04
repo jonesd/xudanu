@@ -24,6 +24,14 @@ const AUX_SNAPSHOT_BATCH: usize = 8;
 
 pub type SharedState = Arc<AppState>;
 
+/// RAII guard that releases the checkpoint overlap flag on drop.
+struct CheckpointGuard<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for CheckpointGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub struct AppState {
     pub server: ServerHandle,
     pub event_bus: tokio::sync::broadcast::Sender<EventMessage>,
@@ -39,6 +47,14 @@ pub struct AppState {
     pub verification: crate::server::verification::VerificationState,
     pub governance_tx: tokio::sync::broadcast::Sender<super::federation_handler::FederationFrame>,
     pub rate_limiter: Arc<RateLimiter>,
+    /// FR-155 Stage 3: durable content-addressed renditions under
+    /// `<data>/renditions`. None when the server runs without a data
+    /// directory — the cache stays memory-only exactly as before.
+    pub renditions: Option<crate::server::translate::RenditionStore>,
+    /// FR-158 Stage A: durable content-addressed skill claims under
+    /// `<data>/skills`. None when the server runs without a data
+    /// directory — skills ops return a clear error instead.
+    pub skills: Option<crate::server::skills::SkillStore>,
     pub dev_mode: bool,
     /// FR-43: per-op dispatch latency (robots/CI read via snapshot).
     pub metrics: DispatchMetrics,
@@ -53,6 +69,44 @@ impl AppState {
     }
 
     pub fn with_security(srv: Server, monitor: SecurityMonitor) -> Self {
+        // FR-155 Stage 3: renditions live beside the chunks/blobs when
+        // the server has a data directory; a failure to open the store
+        // degrades to memory-only, never blocks startup.
+        let renditions = srv
+            .data_dir
+            .as_ref()
+            .map(|dir| dir.join("renditions"))
+            .and_then(
+                |dir| match crate::server::translate::RenditionStore::open(&dir) {
+                    Ok(store) => Some(store),
+                    Err(err) => {
+                        tracing::warn!(
+                        "translate: durable renditions unavailable at {}: {} — memory cache only",
+                        dir.display(),
+                        err
+                    );
+                        None
+                    }
+                },
+            );
+        // FR-158 Stage A: skill claims live beside renditions; a
+        // failure to open degrades to None (ops error clearly),
+        // never blocks startup.
+        let skills = srv
+            .data_dir
+            .as_ref()
+            .map(|dir| dir.join("skills"))
+            .and_then(|dir| match crate::server::skills::SkillStore::open(&dir) {
+                Ok(store) => Some(store),
+                Err(err) => {
+                    tracing::warn!(
+                        "skills: durable claims unavailable at {}: {} — skills ops disabled",
+                        dir.display(),
+                        err
+                    );
+                    None
+                }
+            });
         let handle = ServerHandle::new(srv);
         let (tx, _) = tokio::sync::broadcast::channel(256);
         let (gov_tx, _) = tokio::sync::broadcast::channel(64);
@@ -69,7 +123,9 @@ impl AppState {
             oauth_state: OAuthState::new(),
             verification: crate::server::verification::VerificationState::new(String::new()),
             governance_tx: gov_tx,
-            rate_limiter: Arc::new(RateLimiter::new()),
+            rate_limiter: Arc::new(RateLimiter::from_env()),
+            renditions,
+            skills,
             metrics: DispatchMetrics::default(),
             dev_mode: false,
         }
@@ -140,6 +196,9 @@ impl AppState {
 pub struct ServerHandle {
     inner: Arc<RwLock<Server>>,
     operation_counter: Arc<std::sync::atomic::AtomicU64>,
+    /// H9 FIX: prevents overlapping async checkpoints
+    pub checkpoint_guard: Arc<std::sync::atomic::AtomicBool>,
+    gc_in_flight: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ServerHandle {
@@ -148,6 +207,8 @@ impl ServerHandle {
         ServerHandle {
             inner: Arc::new(RwLock::new(server)),
             operation_counter: Arc::new(std::sync::atomic::AtomicU64::new(ops)),
+            checkpoint_guard: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gc_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -265,6 +326,25 @@ impl ServerHandle {
     /// - checkpoint_finalize residual scans capture anything that
     ///   appeared or changed mid-checkpoint (completeness guarantee)
     pub async fn checkpoint_async(&self) -> std::io::Result<()> {
+        // H9 FIX: prevent overlapping checkpoints — the autosave loop and
+        // dispatch spawns can both call this; without the guard, both write
+        // manifest_sequence+1 and the slower one's stale club/edition refs
+        // overwrite the faster one's fresh refs.
+        if self
+            .checkpoint_guard
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            tracing::debug!("[checkpoint] overlap prevented — checkpoint already in flight");
+            return Ok(());
+        }
+        let _guard = CheckpointGuard(&self.checkpoint_guard);
+
         let prep_start = std::time::Instant::now();
 
         // FR-51 C-5: write-switch deltas must reach the O-tree before
@@ -330,6 +410,39 @@ impl ServerHandle {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))??;
 
         self.with_server(|srv| srv.checkpoint_commit_no_wal_truncate(result))?;
+        self.with_server(|srv| srv.clear_self_heal_pending());
+        // B6: sweep orphans OFF the lock — the walk is seconds-scale
+        // chunk I/O and must never stall dispatch. One sweep at a
+        // time; a skipped sweep just runs on the next checkpoint.
+        if self
+            .gc_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            if let Some(inputs) = self.with_server_ref(|srv| srv.gc_snapshot()) {
+                let guard = std::sync::Arc::clone(&self.gc_in_flight);
+                tokio::task::spawn_blocking(move || {
+                    let started = std::time::Instant::now();
+                    match crate::server::server::Server::gc_sweep(inputs) {
+                        Ok(reaped) => tracing::debug!(
+                            "[gc] background sweep reaped {} in {:.1}s",
+                            reaped,
+                            started.elapsed().as_secs_f32()
+                        ),
+                        Err(e) => tracing::warn!("[gc] background sweep failed: {}", e),
+                    }
+                    guard.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            } else {
+                self.gc_in_flight
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         self.ots_anchor_round().await;
         Ok(())
     }
