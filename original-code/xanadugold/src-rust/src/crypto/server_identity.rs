@@ -5,6 +5,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use super::sign::{sign_bytes, verify_signature};
+// Test-only keygen helper — every use of it sits in the #[cfg(test)]
+// modules below, so the import is gated to keep non-test builds clean.
+#[cfg(test)]
+use super::sign::generate_signing_key;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ServerIdentity {
@@ -440,7 +444,7 @@ mod tests {
 
     #[test]
     fn trusted_registry_new() {
-        let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority_key = generate_signing_key();
         let registry = TrustedServerRegistry::new(&authority_key);
         assert_eq!(registry.server_count(), 0);
         assert!(!registry.is_trusted("nonexistent"));
@@ -448,7 +452,7 @@ mod tests {
 
     #[test]
     fn trusted_registry_add_server() {
-        let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority_key = generate_signing_key();
         let mut registry = TrustedServerRegistry::new(&authority_key);
 
         let identity = ServerIdentity::new(
@@ -471,7 +475,7 @@ mod tests {
 
     #[test]
     fn trusted_registry_remove_server() {
-        let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority_key = generate_signing_key();
         let mut registry = TrustedServerRegistry::new(&authority_key);
 
         let identity = ServerIdentity::new(
@@ -491,7 +495,7 @@ mod tests {
 
     #[test]
     fn trusted_registry_signature_verification() {
-        let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority_key = generate_signing_key();
         let mut registry = TrustedServerRegistry::new(&authority_key);
 
         // Skip signature verification test for empty registry since it uses a temp key
@@ -511,7 +515,7 @@ mod tests {
 
     #[test]
     fn trusted_registry_tampered_detection() {
-        let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority_key = generate_signing_key();
         let mut registry = TrustedServerRegistry::new(&authority_key);
 
         let identity = ServerIdentity::new(
@@ -540,7 +544,7 @@ mod tests {
 
     #[test]
     fn verify_server_identity_success() {
-        let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority_key = generate_signing_key();
         let mut registry = TrustedServerRegistry::new(&authority_key);
 
         let identity = ServerIdentity::new(
@@ -558,7 +562,7 @@ mod tests {
 
     #[test]
     fn verify_server_identity_wrong_key() {
-        let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority_key = generate_signing_key();
         let mut registry = TrustedServerRegistry::new(&authority_key);
 
         let identity = ServerIdentity::new(
@@ -579,7 +583,7 @@ mod tests {
 
     #[test]
     fn verify_server_identity_unknown_server() {
-        let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority_key = generate_signing_key();
         let registry = TrustedServerRegistry::new(&authority_key);
 
         // Verification of unknown server should fail
@@ -591,7 +595,7 @@ mod tests {
 
     #[test]
     fn verify_server_identity_expired() {
-        let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority_key = generate_signing_key();
         let mut registry = TrustedServerRegistry::new(&authority_key);
 
         let now = SystemTime::now()
@@ -620,7 +624,7 @@ mod tests {
 
     #[test]
     fn server_registry_file_roundtrip() {
-        let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority_key = generate_signing_key();
         let mut registry = TrustedServerRegistry::new(&authority_key);
 
         let identity = ServerIdentity::new(
@@ -650,7 +654,7 @@ mod tests {
 
     #[test]
     fn server_registry_file_rejects_tampered() {
-        let authority_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let authority_key = generate_signing_key();
         let mut registry = TrustedServerRegistry::new(&authority_key);
 
         let identity = ServerIdentity::new(

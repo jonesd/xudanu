@@ -4772,12 +4772,10 @@ impl Server {
 
         let timestamp = Self::current_timestamp_secs();
         let server_id_bytes = self.federation_server_id_bytes();
-        let mut rng = rand::rngs::OsRng;
-
         let demo_authors: Vec<(&str, ed25519_dalek::SigningKey)> = DEMO_AUTHOR_POOL
             .iter()
             .take(n_authors)
-            .map(|&name| (name, ed25519_dalek::SigningKey::generate(&mut rng)))
+            .map(|&name| (name, crate::crypto::sign::generate_signing_key()))
             .collect();
 
         // Irregular region weights so demo attribution looks like real
@@ -8739,7 +8737,8 @@ impl Server {
     pub fn public_work_list_search(&self, query: Option<&str>) -> Vec<serde_json::Value> {
         let pub_club = self.system_clubs.public_club;
         let q = query.map(|s| s.to_lowercase());
-        self.works
+        let mut entries: Vec<(BeId, String, serde_json::Value)> = self
+            .works
             .iter()
             .filter(|(_, ws)| ws.work.read_club() == Some(pub_club))
             .filter(|(_, ws)| {
@@ -8756,15 +8755,25 @@ impl Server {
                 let revision = ws.work.revision_count();
                 let text = ws.work.current_edition().to_text();
                 let char_count = text.chars().count();
-                serde_json::json!({
+                let value = serde_json::json!({
                     "work_id": format!("{:04x}", id),
                     "title": title,
                     "revision": revision,
                     "char_count": char_count,
                     "tumbler": self.work_xan_address(*id).unwrap_or_default(),
-                })
+                });
+                (*id, title, value)
             })
-            .collect()
+            .collect();
+        // `self.works` is a HashMap — its iteration order is arbitrary
+        // and reshuffles on every restart. Sort by title (plain string
+        // order, work id as tiebreak) so every consumer of the listing
+        // — classic sidebar, workspace, federated/signed search — sees
+        // a stable, reader-meaningful order. Plain ordering also puts
+        // "Gallery Annex — …" before "Gallery — …" (a locale collation
+        // in the browser sorts the dash the other way).
+        entries.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+        entries.into_iter().map(|(_, _, v)| v).collect()
     }
 
     /// FR-91a: build this server's search bloom filter — 4096 bits,
@@ -54759,8 +54768,7 @@ mod tests_signature_enforcement {
     use ed25519_dalek::Signer;
 
     fn make_keypair() -> (ed25519_dalek::SigningKey, ed25519_dalek::VerifyingKey) {
-        let mut csprng = rand::rngs::OsRng;
-        let sk = ed25519_dalek::SigningKey::generate(&mut csprng);
+        let sk = crate::crypto::sign::generate_signing_key();
         let vk = sk.verifying_key();
         (sk, vk)
     }
@@ -55527,8 +55535,7 @@ mod tests_crypto_property {
     use proptest::prelude::*;
 
     fn random_keypair() -> (ed25519_dalek::SigningKey, ed25519_dalek::VerifyingKey) {
-        let mut rng = rand::rngs::OsRng;
-        let sk = ed25519_dalek::SigningKey::generate(&mut rng);
+        let sk = crate::crypto::sign::generate_signing_key();
         let vk = sk.verifying_key();
         (sk, vk)
     }
@@ -56058,8 +56065,7 @@ mod tests_fuzz_equivalent {
     }
 
     fn make_keypair_fuzz() -> (ed25519_dalek::SigningKey, ed25519_dalek::VerifyingKey) {
-        let mut rng = rand::rngs::OsRng;
-        let sk = ed25519_dalek::SigningKey::generate(&mut rng);
+        let sk = crate::crypto::sign::generate_signing_key();
         let vk = sk.verifying_key();
         (sk, vk)
     }

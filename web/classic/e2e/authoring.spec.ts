@@ -62,6 +62,28 @@ test.describe("classic as a complete authoring loop on the shared model", () => 
     await expect(page.locator("#beams path:not(.beam-hit)")).toHaveCount(1);
   });
 
+  test("the docuverse sidebar tracks a new work without a reload", async ({ page }) => {
+    await connect(page);
+    // baseline: the sidebar rendered the docuverse at connect
+    await expect(page.locator("#library a[data-work]").first()).toBeVisible();
+
+    // create and title a work through the + flow — no reload anywhere
+    await page.locator("#new-work").click();
+    await expect(page.locator("#revise-text")).toBeVisible();
+    await page.locator("#revise-text").fill("SIDEBAR TRACKS ME.\nA work born after the sidebar first rendered.");
+    await page.locator("#revise-save").click();
+    await expect(page.locator("#head-status")).toContainText("saved");
+
+    // the save refreshed the listing: the new work appears in the
+    // sidebar, in the server's title-sorted order, without a reload
+    const link = page.locator("#library a[data-work]", { hasText: "SIDEBAR TRACKS ME" });
+    await expect(link).toBeVisible();
+    const titles = await page.locator("#library a[data-work]").allTextContents();
+    for (let i = 1; i < titles.length; i++) {
+      expect(titles[i - 1] <= titles[i]).toBe(true);
+    }
+  });
+
   test("the switch to the modern view carries the open work", async ({ page }) => {
     await connect(page);
     const { a } = { a: await page.evaluate(async () => {
@@ -156,6 +178,7 @@ test.describe("gather in classic", () => {
     await expect(marks).toHaveCount(2);
     const second = marks.nth(1);
     await expect(second).toHaveText(/second passage/);
-    expect(await second.getAttribute("title")).toContain("gathered passage 2 of 2");
+    expect(await second.getAttribute("data-ordinal")).toBe("2/2");
+    await expect(page.locator("#scroll-a .ord").nth(1)).toHaveAttribute("title", "gathered passage 2 of 2");
   });
 });
