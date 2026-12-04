@@ -3,6 +3,8 @@ import type { CrdtSyncClient, GraphEdge } from "../api/crdt_sync";
 import {
   computeNodeScores,
   selectTopNodes,
+  edgeVisual,
+  normalizeEdgeType,
   KIND_ICON,
   KIND_COLOR,
   KIND_ICON_COLOR,
@@ -53,7 +55,7 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
 
     const fetchGraph = async (attempt: number) => {
       try {
-        const g = await client.workGraph();
+        const g = await client.workGraph(currentWorkId ?? undefined, 20);
         if (cancelled) return;
         const cx = 200;
         const cy = 200;
@@ -75,7 +77,7 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
         setNodes(simNodes);
         setEdges(g.edges);
         setLoading(false);
-      } catch (e) {
+      } catch {
         if (cancelled) return;
         // Retry up to 3 times with backoff — likely auth race on first mount
         if (attempt < 3) {
@@ -90,12 +92,12 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
     return () => { cancelled = true; };
   }, [client]);
 
-  const tick = useCallback(() => {
+  const tick = useCallback((silent = false) => {
     const ns = nodesRef.current;
     const es = edgesRef.current;
     if (ns.length === 0) return;
 
-    const alpha = 0.3;
+    const alpha = 0.08;
     const repulsion = 800;   // reduced for more nodes
     const attraction = 0.005;
     const centerForce = 0.02; // doubled
@@ -162,17 +164,16 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
       n.y = Math.max(30, Math.min(570, n.y));
     }
 
-    setNodes([...ns]);
+    if (!silent) setNodes([...ns]);
   }, [dragId, currentWorkId]);
 
-  // When current work changes, kick the simulation so nodes visibly rearrange
+  // When current work changes, gently nudge toward new center (no random kick)
   useEffect(() => {
     if (nodes.length === 0) return;
     const kicked = nodes.map((n) => ({
       ...n,
-      // Add small random velocity to break out of equilibrium
-      vx: n.vx + (Math.random() - 0.5) * 20,
-      vy: n.vy + (Math.random() - 0.5) * 20,
+      vx: n.vx * 0.5,
+      vy: n.vy * 0.5,
     }));
     setNodes(kicked);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -180,12 +181,17 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
 
   useEffect(() => {
     if (nodes.length === 0) return;
+    // Pre-warm: run 80 iterations silently so nodes start near-converged
+    for (let i = 0; i < 80; i++) {
+      tick(true);
+    }
+    setNodes([...nodesRef.current]);
+    // Then animate 60 more frames for gentle settle
     let frame = 0;
-    const maxFrames = 150;
+    const maxFrames = 60;
     const run = () => {
       if (frame >= maxFrames) return;
       tick();
-      // Push updated positions to React state every frame for smooth animation
       setNodes([...nodesRef.current]);
       frame++;
       animRef.current = requestAnimationFrame(run);
@@ -261,8 +267,12 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
                 const a = nodeMap.get(e.source);
                 const b = nodeMap.get(e.target);
                 if (!a || !b) return null;
-                // All edges: simple light dotted line
+                // FR-164: reuse edges (transclusion) render solid blue
+                // so the two connection systems — links and reuse —
+                // read as distinct; other edges stay dotted grey.
                 const involvesCurrent = a.id === currentWorkId || b.id === currentWorkId;
+                const kind = normalizeEdgeType(e.edge_type, e.weight);
+                const isReuse = kind === "transclusion" || kind === "cross_server_transclusion";
                 return (
                   <line
                     key={`e-${i}`}
@@ -270,10 +280,10 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
                     y1={a.y}
                     x2={b.x}
                     y2={b.y}
-                    stroke="#94a3b8"
-                    strokeWidth={involvesCurrent ? 1 : 0.5}
-                    strokeDasharray="3 4"
-                    opacity={involvesCurrent ? 0.7 : 0.4}
+                    stroke={isReuse ? "#3b82f6" : "#94a3b8"}
+                    strokeWidth={isReuse ? (involvesCurrent ? 1.5 : 1) : involvesCurrent ? 1 : 0.5}
+                    strokeDasharray={isReuse ? undefined : "3 4"}
+                    opacity={isReuse ? (involvesCurrent ? 0.8 : 0.5) : involvesCurrent ? 0.7 : 0.4}
                   />
                 );
               })}
@@ -283,9 +293,10 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
                 void nodeScores.get(gn.work_id);
                 const isCurrent = gn.work_id === currentWorkId;
                 const kind = gn.kind || "document";
-                const fillColor = KIND_COLOR[kind];
-                const iconChar = KIND_ICON[kind];
-                const iconColor = KIND_ICON_COLOR[kind];
+                const fillColor = gn.is_source ? "#c4a35a" : KIND_COLOR[kind];
+                const displayKind = gn.is_source ? "book" : kind;
+                const iconChar = gn.is_source ? "📖" : KIND_ICON[kind];
+                const iconColor = gn.is_source ? "#fff" : KIND_ICON_COLOR[kind];
                 const r = 24;
                 return (
                   <g
@@ -302,7 +313,7 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
                       stroke={isCurrent ? "#1e3a8a" : "#fff"}
                       strokeWidth={isCurrent ? 2 : 1}
                     >
-                      <title>{`${gn.title}\n${kind}${isCurrent ? " · current" : ""}`}</title>
+                      <title>{`${gn.title}\n${displayKind}${isCurrent ? " · current" : ""}${gn.is_source ? " · source" : ""}`}</title>
                     </circle>
                     {kind === "collection" ? (
                       <circle
@@ -336,6 +347,8 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
               <span className="ws-legend-item"><span className="ws-legend-dot" style={{ background: KIND_COLOR.concept }} />💡 Concept</span>
               <span className="ws-legend-item"><span className="ws-legend-dot" style={{ background: KIND_COLOR.collection }} />● Collection</span>
               <span className="ws-legend-item"><span className="ws-legend-dot" style={{ background: KIND_COLOR.commentary }} />💬 Commentary</span>
+              <span className="ws-legend-item"><span className="ws-legend-dot" style={{ background: "#3b82f6" }} />↔ Reuse</span>
+              <span className="ws-legend-item"><span className="ws-legend-dot" style={{ background: "#94a3b8" }} />┄ Link</span>
             </div>
           </>
         )}
@@ -349,7 +362,7 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
         <div className="document-map-header">
           <span className="document-map-title">Document Map</span>
           <span className="document-map-stats">
-            {nodes.length} docs, {edges.filter(e => e.edge_type !== "similarity").length} links, {edges.filter(e => e.edge_type === "similarity").length} similarities
+            {nodes.length} docs, {edges.filter(e => e.edge_type !== "similarity" && e.edge_type !== "transclusion").length} links, {edges.filter(e => e.edge_type === "transclusion").length} reuse, {edges.filter(e => e.edge_type === "similarity").length} similarities
           </span>
           <button type="button" className="document-map-close" onClick={onClose}>{"\u00d7"}</button>
         </div>
@@ -373,7 +386,10 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
               const a = nodeMap.get(e.source);
               const b = nodeMap.get(e.target);
               if (!a || !b) return null;
-              const isSimilarity = e.edge_type === "similarity";
+              const involvesCurrent = a.id === currentWorkId || b.id === currentWorkId;
+              // FR-164: per-kind styling — reuse (transclusion) edges
+              // blue and thick, links grey solid, similarity dashed.
+              const vis = edgeVisual(e.edge_type, e.weight, involvesCurrent);
               return (
                 <line
                   key={`e-${i}`}
@@ -381,11 +397,11 @@ export function DocumentMapPanel({ client, onSelectWork, currentWorkId, onClose,
                   y1={a.y}
                   x2={b.x}
                   y2={b.y}
-                  stroke={isSimilarity ? "#ddd" : "#ccc"}
-                  strokeWidth={1.5}
-                  strokeDasharray={isSimilarity ? "4 4" : undefined}
-                  opacity={isSimilarity ? 0.3 + (e.weight / 100) * 0.7 : 1}
-                  markerEnd={isSimilarity ? undefined : "url(#arrowhead)"}
+                  stroke={vis.stroke}
+                  strokeWidth={vis.strokeWidth}
+                  strokeDasharray={vis.dash}
+                  opacity={vis.opacity}
+                  markerEnd={vis.markerEnd ? "url(#arrowhead)" : undefined}
                 />
               );
             })}

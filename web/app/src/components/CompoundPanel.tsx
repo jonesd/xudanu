@@ -131,11 +131,7 @@ export function CompoundPanel({
   const availableWorks = works.filter((w) => w.work_id !== workBeId);
 
   if (elements.length === 0 && !canEdit) {
-    return (
-      <div className="compound-empty" style={{ padding: "16px", textAlign: "center", color: "#8b949e", fontSize: 12 }}>
-        No transclusions yet. Use the Compound Builder (Build button) to add content from other works.
-      </div>
-    );
+    return null;
   }
 
   return (
@@ -172,7 +168,7 @@ export function CompoundPanel({
                     const by = sr.placed_by != null ? `club:${sr.placed_by.toString(16).padStart(4, "0")}` : "unknown";
                     return (
                       <span className="compound-placed-meta" title={`Placed by ${by} on ${date.toLocaleString()}`}>
-                        {"\u00B7"} {by} {"\u00B7"} {date.toLocaleDateString()}
+                        {"\u00B7"} {by} {"\u00B7"} {date.toISOString().slice(0, 10)}
                       </span>
                     );
                   })()}

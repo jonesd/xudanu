@@ -24,9 +24,7 @@ interface PerspectiveViewProps {
   onFetchWorkText?: (workId: number) => Promise<string | null>;
 }
 
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
+import { escapeHtml } from "../utils/escape";
 
 function renderTextWithSpans(text: string, spans: Array<{ start: number; end: number; linkId: number; color: string }>, idPrefix: string): string {
   if (spans.length === 0) return escapeHtml(text);
@@ -69,6 +67,7 @@ export function PerspectiveView({
     for (const link of allLinks) {
       const isOrigin = link.origin === centerWorkId;
       const otherWorkId = isOrigin ? link.destination : link.origin;
+      if (otherWorkId == null) continue; // FR-71: open-ended links have no neighbor yet
       if (otherWorkId === centerWorkId) continue;
       if (!neighborMap.has(otherWorkId)) {
         const title = (isOrigin ? link.destination_title : link.origin_title) ||

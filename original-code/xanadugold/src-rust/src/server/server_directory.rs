@@ -17,6 +17,20 @@ pub struct DirectoryEntry {
     pub discovered: String,
     pub referred_by: Option<u64>,
     pub last_seen: Option<u64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub quarantined: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub quarantined_at: Option<u64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub first_seen: Option<u64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub successful_resolutions: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub last_success: Option<u64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub last_failure: Option<u64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub consecutive_failures: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +60,11 @@ impl ServerDirectory {
         self.servers.remove(&server_id.to_string()).is_some()
     }
 
+    /// Stable map key (the HashMap key: server_id as string).
+    pub fn get_by_key(&self, key: &str) -> Option<&DirectoryEntry> {
+        self.servers.get(key)
+    }
+
     pub fn get(&self, server_id: u64) -> Option<&DirectoryEntry> {
         self.servers.get(&server_id.to_string())
     }
@@ -56,8 +75,9 @@ impl ServerDirectory {
 
     pub fn set_trust(&mut self, server_id: u64, trusted: bool) -> bool {
         if let Some(entry) = self.get_mut(server_id) {
+            let changed = entry.trusted != trusted;
             entry.trusted = trusted;
-            true
+            changed
         } else {
             false
         }
@@ -121,6 +141,13 @@ mod tests {
             discovered: "manual".to_string(),
             referred_by: None,
             last_seen: None,
+            quarantined: false,
+            last_success: None,
+            last_failure: None,
+            consecutive_failures: 0,
+            quarantined_at: None,
+            first_seen: None,
+            successful_resolutions: 0,
         });
         assert_eq!(dir.get(2).unwrap().name, "Bob");
         assert!(dir.get(99).is_none());
@@ -141,7 +168,14 @@ mod tests {
             trusted: true,
             discovered: "referral".to_string(),
             referred_by: Some(1),
-            last_seen: Some(1000),
+            last_seen: Some(0),
+            quarantined: false,
+            last_success: None,
+            last_failure: None,
+            consecutive_failures: 0,
+            quarantined_at: None,
+            first_seen: None,
+            successful_resolutions: 0,
         });
         assert!(dir.remove(3));
         assert!(!dir.remove(3));
@@ -164,6 +198,13 @@ mod tests {
             discovered: "manual".to_string(),
             referred_by: None,
             last_seen: None,
+            quarantined: false,
+            last_success: None,
+            last_failure: None,
+            consecutive_failures: 0,
+            quarantined_at: None,
+            first_seen: None,
+            successful_resolutions: 0,
         });
         assert!(dir.set_trust(5, true));
         assert!(dir.get(5).unwrap().trusted);
@@ -186,6 +227,13 @@ mod tests {
             discovered: "manual".to_string(),
             referred_by: None,
             last_seen: None,
+            quarantined: false,
+            last_success: None,
+            last_failure: None,
+            consecutive_failures: 0,
+            quarantined_at: None,
+            first_seen: None,
+            successful_resolutions: 0,
         });
         assert_eq!(
             dir.resolve_address(7).unwrap(),
@@ -210,6 +258,13 @@ mod tests {
             discovered: "manual".to_string(),
             referred_by: None,
             last_seen: None,
+            quarantined: false,
+            last_success: None,
+            last_failure: None,
+            consecutive_failures: 0,
+            quarantined_at: None,
+            first_seen: None,
+            successful_resolutions: 0,
         });
         assert_eq!(dir.resolve_address(8).unwrap(), "https://frank.example.com");
     }
@@ -231,6 +286,13 @@ mod tests {
                 discovered: "manual".to_string(),
                 referred_by: None,
                 last_seen: None,
+                quarantined: false,
+                last_success: None,
+                last_failure: None,
+                consecutive_failures: 0,
+                quarantined_at: None,
+                first_seen: None,
+                successful_resolutions: 0,
             });
         }
         let list = dir.list();
@@ -259,7 +321,14 @@ mod tests {
             trusted: true,
             discovered: "manual".to_string(),
             referred_by: None,
-            last_seen: Some(999),
+            last_seen: Some(0),
+            quarantined: false,
+            last_success: None,
+            last_failure: None,
+            consecutive_failures: 0,
+            quarantined_at: None,
+            first_seen: None,
+            successful_resolutions: 0,
         });
         dir.save_to_file(&path).unwrap();
 
@@ -295,6 +364,13 @@ mod tests {
                 discovered: "manual".to_string(),
                 referred_by: None,
                 last_seen: None,
+                quarantined: false,
+                last_success: None,
+                last_failure: None,
+                consecutive_failures: 0,
+                quarantined_at: None,
+                first_seen: None,
+                successful_resolutions: 0,
             });
         }
         let trusted = dir.trusted_servers();

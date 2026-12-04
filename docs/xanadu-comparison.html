@@ -72,6 +72,7 @@ li{margin-bottom:4px}
 </style>
 </head>
 <body>
+<div style="background:#161b22;border-bottom:1px solid #30363d;color:#8b949e;font-size:13px;padding:6px 16px;text-align:center">An independent interpretation of the released Udanax Gold source &middot; not Project Xanadu documentation &middot; <a href="provenance.html" style="color:#58a6ff;text-decoration:none">about this documentation</a></div>
 <div class="content-wrap">
 
 <h1>Udanax-Gold vs. OpenXanadu vs. Xudanu</h1>
@@ -186,7 +187,7 @@ All trademarks belong to their respective owners.
   <line x1="860" y1="130" x2="860" y2="90" stroke="#3fb950" stroke-width="1.5"/>
   <circle cx="860" cy="130" r="7" fill="#3fb950" stroke="#3fb950" stroke-width="2"/>
   <text x="860" y="82" text-anchor="middle" font-family="JetBrains Mono" font-size="12" fill="#3fb950" font-weight="700">2026</text>
-  <text x="860" y="68" text-anchor="middle" font-family="Inter" font-size="10" fill="#3fb950" font-weight="600">Xudanu v1.0.1</text>
+  <text x="860" y="68" text-anchor="middle" font-family="Inter" font-size="10" fill="#3fb950" font-weight="600">Xudanu v1.4.0</text>
   <text x="860" y="56" text-anchor="middle" font-family="Inter" font-size="10" fill="#3fb950" font-weight="600">Apache 2.0</text>
 
 </svg>
@@ -226,7 +227,7 @@ All trademarks belong to their respective owners.
   <td><strong>Status</strong></td>
   <td>Archived (~1999)</td>
   <td>Static demo at xanadu.com</td>
-  <td>Active development (v1.0.1)</td>
+  <td>Active development (v1.4.0)</td>
 </tr>
 <tr>
   <td><strong>Buildable?</strong></td>
@@ -415,7 +416,7 @@ All trademarks belong to their respective owners.
 
 <h2 id="s5">5. Xudanu <span class="tag tag-xudanu">2026</span></h2>
 
-<p>Xudanu began as a direct reading of the Udanax-Gold C++ source, migrating concepts into Rust. Early development followed Gold's design closely. The project then diverged significantly: the adoption of BLAKE3 for content hashing opened the door to verifiable cross-server content (impossible in Gold's trust model); React and WebSocket replaced the traditional client architecture; and most fundamentally, the O-tree CRDT with inline transclusion elements replaced the enfilade as the core data structure. Many components from Gold were dropped along the way &mdash; the FeBe protocol, the enfilade tree, the Smalltalk cross-compilation pipeline. What remains is the conceptual DNA: tumblers, transclusion, typed links, bidirectional connections, provenance tracing, and the principle that links are unbreakable.</p>
+<p>Xudanu began as a direct reading of the Udanax-Gold C++ source, migrating concepts into Rust. Early development followed Gold's design closely. The project then diverged significantly: the adoption of BLAKE3 for content hashing opened the door to verifiable cross-server content (impossible in Gold's trust model); React and WebSocket replaced the traditional client architecture; and the O-tree CRDT with inline transclusion elements was layered on top of the enfilade for concurrent editing. The enfilade tree itself (ported from Gold, 1595 lines) remains as the core storage, now with subtree crums (BLAKE3 Merkle hashes), tumbler &harr; Sequence algebra bridge, splay locality optimization, and overlapping-domain combine (FR-34). What remains from Gold is both conceptual DNA and working code: the enfilade tree, tumblers, transclusion, typed links, bidirectional connections, provenance tracing, and the principle that links are unbreakable.</p>
 
 <h3 id="s5a">Architecture</h3>
 
@@ -496,9 +497,9 @@ All trademarks belong to their respective owners.
   <li><span class="pro">&#10003;</span> <strong>Modern cryptography</strong> &mdash; Ed25519 attribution signatures, BLAKE3 content verification, TLS, tamper-evident audit trail</li>
   <li><span class="pro">&#10003;</span> <strong>Cross-server networking</strong> &mdash; domain tumblers make content globally addressable; BLAKE3 hash prevents substitution</li>
   <li><span class="pro">&#10003;</span> <strong>Visual link system</strong> &mdash; coloured typed links with margin description boxes, connecting lines, resolve/edit lifecycle</li>
-  <li><span class="pro">&#10003;</span> <strong>Active development</strong> &mdash; 2,444 backend tests, 412 frontend tests, regular commits</li>
+  <li><span class="pro">&#10003;</span> <strong>Active development</strong> &mdash; 2,865 backend tests, 698 frontend tests, regular commits</li>
 <li><span class="pro">&#10003;</span> <strong>Rich text editing</strong> &mdash; headings, lists, blockquotes, code blocks, bold, italic</li>
-<li><span class="pro">&#10003;</span> <strong>Transcopyright licensing</strong> &mdash; first implementation of Ted Nelson's TCo license, with compliance badges</li>
+<li><span class="pro">&#10003;</span> <strong>Transcopyright licensing</strong> &mdash; native implementation of Ted Nelson&rsquo;s TCo license, on by default with alternative licenses offered; compliance badges</li>
 <li><span class="pro">&#10003;</span> <strong>Reactive UI</strong> &mdash; Zustand store propagates changes instantly across panels</li>
 <li><span class="pro">&#10003;</span> <strong>Image support</strong> &mdash; upload, crop, resize, drag-and-drop, caption persistence</li>
   <li><span class="pro">&#10003;</span> <strong>Web-native</strong> &mdash; HTTP API, WebSocket sync, runs in any modern browser</li>
@@ -509,11 +510,10 @@ All trademarks belong to their respective owners.
 <h3 id="s5c">Limitations</h3>
 
 <ul>
-  <li><span class="con">&#10007;</span> <strong>No enfilade</strong> &mdash; the O-tree CRDT is conceptually different; some Gold algorithms (cranking, umbing) have no equivalent</li>
+  <li><span class="pro">&#10003;</span> <strong>Enfilade-native CRDT (FR-34)</strong> &mdash; the Gold enfilade IS ported and active: subtree crums (BLAKE3 Merkle hashes) for O(1) equality, chunk-level diff, splay for locality, tumbler &harr; Sequence bridge, and overlapping-domain combine. See <code>docs/dev/FR-34-enfilade-native.md</code></li>
   <li><span class="pro">&#10003;</span> <strong>Intercomparison implemented</strong> &mdash; side-by-side document comparison with bezier connections, shared passage detection, coverage metrics, and AI-powered diff narration</li>
   <li><span class="con">&#10007;</span> <strong>No royalty system</strong> &mdash; byte tracking exists (record_royalty) but no payment mechanism; Transcopyright licensing (FR-24) provides the legal framework</li>
-  <li><span class="con">&#10007;</span> <strong>Stable release</strong> Not production-hardened</strong> &mdash; v0.9.x, still in active developmentmdash; v1.0.1, production-ready for self-hosted use</li>
-  <li><span class="con">&#10007;</span> <strong>Single-server focus</strong> &mdash; cluster federation (FR-3) exists but is optional; cross-server (FR-7) is the primary model</li>
+  <li><span class="con">&#10007;</span> <strong>Not production-hardened</strong> &mdash; v1.4.0, actively developed; suitable for self-hosted use</li>
   <li><span class="con">&#10007;</span> <strong>No mobile client</strong> &mdash; desktop browser only (though responsive design works on tablets)</li>
   <li><span class="con">&#10007;</span> <strong>Wasm incomplete</strong> &mdash; browser-side CRDT compilation is stubbed but not functional</li>
 </ul>
@@ -659,7 +659,7 @@ All trademarks belong to their respective owners.
   <td><strong>Test coverage</strong></td>
   <td class="con">Unknown / minimal</td>
   <td class="con">None</td>
-  <td class="pro">2,444 backend + 412 frontend tests</td>
+  <td class="pro">2,865 backend + 698 frontend tests</td>
 </tr>
 </table>
 
@@ -813,7 +813,7 @@ All trademarks belong to their respective owners.
 <div class="two-col">
 <div>
 <h4 class="accent-amber">What's missing</h4>
-<p>Gold's <strong>intercomparison</strong> (side-by-side visual document comparison) has no Xudanu equivalent yet. The <strong>royalty payment system</strong> is stubbed but not functional. <strong>Deep versioning</strong> (every revision as a parallel tree path) is replaced by snapshot-based revisions.</p>
+<p>The <strong>royalty payment system</strong> is stubbed but not functional (byte tracking exists, no payment mechanism). <strong>Deep versioning</strong> (every revision as a parallel tree path) is replaced by snapshot-based revisions. <strong>Intercomparison</strong> is implemented (side-by-side with bezier connections, shared passage detection, coverage metrics, and AI-powered diff narration). Cross-server content exchange, server discovery, federated search, and identity attestation were added in v1.4.0.</p>
 </div>
 <div>
 <h4 class="accent-blue">OpenXanadu's contribution</h4>
@@ -886,7 +886,7 @@ All trademarks belong to their respective owners.
 
 <div class="footer">
 <p>Xudanu is an independent, open-source project (Apache 2.0). Not affiliated with, endorsed by, or sponsored by Ted Nelson, Project Xanadu&trade;, the Xanadu Operating Company, Autodesk Inc., or the Udanax development team. All trademarks belong to their respective owners.</p>
-<p>Comparison based on Udanax-Gold source (1998, Xanadu X11 license), OpenXanadu demo (2014, xanadu.com), and Xudanu v1.0.1 (2026, Apache 2.0).</p>
+<p>Comparison based on Udanax-Gold source (1998, Xanadu X11 license), OpenXanadu demo (2014, xanadu.com), and Xudanu v1.4.0 (2026, Apache 2.0).</p>
 </div>
 
 </div>

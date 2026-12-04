@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import type { AttributionSpan, AttributionLogStatus, ProvenanceHop } from "../api/crdt_sync";
 
 function workIdFromUrl(): number | undefined {
@@ -15,7 +15,7 @@ function formatWorkId(id: number): string {
 // Reconstruct the ancestry DAG from hop destinations and return each
 // leaf→target path. Without dest_work_id (old server) it falls back to a
 // single flat path so a multi-source doc isn't misread as a linear chain.
-function buildChainPaths(chain: ProvenanceHop[]): ProvenanceHop[][] {
+export function buildChainPaths(chain: ProvenanceHop[]): ProvenanceHop[][] {
   if (!chain.length) return [];
   const haveDest = chain.every((h) => h.dest_work_id != null && h.dest_work_id !== 0);
   if (!haveDest) return [chain];
@@ -30,15 +30,24 @@ function buildChainPaths(chain: ProvenanceHop[]): ProvenanceHop[][] {
   const targetId = chain.find((h) => !sources.has(h.dest_work_id!))?.dest_work_id;
   if (targetId == null) return [chain];
   const paths: ProvenanceHop[][] = [];
-  const walk = (workId: number, acc: ProvenanceHop[]) => {
+  // Provenance CAN contain cycles — a self-transclusion (work
+  // quoting itself) or a mutual-quote pair is legitimate xanalogical
+  // data. The walker must terminate on them (the unguarded version
+  // overflowed the stack and took the whole page down).
+  const MAX_PATHS = 64;
+  const walk = (workId: number, acc: ProvenanceHop[], seen: Set<number>) => {
+    if (paths.length >= MAX_PATHS) return;
     const incoming = byDest.get(workId) ?? [];
     if (incoming.length === 0) {
       paths.push([...acc].reverse());
       return;
     }
-    for (const h of incoming) walk(h.source_work_id, [...acc, h]);
+    for (const h of incoming) {
+      if (seen.has(h.source_work_id)) continue;
+      walk(h.source_work_id, [...acc, h], new Set(seen).add(h.source_work_id));
+    }
   };
-  walk(targetId, []);
+  walk(targetId, [], new Set([targetId]));
   return paths.length ? paths : [chain];
 }
 
@@ -83,6 +92,7 @@ interface AuthorGroup {
   stripeColors: [string, string] | null;
   spans: AttributionSpan[];
   allValid: boolean;
+  anyAuthorMaintained: boolean;
   authorType: string | null;
   historicalAuthorId: number | null;
   sourceWorkId: number | null;
@@ -97,6 +107,10 @@ interface AttributionPanelProps {
 }
 
 export function AttributionPanel({ spans, logStatus, documentLength, visible, workId }: AttributionPanelProps) {
+  // "Chain is order": the timeline defaults to SEQUENCE (authorship
+  // time — the order entities actually moved), with the CHAIN view
+  // (document position — the compiled arrangement) one click away.
+  const [timelineSort, setTimelineSort] = useState<"sequence" | "chain">("sequence");
   const authors = useMemo(() => {
     const groups = new Map<string, AuthorGroup>();
 
@@ -126,6 +140,7 @@ export function AttributionPanel({ spans, logStatus, documentLength, visible, wo
           stripeColors,
           spans: [],
           allValid: true,
+          anyAuthorMaintained: false,
           authorType: span.author_type,
           historicalAuthorId: span.historical_author_id,
           sourceWorkId: span.source_work_id ?? null,
@@ -134,6 +149,7 @@ export function AttributionPanel({ spans, logStatus, documentLength, visible, wo
       const group = groups.get(key)!;
       group.spans.push(span);
       if (!span.signature_valid) group.allValid = false;
+      if (span.verification_state === "author_maintained") group.anyAuthorMaintained = true;
     }
 
     return Array.from(groups.values());
@@ -205,7 +221,7 @@ export function AttributionPanel({ spans, logStatus, documentLength, visible, wo
                   background: bg,
                   opacity: span.signature_valid ? 0.7 : 0.35,
                 }}
-                title={`${author?.displayName || "unknown"} [${span.start}..${span.end}]${span.signature_valid ? "" : " (unsigned)"}`}
+                title={`${author?.displayName || "unknown"} [${span.start}..${span.end}]${span.signature_valid ? (span.verification_state === "author_maintained" ? " (edited by author, re-verified)" : "") : " (unsigned)"}`}
               />
             );
           })}
@@ -261,7 +277,13 @@ export function AttributionPanel({ spans, logStatus, documentLength, visible, wo
               </span>
             )}
             <span className={`author-sig ${author.allValid ? "sig-valid" : "sig-invalid"}`}>
-              {author.authorType === "historical" ? "attested" : author.allValid ? "signed" : "unsigned"}
+              {author.authorType === "historical"
+                ? "attested"
+                : author.allValid
+                  ? "signed"
+                  : author.anyAuthorMaintained
+                    ? "edited · re-verified"
+                    : "unsigned"}
             </span>
             <span className="author-spans">{author.spans.length} span{author.spans.length !== 1 ? "s" : ""}</span>
             <span className="author-key" title={author.key}>{shortKey(author.spans[0].author_public_key)}</span>
@@ -274,9 +296,29 @@ export function AttributionPanel({ spans, logStatus, documentLength, visible, wo
 
       {spans.length > 0 && (
         <div className="attribution-timeline">
-          <h4>Timeline</h4>
+          <div className="attribution-timeline-head">
+            <h4>Timeline</h4>
+            <div className="timeline-sort-toggle">
+              <button
+                className={`timeline-sort-btn ${timelineSort === "sequence" ? "active" : ""}`}
+                onClick={() => setTimelineSort("sequence")}
+                title="Authorship order — the sequence the entities actually moved"
+              >
+                sequence
+              </button>
+              <button
+                className={`timeline-sort-btn ${timelineSort === "chain" ? "active" : ""}`}
+                onClick={() => setTimelineSort("chain")}
+                title="Document position order — the compiled chain arrangement"
+              >
+                chain
+              </button>
+            </div>
+          </div>
           <ul>
-            {[...spans].sort((a, b) => a.start - b.start).map((span, i) => {
+            {[...spans]
+              .sort((a, b) => (timelineSort === "sequence" ? a.timestamp - b.timestamp || a.start - b.start : a.start - b.start))
+              .map((span, i) => {
               const isHistorical = span.author_type === "historical";
               const key = isHistorical && span.historical_author_id != null
                 ? `ha:${span.historical_author_id}`
@@ -295,6 +337,7 @@ export function AttributionPanel({ spans, logStatus, documentLength, visible, wo
                   {span.source_work_id != null && (
                     <span className="timeline-via">via work:{span.source_work_id.toString(16).padStart(4, "0")}</span>
                   )}
+                  {span.signature_valid && span.verification_state === "author_maintained" && <span className="timeline-unsigned" style={{ color: "var(--amber, #d29922)" }}>(edited · re-verified)</span>}
                   {!span.signature_valid && <span className="timeline-unsigned">(unsigned)</span>}
                 </li>
               );

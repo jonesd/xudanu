@@ -647,7 +647,7 @@ body {
   position: relative;
   z-index: 1;
   padding: 16px 20px;
-  min-height: 300px;
+  min-height: calc(100vh - 200px);
   font-size: 15px;
   line-height: 1.7;
   outline: none;
@@ -655,8 +655,20 @@ body {
   word-wrap: break-word;
 }
 
+.editor-content::after {
+  content: "";
+  display: block;
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(to right, transparent, var(--border), transparent);
+  pointer-events: none;
+}
+
 .editor-content:empty::before {
-  content: "Start typing...";
+  content: "Start writing...";
   color: #aaa;
 }
 
@@ -884,7 +896,7 @@ body {
 
 .editor-content {
   padding: 16px 20px;
-  min-height: 300px;
+  min-height: calc(100vh - 200px);
   font-size: 15px;
   line-height: 1.7;
   outline: none;
@@ -893,7 +905,7 @@ body {
 }
 
 .editor-content:empty::before {
-  content: "Start typing...";
+  content: "Start writing...";
   color: #aaa;
 }
 
@@ -1271,6 +1283,11 @@ body {
 @keyframes typing-pulse {
   0%, 100% { opacity: 0.3; }
   50% { opacity: 1; }
+}
+
+@keyframes ws-dot-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.5; transform: scale(1.4); }
 }
 
 /* Welcome screen */
@@ -1821,6 +1838,37 @@ body {
 
 .attribution-timeline {
   margin-top: 8px;
+}
+
+.attribution-timeline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.timeline-sort-toggle {
+  display: flex;
+  gap: 0;
+  border: 1px solid #d0d4da;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.timeline-sort-btn {
+  font-size: 10px;
+  padding: 2px 8px;
+  border: none;
+  background: transparent;
+  color: #666;
+  cursor: pointer;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.timeline-sort-btn.active {
+  background: #4a5568;
+  color: #fff;
 }
 
 .attribution-timeline h4 {
@@ -2505,6 +2553,68 @@ body {
   background: #b2dfdb;
 }
 
+.transclusion-badge-picker-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.transclusion-badge-switch {
+  background: none;
+  border: 1px solid #80cbc4;
+  color: #00695c;
+  padding: 3px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.transclusion-badge-switch:hover {
+  background: #b2dfdb;
+}
+
+.transclusion-badge-picker {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  min-width: 240px;
+  max-height: 260px;
+  overflow-y: auto;
+  background: #fff;
+  border: 1px solid #b2dfdb;
+  border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.14);
+  padding: 6px;
+}
+
+.transclusion-badge-picker-title {
+  font-size: 11px;
+  color: #888;
+  padding: 4px 8px 6px;
+  border-bottom: 1px solid #eee;
+  margin-bottom: 4px;
+}
+
+.transclusion-badge-picker-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 6px 8px;
+  font-size: 13px;
+  color: #333;
+  cursor: pointer;
+  border-radius: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.transclusion-badge-picker-item:hover {
+  background: #e0f2f1;
+}
+
 .link-list-item {
   display: flex;
   align-items: center;
@@ -2783,7 +2893,54 @@ body {
   padding: 1px 0;
 }
 .compare-hl:hover {
-  filter: brightness(1.4);
+  /* Emphasize with a heavier inset underline — never brighten the
+     background: white text on a brightness-boosted green wash was
+     unreadable (user report). */
+  filter: none;
+  box-shadow: inset 0 -3px 0 rgba(139, 148, 158, 0.6);
+}
+.cmp-unique {
+  background: rgba(63, 185, 80, 0.18);
+  border-bottom: 1px solid rgba(63, 185, 80, 0.45);
+  border-radius: 2px;
+  color: #e6edf3;
+}
+.cmp-shared {
+  opacity: 0.55;
+  text-decoration: line-through;
+  text-decoration-color: rgba(248, 81, 73, 0.75);
+  text-decoration-thickness: 2px;
+  background: rgba(248, 81, 73, 0.07);
+  border-radius: 2px;
+}
+.cmp-ins {
+  background: rgba(63, 185, 80, 0.20);
+  border-bottom: 1px solid rgba(63, 185, 80, 0.5);
+  border-radius: 2px;
+}
+.cmp-del {
+  background: rgba(248, 81, 73, 0.16);
+  text-decoration: line-through;
+  text-decoration-thickness: 2px;
+  text-decoration-color: rgba(248, 81, 73, 0.8);
+  border-radius: 2px;
+}
+.cmp-eq {
+  color: #c9d1d9;
+}
+.cmp-ctx {
+  color: #8b949e;
+  background: rgba(139, 148, 158, 0.10);
+  border-radius: 4px;
+  font-size: 0.92em;
+  padding: 0 4px;
+}
+.cmp-gap {
+  display: inline-block;
+  min-width: 18px;
+  height: 1em;
+  vertical-align: middle;
+  border-left: 2px dotted #30363d;
 }
 .compare-unique-left {
   background: rgba(86, 180, 233, 0.12);
@@ -3295,6 +3452,56 @@ canvas._bridge {
   background: #fff;
   color: #333;
 }
+
+.settings-sub {
+  font-size: 11px;
+  color: #888;
+  margin-top: 2px;
+  max-width: 260px;
+  line-height: 1.4;
+}
+
+.settings-switch {
+  position: relative;
+  width: 44px;
+  height: 24px;
+  border-radius: 12px;
+  border: 1px solid #ccc;
+  background: #ccc;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.15s, border-color 0.15s;
+  flex-shrink: 0;
+}
+.settings-switch.on {
+  background: #238636;
+  border-color: #2ea043;
+}
+.settings-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.settings-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  transition: left 0.15s;
+}
+.settings-switch.on .settings-switch-knob {
+  left: 22px;
+}
+.settings-net-status {
+  margin-top: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+}
+.settings-net-status.on { color: #2ea043; }
+.settings-net-status.off { color: #888; }
 
 .modal-overlay {
   position: fixed;
@@ -4426,32 +4633,7 @@ canvas._bridge {
 }
 
 .inline-transclusion {
-  background: rgba(245, 158, 11, 0.12);
-  border-bottom: 1px dashed rgba(245, 158, 11, 0.5);
-  border-radius: 2px;
-  padding: 1px 0;
   cursor: pointer;
-  user-select: text;
-  -webkit-user-select: text;
-  position: relative;
-}
-
-.inline-transclusion::before {
-  content: "\2192";
-  font-size: 9px;
-  color: #b45309;
-  margin-right: 2px;
-  opacity: 0.6;
-  font-weight: 700;
-}
-
-.inline-transclusion:hover {
-  background: rgba(245, 158, 11, 0.2);
-  border-bottom-color: rgba(245, 158, 11, 0.8);
-}
-
-.inline-transclusion:hover::before {
-  opacity: 1;
 }
 
 .sidebar-search-global {
@@ -4495,11 +4677,15 @@ canvas._bridge {
   text-align: center;
 }
 .welcome-title {
-  font-family: 'Source Serif 4', Georgia, serif;
-  font-size: 28px;
+  font-family: 'Orbitron', 'Inter', sans-serif;
+  font-size: 34px;
   font-weight: 700;
-  color: var(--doc-text);
+  letter-spacing: 2px;
+  color: var(--text);
   margin-bottom: 8px;
+}
+.welcome-title-nu {
+  color: #e11d48;
 }
 .welcome-subtitle {
   font-size: 15px;
@@ -4550,6 +4736,68 @@ canvas._bridge {
   margin-top: 32px;
   max-width: 720px;
 }
+
+/* FR-77: gallery showcase — the marquee demo entries, gallery-orange
+   accent, first thing under the subtitle on seeded servers. */
+.welcome-showcase {
+  margin-top: 28px;
+  max-width: 720px;
+  width: 100%;
+  border: 1px solid rgba(240, 136, 62, 0.4);
+  border-radius: 10px;
+  padding: 16px 18px;
+  background: rgba(240, 136, 62, 0.06);
+  text-align: left;
+}
+.welcome-showcase-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.welcome-showcase-icon { color: #f0883e; font-size: 16px; }
+.welcome-showcase-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--text);
+}
+.welcome-showcase-ro {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: #f0883e;
+  border: 1px solid rgba(240, 136, 62, 0.4);
+  border-radius: 8px;
+  padding: 2px 8px;
+}
+.welcome-showcase-desc {
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--text-dim);
+  line-height: 1.5;
+}
+.welcome-showcase-entries {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.welcome-showcase-entry {
+  border: 1px solid rgba(240, 136, 62, 0.45);
+  border-radius: 7px;
+  background: transparent;
+  color: #f0883e;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 7px 14px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+.welcome-showcase-entry:hover {
+  background: rgba(240, 136, 62, 0.12);
+  border-color: #f0883e;
+}
 .welcome-feature-card {
   background: var(--bg-elevated);
   border: 1px solid var(--border);
@@ -4591,6 +4839,8 @@ canvas._bridge {
   width: 90%;
   padding: 24px;
   gap: 0;
+  max-height: 80vh;
+  overflow-y: auto;
 }
 .identity-modal .identity-panel {
   display: flex;
@@ -4833,6 +5083,15 @@ canvas._bridge {
   gap: 8px;
 }
 
+.link-target-section {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #8b949e;
+  margin: 10px 0 4px;
+}
+.link-target-section:first-child { margin-top: 0; }
 .link-target-option {
   display: flex;
   align-items: center;
@@ -5277,6 +5536,68 @@ canvas._bridge {
 ._bridge { background: transparent; }
 .compound-placed-meta { font-size: 10px; color: #6a6a76; margin-left: 4px; }
 
+/* Notes section in the related footer (annotation surfacing) */
+.related-notes {
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+.related-notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 0;
+}
+.related-note-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 8px;
+  border-left: 3px solid rgba(255, 196, 0, 0.6);
+  background: rgba(255, 196, 0, 0.06);
+  cursor: pointer;
+  font-size: 0.85em;
+}
+.related-note-row:hover {
+  background: rgba(255, 196, 0, 0.12);
+}
+.related-note-kind {
+  flex-shrink: 0;
+  font-size: 0.85em;
+  opacity: 0.7;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+.related-note-text {
+  flex: 1;
+  word-break: break-word;
+  /* Collapsed note rows show one line; the expanded row (click)
+   * unfolds the full paragraph. */
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.related-note-row.expanded .related-note-text {
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+.related-note-meta {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0.5;
+  font-size: 0.9em;
+}
+.related-note-del {
+  background: none;
+  border: none;
+  color: var(--red, #f85149);
+  cursor: pointer;
+  padding: 0 4px;
+  font-size: 1em;
+}
+
 .related-footer-panel {
   flex-shrink: 0;
   border-top: 1px solid var(--border);
@@ -5324,13 +5645,23 @@ canvas._bridge {
 }
 
 .related-footer-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  /* Single-row swipe strip: cards never stack vertically, so the
+   * footer keeps a fixed height however many related pages exist.
+   * overflow-x gives native trackpad/touch swipe; snap keeps cards
+   * aligned after a flick. */
+  display: flex;
+  flex-wrap: nowrap;
   gap: 8px;
   padding-bottom: 12px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
 }
 
 .related-card {
+  flex: 0 0 220px;
+  scroll-snap-align: start;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -5523,3 +5854,42 @@ canvas._bridge {
   box-shadow: none;
 }
 
+
+/* Trail start button (play affordance on trail cards) */
+.trail-start-btn {
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(88, 166, 255, 0.15);
+  color: #58a6ff;
+  border: 1px solid rgba(88, 166, 255, 0.4);
+  border-radius: 4px;
+  padding: 1px 8px;
+  cursor: pointer;
+  margin-left: 6px;
+  white-space: nowrap;
+}
+.trail-start-btn:hover {
+  background: rgba(88, 166, 255, 0.3);
+}
+
+/* Compound Builder outline panel */
+.cb-panel-sub {
+  font-size: 10px;
+  color: var(--text-muted, #8b949e);
+  padding: 0 10px 6px;
+  border-bottom: 1px solid var(--border, #30363d);
+}
+.cb-structure-item.original .cb-structure-num { color: var(--text-muted, #8b949e); }
+.cb-structure-item.original .cb-structure-preview { color: var(--text-muted, #8b949e); }
+
+/* Phone: the welcome showcase overflows the centered flex column and
+   the content below the fold is unreachable. Scroll from the top
+   instead of center-clipping. */
+@media (max-width: 767px) {
+  .welcome-screen {
+    justify-content: flex-start;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 24px 16px 48px;
+  }
+}

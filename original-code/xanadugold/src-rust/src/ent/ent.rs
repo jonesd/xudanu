@@ -1,3 +1,5 @@
+// Derived from Udanax Gold (Xanadu 92.1), released 1999 under the MIT/X11
+// license — see NOTICE and THIRD_PARTY_LICENSES/udanax_gold.txt.
 use crate::ent::dagwood::DagWood;
 use crate::ent::trace::TracePosition;
 
@@ -33,6 +35,11 @@ impl Ent {
 
     // [Adapted from Original] Ent::newTrace()
     // Source: entx.cxx lines 88-92
+    /// FR-52 A-1 P2: successor on an existing branch (club works).
+    pub fn new_position_after(&mut self, after: TracePosition) -> TracePosition {
+        self.fulltrace.new_position_after(after)
+    }
+
     pub fn new_trace(&mut self) -> TracePosition {
         self.fulltrace.new_position()
     }
@@ -43,6 +50,20 @@ impl Ent {
     // [Original] "When we are making an orgl out of a table, we break the
     // table up into pieces which should be no larger than this, so that they
     // each fit into a snarf."
+    /// FR-52 A-1 P1: snapshot the fulltrace for persistence.
+    #[cfg(feature = "serde")]
+    pub fn snapshot(&self) -> crate::ent::dagwood::SnapshotDagWood {
+        self.fulltrace.snapshot()
+    }
+
+    /// FR-52 A-1 P1: rebuild from snapshot facts.
+    #[cfg(feature = "serde")]
+    pub fn restore(snap: crate::ent::dagwood::SnapshotDagWood) -> Self {
+        Ent {
+            fulltrace: crate::ent::dagwood::DagWood::restore(snap),
+        }
+    }
+
     pub const fn table_segment_max_size() -> u32 {
         16384
     }

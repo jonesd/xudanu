@@ -13,8 +13,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
-authors = ["Jonesd"]
+license = "Apache-2.0"
+authors = ["David Jones <david@dgjones.info>"]
 
 [workspace.dependencies]
 xudanu-types = { path = "crates/types" }
@@ -22,7 +22,7 @@ xudanu-core = { path = "crates/core" }
 xudanu-signing = { path = "crates/signing" }
 xudanu-provenance = { path = "crates/provenance" }
 xudanu-sync = { path = "crates/sync" }
-ed25519-dalek = { version = "2", features = ["serde"] }
+ed25519-dalek = { version = "3", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 sha2 = "0.10"

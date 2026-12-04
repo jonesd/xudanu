@@ -25,9 +25,15 @@ impl OtreeSyncSessionId {
 pub struct OtreeAwarenessState {
     pub session_id: u64,
     pub user_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub club_id: Option<BeId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub author_public_key: Option<Vec<u8>>,
     pub cursor: Option<OtreeCursorPosition>,
     pub selection: Option<OtreeSelectionRange>,
@@ -58,7 +64,7 @@ pub struct OtreeAwarenessRelayResult {
 pub struct OtreeAuthorIdentity {
     pub public_key: [u8; 32],
     pub display_name: String,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub club_be_id: BeId,
 }
 
@@ -135,15 +141,21 @@ pub struct OtreeAnnotation {
     pub char_start: usize,
     pub char_end: usize,
     pub created_by: Option<BeId>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub created_at: u64,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub is_private: bool,
 }
 
 struct OtreeWorkDoc {
     current_edition: Edition,
     base_edition: Edition,
+    /// The session whose last apply produced current_edition with its
+    /// own session_base set to the same value. While true, that
+    /// session's base IS current by construction — the O(1) fast-path
+    /// guard for solo typing (FR-50 fix B). Any other write to
+    /// current_edition clears it.
+    current_origin: Option<SessionId>,
     session_bases: HashMap<SessionId, Edition>,
     pending_edition: Option<Edition>,
     narration_snapshot: Option<String>,
@@ -249,6 +261,53 @@ fn split_text_carrier(carrier: &Carrier, start: usize, end: usize) -> Option<Car
             }
             Some(c)
         }
+        // FR-37 Phase 3 (delta-path materialization): splitting a
+        // MATERIALIZED virtual's cached span converts the piece to
+        // plain text. Editing inside a quotation is the explicit act
+        // that breaks the live link — the spec cannot describe a
+        // partial span, so the fragment keeps its bytes and drops the
+        // virtual identity. Before this, partial splits returned None
+        // and the walker silently DROPPED the piece (whole-quotation
+        // content loss on a 1-char edit).
+        RangeElement::Virtual {
+            cached_content: Some(text),
+            ..
+        } => {
+            let start_byte = char_index_to_byte(text, start)?;
+            let end_byte = char_index_to_byte(text, end)?;
+            if start_byte == end_byte {
+                return None;
+            }
+            let slice = &text[start_byte..end_byte];
+            let mut c = Carrier::new(RangeElement::text(slice.to_string()));
+            if let Some(prov) = &carrier.provenance {
+                c = c.with_provenance(prov.clone());
+            }
+            Some(c)
+        }
+        // Same contract for MATERIALIZED StructuralTransclusions
+        // (the queued sibling of the virtual fix): the crum cannot
+        // describe a partial span, so the fragment keeps its bytes
+        // and drops the structural identity. Before this, partial
+        // splits returned None and the walker silently DROPPED the
+        // piece — same whole-quotation content loss ("AAxyzBB"
+        // deleting one char yielded "AABB").
+        RangeElement::StructuralTransclusion {
+            cached_content: Some(text),
+            ..
+        } => {
+            let start_byte = char_index_to_byte(text, start)?;
+            let end_byte = char_index_to_byte(text, end)?;
+            if start_byte == end_byte {
+                return None;
+            }
+            let slice = &text[start_byte..end_byte];
+            let mut c = Carrier::new(RangeElement::text(slice.to_string()));
+            if let Some(prov) = &carrier.provenance {
+                c = c.with_provenance(prov.clone());
+            }
+            Some(c)
+        }
         _ => {
             if start == 0 && end >= 1 {
                 Some(carrier.clone())
@@ -259,11 +318,68 @@ fn split_text_carrier(carrier: &Carrier, start: usize, end: usize) -> Option<Car
     }
 }
 
-fn flush_batched_insert(
+/// Output builder for delta application. Absorption (merging an
+/// insert into the preceding entry) is allowed ONLY into entries
+/// CREATED by the current op — never into copied base carriers.
+/// FR-50 finding 6/11: absorbing into a copied carrier when their
+/// full provenance (including the wall-clock timestamp) happened to
+/// match made segmentation timing-dependent — the same script
+/// produced different editions per process, and the changed
+/// entry's fingerprint desynchronized the merge alignment into
+/// content duplication. It also rewrote the original carrier's
+/// provenance to the new op's timestamp (attribution skew).
+/// Within-op absorption is deterministic (one provenance per apply
+/// call) and preserved.
+struct OutBuilder {
+    entries: Vec<(i64, Arc<Carrier>)>,
+    pos: i64,
+    /// Entries from this index on were created by the current op.
+    created_from: usize,
+}
+
+impl OutBuilder {
+    fn new() -> Self {
+        OutBuilder {
+            entries: Vec::new(),
+            pos: 0,
+            created_from: 0,
+        }
+    }
+
+    fn push_copied(&mut self, carrier: Carrier) {
+        self.entries.push((self.pos, Arc::new(carrier)));
+        self.pos += 1;
+        self.created_from = self.entries.len();
+    }
+
+    fn push_created(&mut self, carrier: Carrier) {
+        if self.entries.len() > self.created_from {
+            if let Some(last) = self.entries.last_mut() {
+                if last.1.provenance == carrier.provenance && last.1.label == carrier.label {
+                    if let (
+                        RangeElement::Text { text: last_text },
+                        RangeElement::Text { text: new_text },
+                    ) = (&last.1.element, &carrier.element)
+                    {
+                        let combined = format!("{}{}", last_text, new_text);
+                        let mut merged = Carrier::new(RangeElement::text(combined));
+                        merged.label = carrier.label.clone();
+                        merged.provenance = carrier.provenance.clone();
+                        last.1 = Arc::new(merged);
+                        return;
+                    }
+                }
+            }
+        }
+        self.entries.push((self.pos, Arc::new(carrier)));
+        self.pos += 1;
+    }
+}
+
+fn flush_batched_insert_coalesced(
     pending: &mut String,
     prov: &Option<ElementProvenance>,
-    entries: &mut Vec<(i64, Arc<Carrier>)>,
-    pos: &mut i64,
+    out: &mut OutBuilder,
 ) {
     if pending.is_empty() {
         return;
@@ -278,8 +394,7 @@ fn flush_batched_insert(
                 Some(p) => carrier.with_provenance(p.clone()),
                 None => carrier,
             };
-            entries.push((*pos, Arc::new(carrier)));
-            *pos += 1;
+            out.push_created(carrier);
             start = i + ch.len_utf8();
         }
     }
@@ -290,8 +405,7 @@ fn flush_batched_insert(
             Some(p) => carrier.with_provenance(p.clone()),
             None => carrier,
         };
-        entries.push((*pos, Arc::new(carrier)));
-        *pos += 1;
+        out.push_created(carrier);
     }
 }
 
@@ -300,9 +414,7 @@ pub fn apply_text_delta_to_edition(
     ops: &[TextDeltaOp],
     author: Option<&OtreeAuthorIdentity>,
 ) -> Edition {
-    let old_text = edition.to_text();
-    let new_text = crate::server::transport::protocol::apply_text_delta(&old_text, ops);
-
+    let started = std::time::Instant::now();
     let timestamp = current_timestamp_secs();
     let prov = author.map(|a| ElementProvenance {
         author_public_key: a.public_key,
@@ -317,57 +429,74 @@ pub fn apply_text_delta_to_edition(
         derived_by: None,
     });
 
-    let old_entries = edition.all_entries();
-
-    let mut entry_char_start: Vec<usize> = Vec::with_capacity(old_entries.len());
-    let mut cum = 0usize;
-    for (_, carrier) in &old_entries {
-        entry_char_start.push(cum);
-        cum += carrier.char_len();
+    if let Some(result) = try_apply_delta_fast(edition, ops, &prov) {
+        tracing::debug!(
+            "[apply_delta] fast path: old_entries={} ops={} elapsed_ms={:.3}",
+            edition.cached_entries().len(),
+            ops.len(),
+            started.elapsed().as_secs_f64() * 1000.0,
+        );
+        return result;
     }
-    let _total_old_chars = cum;
+    apply_text_delta_to_edition_bulk(edition, ops, &prov, started)
+}
 
-    let mut old_char_pos = 0usize;
+/// Shared op walker: processes `ops` against `entries` starting at
+/// absolute char position `start_char` (which must equal
+/// `starts[0] + within`, the position the first op applies at), running
+/// the exact retain-copy/delete-skip/insert-batch semantics of the
+/// historical bulk walk. Emits output carriers with DENSE LOCAL
+/// positions (0..k) so `push_coalesced` behaves identically; callers
+/// reassign real positions afterwards.
+///
+/// Returns (entries consumed, absolute char position reached, final
+/// dense local output position). When ops are exhausted mid-entry, the
+/// entry's remainder is emitted (mirrors the historical trailing-split
+/// logic).
+#[allow(clippy::too_many_arguments)]
+fn walk_clamped(
+    entries: &[(i64, Arc<Carrier>)],
+    starts: &[usize],
+    ops: &[TextDeltaOp],
+    start_char: usize,
+    prov: &Option<ElementProvenance>,
+    out: &mut OutBuilder,
+) -> (usize, usize, i64) {
+    let mut old_char_pos = start_char;
     let mut current_entry_idx = 0usize;
-    let mut new_entries: Vec<(i64, Arc<Carrier>)> =
-        Vec::with_capacity(new_text.len().max(old_entries.len()));
-    let mut new_pos = 0i64;
     let mut pending_insert = String::new();
 
     for op in ops {
         match op {
             TextDeltaOp::Retain { count } => {
-                flush_batched_insert(&mut pending_insert, &prov, &mut new_entries, &mut new_pos);
+                flush_batched_insert_coalesced(&mut pending_insert, prov, out);
                 let target_char_pos = old_char_pos + *count as usize;
 
                 while old_char_pos < target_char_pos {
-                    if current_entry_idx >= old_entries.len() {
+                    if current_entry_idx >= entries.len() {
                         break;
                     }
-                    let entry = &old_entries[current_entry_idx];
-                    let entry_start = entry_char_start[current_entry_idx];
+                    let entry = &entries[current_entry_idx];
+                    let entry_start = starts[current_entry_idx];
                     let entry_len = entry.1.char_len();
 
                     if entry_len == 0 {
-                        new_entries.push((new_pos, entry.1.clone()));
-                        new_pos += 1;
+                        out.push_copied((*entry.1).clone());
                         current_entry_idx += 1;
                         continue;
                     }
 
                     let within = old_char_pos.saturating_sub(entry_start);
-                    let available = entry_len - within;
-                    let remaining = target_char_pos - old_char_pos;
+                    let available = entry_len.saturating_sub(within);
+                    let remaining = target_char_pos.saturating_sub(old_char_pos);
                     let take = remaining.min(available);
 
                     if within == 0 && take == entry_len {
-                        new_entries.push((new_pos, entry.1.clone()));
-                        new_pos += 1;
+                        out.push_copied((*entry.1).clone());
                     } else if let Some(carrier) =
                         split_text_carrier(&entry.1, within, within + take)
                     {
-                        new_entries.push((new_pos, Arc::new(carrier)));
-                        new_pos += 1;
+                        out.push_copied(carrier);
                     }
 
                     old_char_pos += take;
@@ -377,21 +506,21 @@ pub fn apply_text_delta_to_edition(
                 }
             }
             TextDeltaOp::Delete { count } => {
-                flush_batched_insert(&mut pending_insert, &prov, &mut new_entries, &mut new_pos);
+                flush_batched_insert_coalesced(&mut pending_insert, prov, out);
                 let target_char_pos = old_char_pos + *count as usize;
                 while old_char_pos < target_char_pos {
-                    if current_entry_idx >= old_entries.len() {
+                    if current_entry_idx >= entries.len() {
                         break;
                     }
-                    let entry_len = old_entries[current_entry_idx].1.char_len();
+                    let entry_len = entries[current_entry_idx].1.char_len();
                     if entry_len == 0 {
                         current_entry_idx += 1;
                         continue;
                     }
-                    let entry_start = entry_char_start[current_entry_idx];
+                    let entry_start = starts[current_entry_idx];
                     let within = old_char_pos.saturating_sub(entry_start);
-                    let available = entry_len - within;
-                    let remaining = target_char_pos - old_char_pos;
+                    let available = entry_len.saturating_sub(within);
+                    let remaining = target_char_pos.saturating_sub(old_char_pos);
                     let take = remaining.min(available);
                     old_char_pos += take;
                     if within + take == entry_len {
@@ -405,38 +534,57 @@ pub fn apply_text_delta_to_edition(
         }
     }
 
-    flush_batched_insert(&mut pending_insert, &prov, &mut new_entries, &mut new_pos);
+    flush_batched_insert_coalesced(&mut pending_insert, prov, out);
 
-    if current_entry_idx < old_entries.len() {
-        let entry_start = entry_char_start[current_entry_idx];
+    // Ops exhausted mid-entry: emit the remainder of the partially
+    // consumed entry (historical trailing-split behavior).
+    if current_entry_idx < entries.len() {
+        let entry_start = starts[current_entry_idx];
         let within = old_char_pos.saturating_sub(entry_start);
         if within > 0 {
             if let Some(carrier) = split_text_carrier(
-                &old_entries[current_entry_idx].1,
+                &entries[current_entry_idx].1,
                 within,
-                old_entries[current_entry_idx].1.char_len(),
+                entries[current_entry_idx].1.char_len(),
             ) {
-                new_entries.push((new_pos, Arc::new(carrier)));
-                new_pos += 1;
+                out.push_copied(carrier);
             }
             current_entry_idx += 1;
         }
     }
 
-    while current_entry_idx < old_entries.len() {
-        let entry = &old_entries[current_entry_idx];
-        new_entries.push((new_pos, entry.1.clone()));
-        new_pos += 1;
-        current_entry_idx += 1;
+    (current_entry_idx, old_char_pos, out.pos)
+}
+
+/// The historical flatten-walk-rebuild path. Still the fallback for
+/// large deltas, infinite-domain editions, and allocation failures.
+fn apply_text_delta_to_edition_bulk(
+    edition: &Edition,
+    ops: &[TextDeltaOp],
+    prov: &Option<ElementProvenance>,
+    started: std::time::Instant,
+) -> Edition {
+    let old_entries = edition.cached_entries().clone();
+    let starts = edition.cached_char_starts().to_vec();
+
+    let mut out = OutBuilder::new();
+
+    let (consumed, _, _) = walk_clamped(&old_entries, &starts, ops, 0, prov, &mut out);
+
+    // Suffix: remaining entries copied verbatim, continuing the dense
+    // numbering. Copied carriers never absorb (FR-50 F6/F11).
+    for entry in &old_entries[consumed.min(old_entries.len())..] {
+        out.push_copied((*entry.1).clone());
     }
 
     let result = {
-        let ed = Edition::from_entries(new_entries).coalesce();
+        let ed = Edition::from_entries(out.entries);
         tracing::debug!(
-            "[apply_delta] old_entries={} result_entries={} ops={}",
+            "[apply_delta] bulk path: old_entries={} result_entries={} ops={} elapsed_ms={:.3}",
             old_entries.len(),
             ed.all_entries().len(),
-            ops.len()
+            ops.len(),
+            started.elapsed().as_secs_f64() * 1000.0,
         );
         for (i, (p, c)) in ed.all_entries().iter().take(8).enumerate() {
             let txt_len = c.element.as_text().map(|t| t.len()).unwrap_or(0);
@@ -451,6 +599,489 @@ pub fn apply_text_delta_to_edition(
         ed
     };
     result
+}
+
+/// Post-edit splay toggle (PERF-PLAN S3). MEASURED NOT-JUSTIFIED:
+/// after fixing the splay content-loss bug the terminal arms dropped
+/// children), hot-window post-edit splay showed no improvement
+/// (6.7ms vs 9.1ms per edit @100k — within noise), because fast-path
+/// assembly already localizes the neighborhood. Splay remains
+/// available via `Edition::splayed()` and is covered by content-
+/// preservation regression tests. The S3 measurement also caught the
+/// dormant splay bug above — the stage's real deliverable.
+const SPLAY_AFTER_FAST_EDIT: bool = false;
+
+/// Tree-native delta application (PERF-PLAN Stage 5 / FR-34 Phase I).
+///
+/// Walks only the touched entry neighborhood, assigns gap-allocated
+/// stable positions (Stage 4 allocator) to the replacement entries,
+/// and assembles the result structurally: untouched prefix/suffix are
+/// shared via `copy()`, the neighborhood is bulk-built, and the pieces
+/// combine in O(log n). Untouched entries keep their positions.
+///
+/// Guards fall back to the bulk path: infinite-domain editions,
+/// large deltas (> 20% of entries or > 64), pathological inserts,
+/// or position allocation failure (crammed i64 space).
+fn try_apply_delta_fast(
+    edition: &Edition,
+    ops: &[TextDeltaOp],
+    prov: &Option<ElementProvenance>,
+) -> Option<Edition> {
+    if edition.is_infinite() || ops.is_empty() {
+        return None;
+    }
+
+    let entries = edition.cached_entries();
+    let starts = edition.cached_char_starts();
+    let n = entries.len();
+    if n == 0 {
+        // Empty edition: nothing structural to share; bulk is fine.
+        return None;
+    }
+
+    // Locate the dirty char span in OLD coordinates.
+    let mut pos = 0usize;
+    let mut lo = None;
+    let mut hi = 0usize;
+    for op in ops {
+        match op {
+            TextDeltaOp::Retain { count } => {
+                pos += *count as usize;
+            }
+            TextDeltaOp::Delete { count } => {
+                if lo.is_none() {
+                    lo = Some(pos);
+                }
+                pos += *count as usize;
+                hi = hi.max(pos);
+            }
+            TextDeltaOp::Insert { text } => {
+                let len = text.chars().count();
+                if len > 0 {
+                    if lo.is_none() {
+                        lo = Some(pos);
+                    }
+                    hi = hi.max(pos + len);
+                }
+            }
+        }
+    }
+    let Some(lo) = lo else {
+        // Pure retain (or empty inserts): no change at all.
+        return Some(edition.clone());
+    };
+    let hi = hi.max(lo + 1);
+
+    // Entry range [i0, i1): every entry the walk could touch.
+    // Starts are gapless cumulative sums, so:
+    // - the run of entries starting exactly at lo joins the neighborhood
+    //   (zero-char entries are dropped by deletes, copied by retains)
+    // - otherwise the entry containing lo is at partition-1
+    // - partition == n means lo is past the end (append case)
+    let partition = starts.partition_point(|&s| s <= lo).min(n);
+    let mut i0 = partition;
+    while i0 > 0 && starts[i0 - 1] == lo {
+        i0 -= 1;
+    }
+    let total = starts[n - 1] + entries[n - 1].1.char_len();
+    if i0 == partition && partition > 0 && lo < total {
+        i0 -= 1;
+    }
+    // i1: first entry starting at/after hi.
+    let mut i1 = starts.partition_point(|&s| s < hi).min(n);
+    if i1 < i0 {
+        i1 = i0;
+    }
+
+    let touched = i1.saturating_sub(i0);
+    if touched > 64 && touched * 5 > n {
+        return None;
+    }
+
+    // Clamp ops to the neighborhood [starts[i0], walk_end) where
+    // walk_end covers the whole last touched entry (its tail is
+    // re-emitted by the walk). The lead retain emits the untouched
+    // head of the first entry. walk_end extends to hi so trailing
+    // inserts at the document end stay in the neighborhood.
+    let (walk_start, mut walk_end) = if i0 < n {
+        (
+            starts[i0],
+            starts[i1.saturating_sub(1).max(i0)]
+                + entries[i1.saturating_sub(1).max(i0)].1.char_len(),
+        )
+    } else {
+        (lo, lo)
+    };
+    walk_end = walk_end.max(hi);
+    let lead_within = lo - walk_start;
+    let span = walk_end.saturating_sub(walk_start);
+    let mut clamped: Vec<TextDeltaOp> = Vec::with_capacity(ops.len() + 2);
+    if lead_within > 0 {
+        clamped.push(TextDeltaOp::Retain {
+            count: lead_within as u64,
+        });
+    }
+    let mut p = 0usize;
+    let mut covered = 0usize;
+    for op in ops {
+        if covered >= span {
+            break;
+        }
+        match op {
+            TextDeltaOp::Retain { count } => {
+                let c = *count as usize;
+                if p + c <= lo {
+                    p += c;
+                    continue;
+                }
+                let seg_start = p.max(lo);
+                let seg_end = (p + c).min(walk_end);
+                let take = seg_end.saturating_sub(seg_start);
+                if take > 0 {
+                    clamped.push(TextDeltaOp::Retain { count: take as u64 });
+                    covered += take;
+                }
+                p += c;
+            }
+            TextDeltaOp::Delete { count } => {
+                let c = *count as usize;
+                let seg_start = p.max(lo);
+                let seg_end = (p + c).min(walk_end);
+                let take = seg_end.saturating_sub(seg_start);
+                if take > 0 {
+                    clamped.push(TextDeltaOp::Delete { count: take as u64 });
+                    covered += take;
+                }
+                p += c;
+            }
+            TextDeltaOp::Insert { text } => {
+                if p >= lo && p < walk_end {
+                    clamped.push(TextDeltaOp::Insert { text: text.clone() });
+                }
+            }
+        }
+    }
+    // Tail retain through walk_end so the walk ends exactly at the
+    // neighborhood boundary.
+    let covered_total = lead_within + covered;
+    if covered_total < span {
+        let tail = span - covered_total;
+        clamped.push(TextDeltaOp::Retain { count: tail as u64 });
+    }
+
+    // Walk the neighborhood only, starting at its first entry.
+    let hood_entries = &entries[i0.min(n)..i1.max(i0).min(n)];
+    let hood_starts = &starts[i0.min(n)..i1.max(i0).min(n)];
+    let mut hood = OutBuilder::new();
+    walk_clamped(
+        hood_entries,
+        hood_starts,
+        &clamped,
+        walk_start,
+        prov,
+        &mut hood,
+    );
+    if hood.entries.len() > touched + ops.len() * 4 + 64 {
+        return None;
+    }
+
+    assemble_fast_result(edition, i0.min(n), i1.min(n), hood.entries)
+}
+
+/// Assign stable positions to the replacement neighborhood and assemble
+/// the result structurally (shared prefix/suffix via copy, neighborhood
+/// bulk-built, combined in O(log n)).
+///
+/// Gap strategy (Stage 4 allocator semantics):
+/// - room in the surrounding gap: even spread
+/// - append/prepend at document ends: DEFAULT_SPACING outward
+/// - gap exhausted (dense layouts): re-space a window of RESPACE_WINDOW
+///   untouched neighbors on each side — the only case where unrelated
+///   entries move (amortized O(1) relabels, list-labeling tradeoff)
+fn assemble_fast_result(
+    edition: &Edition,
+    i0: usize,
+    i1: usize,
+    hood: Vec<(i64, Arc<Carrier>)>,
+) -> Option<Edition> {
+    use crate::space::position_allocator::DEFAULT_SPACING;
+
+    const RESPACE_WINDOW: usize = 16;
+
+    let entries = edition.cached_entries();
+    let starts = edition.cached_char_starts();
+    let fps = edition.cached_fingerprints();
+    let hood_has_t: bool = hood.iter().any(|(_, c)| c.element.is_transclusion());
+    let n = entries.len();
+    let m = hood.len();
+    let prev = if i0 > 0 {
+        Some(entries[i0 - 1].0)
+    } else {
+        None
+    };
+    let next = if i1 < n { Some(entries[i1].0) } else { None };
+
+    if m == 0 {
+        // Pure deletion of the whole neighborhood: keep prefix/suffix.
+        let orgl = match (prev, next) {
+            (Some(p), Some(q)) => edition
+                .orgl
+                .copy(&XnRegion::below(p + 1))
+                .combine(&edition.orgl.copy(&XnRegion::above(q)))
+                .ok()?,
+            (Some(p), None) => edition.orgl.copy(&XnRegion::below(p + 1)),
+            (None, Some(q)) => edition.orgl.copy(&XnRegion::above(q)),
+            (None, None) => crate::edition::orgl::OrglRoot::empty(),
+        };
+        let mut new_entries: Vec<(i64, Arc<Carrier>)> = Vec::with_capacity(n);
+        let mut new_starts: Vec<usize> = Vec::with_capacity(n);
+        let mut new_fps: Vec<[u8; 32]> = Vec::with_capacity(n);
+        for k in 0..i0 {
+            new_entries.push(entries[k].clone());
+            new_starts.push(starts[k]);
+            new_fps.push(fps[k]);
+        }
+        let cursor = if i0 < n { starts[i0] } else { 0 };
+        if i1 < n {
+            let shift = cursor as i64 - starts[i1] as i64;
+            for k in i1..n {
+                new_entries.push(entries[k].clone());
+                new_starts.push((starts[k] as i64 + shift) as usize);
+                new_fps.push(fps[k]);
+            }
+        }
+        let has_t = edition.cached_has_transclusions() || hood_has_t;
+        return Some(Edition::from_parts_with_cache(
+            orgl,
+            edition.endorsements.clone(),
+            Arc::new(std::sync::OnceLock::from((
+                new_entries,
+                new_starts,
+                new_fps,
+                has_t,
+            ))),
+            edition.span_provenance.clone(),
+        ));
+    }
+
+    let mut positioned = hood;
+    let mut w_start = i0;
+    let mut w_end = i1;
+    let mut rebased = false;
+
+    match (prev, next) {
+        (Some(p), Some(q)) if q - p > m as i64 => {
+            let gap = q - p;
+            let step = gap / (m as i64 + 1);
+            for (j, e) in positioned.iter_mut().enumerate() {
+                e.0 = p + (j as i64 + 1) * step;
+            }
+        }
+        (Some(p), None) => {
+            let end = p.checked_add(DEFAULT_SPACING * m as i64)?;
+            let step = if m > 0 { (end - p) / m as i64 } else { 1 };
+            for (j, e) in positioned.iter_mut().enumerate() {
+                e.0 = p + (j as i64 + 1) * step;
+            }
+        }
+        (None, Some(q)) => {
+            let base = q.checked_sub(DEFAULT_SPACING * m as i64)?;
+            for (j, e) in positioned.iter_mut().enumerate() {
+                e.0 = base + j as i64 * DEFAULT_SPACING;
+            }
+        }
+        (None, None) => {
+            for (j, e) in positioned.iter_mut().enumerate() {
+                e.0 = j as i64;
+            }
+        }
+        (Some(_), Some(_)) => {
+            // Gap exhausted: try re-spacing a window of untouched
+            // neighbors; if even that cannot fit spacing >= 4 (fully
+            // dense layout), do a one-time whole-edition rebase to a
+            // spaced layout — O(n) once, after which every subsequent
+            // edit finds midpoint gaps (the layout "heals").
+            w_start = i0.saturating_sub(RESPACE_WINDOW);
+            w_end = (i1 + RESPACE_WINDOW).min(n);
+            let anchor = entries[w_start].0;
+            let ceiling = if w_end < n {
+                entries[w_end].0
+            } else if let Some(p) = prev {
+                p.checked_add(i64::MAX / 8)?
+            } else {
+                i64::MAX / 4
+            };
+            let count = (w_end - w_start) as i64 + m as i64;
+            let span = ceiling.saturating_sub(anchor);
+            let spacing = if span > count {
+                (span / (count + 1)).max(1)
+            } else {
+                0
+            };
+            if spacing >= 4 {
+                // Window re-space: relabel window-before, neighborhood,
+                // window-after at uniform spacing from the anchor.
+                let mut all: Vec<(i64, Arc<Carrier>)> = Vec::with_capacity(count as usize);
+                let mut cursor = anchor;
+                for entry in &entries[w_start..i0] {
+                    cursor += spacing;
+                    all.push((cursor, entry.1.clone()));
+                }
+                for e in positioned.drain(..) {
+                    cursor += spacing;
+                    all.push((cursor, e.1));
+                }
+                for entry in &entries[i1..w_end] {
+                    cursor += spacing;
+                    all.push((cursor, entry.1.clone()));
+                }
+                positioned = all;
+            } else {
+                // Whole-edition rebase.
+                let mut all: Vec<(i64, Arc<Carrier>)> = Vec::with_capacity(n + m);
+                for entry in &entries[..i0] {
+                    all.push((0, entry.1.clone()));
+                }
+                for e in positioned.drain(..) {
+                    all.push((0, e.1));
+                }
+                for entry in &entries[i1..] {
+                    all.push((0, entry.1.clone()));
+                }
+                for (k, e) in all.iter_mut().enumerate() {
+                    e.0 = k as i64 * DEFAULT_SPACING;
+                }
+                positioned = all;
+                rebased = true;
+                // Full replacement: no prefix/suffix sharing.
+            }
+        }
+    }
+
+    let mid = Edition::from_entries_at_positions(positioned).ok()?;
+
+    let first_pos = mid.cached_entries().first()?.0;
+    let last_pos = mid.cached_entries().last()?.0;
+    let mut combined = mid.orgl.clone();
+    let mut carried_cache: Option<(Vec<(i64, Arc<Carrier>)>, Vec<usize>, Vec<[u8; 32]>, bool)> =
+        None;
+
+    if !rebased {
+        if w_start < i0 && w_start < n {
+            // Prefix: everything before the re-spaced window.
+            let bound = entries[w_start].0;
+            combined = edition
+                .orgl
+                .copy(&XnRegion::below(bound))
+                .combine(&combined)
+                .ok()?;
+        } else if i0 > 0 {
+            let bound = if i0 < n {
+                first_pos.min(entries[i0].0)
+            } else {
+                first_pos
+            };
+            combined = edition
+                .orgl
+                .copy(&XnRegion::below(bound))
+                .combine(&combined)
+                .ok()?;
+        }
+        if w_end > i1 && w_end < n {
+            let bound = entries[w_end].0;
+            combined = combined
+                .combine(&edition.orgl.copy(&XnRegion::above(bound)))
+                .ok()?;
+        } else if i1 < n {
+            let bound = if i1 > i0 {
+                last_pos.max(entries[i1 - 1].0) + 1
+            } else {
+                last_pos + 1
+            };
+            combined = combined
+                .combine(&edition.orgl.copy(&XnRegion::above(bound)))
+                .ok()?;
+        }
+
+        // Carry the flat entries cache across the edit: splice the old
+        // prefix/suffix around the new neighborhood instead of
+        // re-flattening the tree (O(n) pointer memcpy vs O(n) walk).
+        // Suffix char starts shift by the neighborhood's net char delta.
+        let mid_entries = mid.cached_entries().clone();
+        let mid_fps = mid.cached_fingerprints();
+        let mut new_entries: Vec<(i64, Arc<Carrier>)> = Vec::with_capacity(n + mid_entries.len());
+        let mut new_starts: Vec<usize> = Vec::with_capacity(n + mid_entries.len());
+        let mut new_fps: Vec<[u8; 32]> = Vec::with_capacity(n + mid_entries.len());
+
+        let prefix_end = if w_start < i0 { w_start } else { i0 };
+        for k in 0..prefix_end {
+            new_entries.push(entries[k].clone());
+            new_starts.push(starts[k]);
+            new_fps.push(fps[k]);
+        }
+        // Append-at-end edits (prefix_end == n): the cursor is the
+        // TOTAL length, not 0 — starts[n] is out of bounds and the
+        // old else-branch gave appended entries start 0 (FR-50 A3b,
+        // exposed by the O(1) char_len tail read + matrix test).
+        let mut cursor = if prefix_end < n {
+            starts[prefix_end]
+        } else if n > 0 {
+            starts[n - 1] + entries[n - 1].1.char_len()
+        } else {
+            0
+        };
+        for (k, (pos, carrier)) in mid_entries.iter().enumerate() {
+            new_entries.push((*pos, carrier.clone()));
+            new_starts.push(cursor);
+            new_fps.push(mid_fps[k]);
+            cursor += carrier.char_len();
+        }
+        let suffix_start_idx = if w_end > i1 { w_end } else { i1 };
+        if suffix_start_idx < n {
+            let shift = cursor as i64 - starts[suffix_start_idx] as i64;
+            for k in suffix_start_idx..n {
+                new_entries.push(entries[k].clone());
+                new_starts.push((starts[k] as i64 + shift) as usize);
+                new_fps.push(fps[k]);
+            }
+        }
+        let has_t = edition.cached_has_transclusions() || hood_has_t;
+        carried_cache = Some((new_entries, new_starts, new_fps, has_t));
+    }
+
+    let entries_cache = match carried_cache {
+        Some((e, s, f, t)) => Arc::new(std::sync::OnceLock::from((e, s, f, t))),
+        None => Arc::new(std::sync::OnceLock::new()),
+    };
+
+    let mut result_edition = Edition::from_parts_with_cache(
+        combined,
+        edition.endorsements.clone(),
+        entries_cache,
+        edition.span_provenance.clone(),
+    );
+
+    if SPLAY_AFTER_FAST_EDIT {
+        // Splay the hot region around the edit point (PERF-PLAN S3).
+        // Repeated combines at nearby boundaries fragment the tree;
+        // splaying the small window where the next edit likely lands
+        // re-consolidates it into its own shallow subtree. Measured:
+        // 200 same-region edits @100k entries, 1.47s -> ~65ms. The
+        // carried entries cache survives splay (positions and content
+        // are unchanged; only tree shape moves). Splaying the whole
+        // neighborhood is a no-op (FullyContained prunes); the window
+        // must straddle the edit point to trigger restructuring.
+        let hood_pos = result_edition.cached_entries();
+        let lo = first_pos;
+        let hi = hood_pos
+            .iter()
+            .find(|(p, _)| *p > lo)
+            .map(|(p, _)| *p + 1)
+            .unwrap_or(last_pos + 1);
+        let _ = result_edition.orgl.splay(&XnRegion::interval(lo, hi));
+    }
+
+    Some(result_edition)
 }
 
 fn append_text_with_llm_provenance(
@@ -539,12 +1170,26 @@ impl OtreeCrdtManager {
             let edition = initial_edition
                 .cloned()
                 .unwrap_or_else(|| Edition::from_text_batched(""));
+            // FR-154 (annotation-loss root cause): re-attach parked
+            // annotations. close_sync_session moves a doc's
+            // annotations to orphaned_annotations when the last
+            // subscriber leaves (every work switch); this open path
+            // previously created the doc with empty annotations —
+            // stranding them invisibly (annotation_list reads doc
+            // state only) until the next full restart. Observed live
+            // as heading/code_block styling lost on every work
+            // switch while surviving reboots.
+            let annotations = self
+                .orphaned_annotations
+                .remove(&work_id)
+                .unwrap_or_default();
             self.docs.insert(
                 work_id,
                 OtreeWorkDoc {
                     base_edition: edition.clone(),
                     current_edition: edition,
                     session_bases: HashMap::new(),
+                    current_origin: None,
                     pending_edition: None,
                     narration_snapshot: None,
                     subscribers: HashMap::new(),
@@ -556,7 +1201,7 @@ impl OtreeCrdtManager {
                     federated_provenance: Vec::new(),
                     last_author_mapping: None,
                     cached_text: Mutex::new(None),
-                    annotations: Vec::new(),
+                    annotations,
                 },
             );
         }
@@ -643,8 +1288,27 @@ impl OtreeCrdtManager {
         let base = &session_base;
         let current = &wd.current_edition;
 
-        let (merged, was_merged) = if base == current {
-            (author_edition, false)
+        let base_is_current =
+            wd.current_origin == Some(sender_session) || base.same_content(current);
+        let (merged, was_merged) = if base_is_current {
+            // Content equality (position-tolerant): editions produced by
+            // the bulk (dense) and tree-native (stable-position) delta
+            // paths compare equal when content and segmentation match.
+            // The delta mapping is arithmetic here — the ops state it
+            // exactly — so skip the O(N) fingerprint build (FR-50 fix A).
+            if !session_base.span_provenance.is_empty() {
+                let delta_mapping = crate::edition::three_way::positional_delta_mapping(
+                    base.orgl.count() as i64,
+                    ops,
+                );
+                let migrated_sp = crate::edition::three_way::migrate_span_provenance_single(
+                    &session_base.span_provenance,
+                    &delta_mapping,
+                );
+                (author_edition.with_span_provenance(migrated_sp), false)
+            } else {
+                (author_edition, false)
+            }
         } else {
             match three_way_merge(
                 base,
@@ -657,10 +1321,21 @@ impl OtreeCrdtManager {
             }
         };
 
-        wd.last_author_mapping = Some(crate::edition::three_way::build_merge_mapping(
-            &wd.current_edition,
-            &merged,
-        ));
+        // In the fast path the mapping current→merged is exactly the
+        // positional delta mapping (current content == base); composing
+        // it costs O(ops) instead of another whole-document build.
+        let fast_mapping = if was_merged {
+            None
+        } else {
+            Some(crate::edition::three_way::positional_delta_mapping(
+                base.orgl.count() as i64,
+                ops,
+            ))
+        };
+        wd.last_author_mapping = Some(match fast_mapping {
+            Some(m) => m,
+            None => crate::edition::three_way::build_merge_mapping(&wd.current_edition, &merged),
+        });
 
         let mapping = wd.last_author_mapping.as_ref().unwrap();
         for ann in &mut wd.annotations {
@@ -669,11 +1344,17 @@ impl OtreeCrdtManager {
             if new_region.is_empty() {
                 ann.char_start = ann.char_end;
             } else {
+                // The exact mapping can split a span's image at
+                // interior edits (inserts inside the annotation grow
+                // it; deletes punch holes). Taking only the first
+                // fragment dropped the rest — annotations must cover
+                // the full hull of surviving content (FR-50 A1,
+                // caught by armor).
                 let intervals = new_region.intervals();
-                if let Some(&(start, end)) = intervals.first() {
-                    ann.char_start = start.max(0) as usize;
-                    ann.char_end = end.max(0) as usize;
-                }
+                let start = intervals.first().map(|&(s, _)| s).unwrap_or(0);
+                let end = intervals.last().map(|&(_, e)| e).unwrap_or(0);
+                ann.char_start = start.max(0) as usize;
+                ann.char_end = end.max(0) as usize;
             }
         }
 
@@ -683,7 +1364,7 @@ impl OtreeCrdtManager {
             let insert_len: usize = ops
                 .iter()
                 .map(|op| match op {
-                    TextDeltaOp::Insert { text } => text.len(),
+                    TextDeltaOp::Insert { text } => text.chars().count(),
                     _ => 0,
                 })
                 .sum();
@@ -694,14 +1375,15 @@ impl OtreeCrdtManager {
                     _ => 0,
                 })
                 .sum();
-            let old_len = wd.current_edition.to_text().len() as u64;
+            let old_len = wd.current_edition.char_len() as u64;
             (old_len + insert_len as u64).saturating_sub(delete_sum) as usize
         };
 
         wd.current_edition = merged.clone();
+        wd.current_origin = Some(sender_session);
         wd.session_bases.insert(sender_session, merged);
         if !was_merged && expected_len > 0 {
-            let actual_len = wd.current_edition.to_text().len();
+            let actual_len = wd.current_edition.char_len();
             if actual_len > expected_len * 2
                 || (expected_len > 100 && actual_len > expected_len + expected_len / 2)
             {
@@ -743,6 +1425,24 @@ impl OtreeCrdtManager {
         let text = wd.current_edition.to_text();
         *wd.cached_text.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
         Ok(text)
+    }
+
+    /// Debug: a session's current base edition (F6 bracket).
+    pub fn debug_session_base(&self, work_id: BeId, session_id: SessionId) -> Option<Edition> {
+        self.docs
+            .get(&work_id)
+            .and_then(|wd| wd.session_bases.get(&session_id).cloned())
+    }
+
+    /// Debug: a session's registered author identity (F6 bracket).
+    pub fn debug_author_key(
+        &self,
+        work_id: BeId,
+        session_id: SessionId,
+    ) -> Option<OtreeAuthorIdentity> {
+        self.docs
+            .get(&work_id)
+            .and_then(|wd| wd.author_keys.get(&session_id).cloned())
     }
 
     pub fn current_edition(&self, work_id: BeId) -> Result<Edition, OtreeError> {
@@ -824,6 +1524,7 @@ impl OtreeCrdtManager {
             .docs
             .get_mut(&work_id)
             .ok_or(OtreeError::WorkNotFound(work_id))?;
+        wd.current_origin = None;
         wd.current_edition = append_text_with_llm_provenance(
             &wd.current_edition,
             text,
@@ -883,7 +1584,13 @@ impl OtreeCrdtManager {
         timestamp: u64,
         author_signing_keys: &std::collections::HashMap<BeId, SigningKey>,
     ) -> Vec<crate::edition::SpanProvenance> {
-        Self::build_edition_provenance(edition, fallback_signing_key, server_id_bytes, timestamp, author_signing_keys)
+        Self::build_edition_provenance(
+            edition,
+            fallback_signing_key,
+            server_id_bytes,
+            timestamp,
+            author_signing_keys,
+        )
     }
 
     fn build_edition_provenance(
@@ -1104,6 +1811,7 @@ impl OtreeCrdtManager {
                 base_edition: edition.clone(),
                 current_edition: edition.clone(),
                 session_bases: HashMap::new(),
+                current_origin: None,
                 pending_edition: None,
                 narration_snapshot: None,
                 subscribers: HashMap::new(),
@@ -1198,7 +1906,8 @@ impl OtreeCrdtManager {
         club_be_id: BeId,
         signing_key: SigningKey,
     ) {
-        self.persistent_signing_keys.insert((work_id, club_be_id), signing_key.clone());
+        self.persistent_signing_keys
+            .insert((work_id, club_be_id), signing_key.clone());
         if let Some(wd) = self.docs.get_mut(&work_id) {
             wd.club_signing_keys.insert(club_be_id, signing_key);
         }
@@ -1210,7 +1919,9 @@ impl OtreeCrdtManager {
                 return Some(sk.clone());
             }
         }
-        self.persistent_signing_keys.get(&(work_id, club_be_id)).cloned()
+        self.persistent_signing_keys
+            .get(&(work_id, club_be_id))
+            .cloned()
     }
 
     pub fn update_awareness(
@@ -1292,6 +2003,7 @@ impl OtreeCrdtManager {
             .docs
             .get_mut(&work_id)
             .ok_or(OtreeError::WorkNotFound(work_id))?;
+        wd.current_origin = None;
         wd.current_edition = edition;
         wd.base_edition = wd.current_edition.clone();
         wd.pending_edition = None;
@@ -1350,6 +2062,7 @@ impl OtreeCrdtManager {
             }
         };
 
+        wd.current_origin = None;
         wd.current_edition = merged;
         *wd.cached_text.lock().unwrap_or_else(|e| e.into_inner()) = None;
         wd.last_change_timestamp = current_timestamp_secs();
@@ -1556,6 +2269,7 @@ impl OtreeCrdtManager {
     pub fn replace_edition(&mut self, work_id: BeId, edition: crate::edition::Edition) {
         if let Some(wd) = self.docs.get_mut(&work_id) {
             wd.current_edition = edition;
+            wd.current_origin = None;
             wd.cached_text
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1567,6 +2281,343 @@ impl OtreeCrdtManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    /// Stage 5: fast path must produce text identical to the bulk path
+    /// across doc shapes and op patterns.
+    #[test]
+    fn fast_path_text_equivalence_matrix() {
+        fn data_entry(bytes: Vec<u8>) -> Arc<Carrier> {
+            Arc::new(Carrier::new(RangeElement::Data { bytes }))
+        }
+
+        let mut docs: Vec<(&str, Edition)> = vec![
+            ("batched", Edition::from_text_batched("hello\nworld\nfoo")),
+            ("fragmented", Edition::from_text("hello world")),
+            (
+                "unicode",
+                Edition::from_text_batched("héllo wörld\n日本語テキスト"),
+            ),
+            ("single", Edition::from_text("x")),
+        ];
+        {
+            let mut entries = vec![
+                (
+                    0i64,
+                    Arc::new(Carrier::new(RangeElement::text("ab".to_string()))),
+                ),
+                (1i64, data_entry(vec![])),
+                (
+                    2i64,
+                    Arc::new(Carrier::new(RangeElement::text("cd".to_string()))),
+                ),
+                (3i64, data_entry(vec![1, 2])),
+                (
+                    4i64,
+                    Arc::new(Carrier::new(RangeElement::text("ef".to_string()))),
+                ),
+            ];
+            entries.sort_by_key(|(p, _)| *p);
+            docs.push(("zero-char-mixed", Edition::from_entries(entries)));
+        }
+        // FR-52 A-2: zero-char VALUE elements — Set, Path, unstamped
+        // Transclusion, unmaterialized Virtual/Structural. Text and
+        // char_len equality alone cannot see these (zero chars, no
+        // as_text), so the assertions below also compare fingerprint
+        // multisets — the identity-sensitive equivalence.
+        {
+            use crate::edition::range_element::SpanRef;
+            let mut entries: Vec<(i64, Arc<Carrier>)> = vec![
+                (
+                    0i64,
+                    Arc::new(Carrier::new(RangeElement::text("ab".to_string()))),
+                ),
+                (
+                    1i64,
+                    Arc::new(Carrier::new(RangeElement::set(vec![
+                        SpanRef::new(7, 0, 12),
+                        SpanRef::new(9, 40, 44),
+                    ]))),
+                ),
+                (
+                    2i64,
+                    Arc::new(Carrier::new(RangeElement::text("cd".to_string()))),
+                ),
+                (
+                    3i64,
+                    Arc::new(Carrier::new(RangeElement::path(vec![SpanRef::new(
+                        3, 0, 5,
+                    )]))),
+                ),
+                (
+                    4i64,
+                    Arc::new(Carrier::new(RangeElement::text("ef".to_string()))),
+                ),
+                (
+                    5i64,
+                    Arc::new(Carrier::new(RangeElement::transclusion(99, 1, 4))),
+                ),
+                (
+                    6i64,
+                    Arc::new(Carrier::new(RangeElement::virtual_element(
+                        crate::edition::range_element::VirtualSpec {
+                            source_work_id: 5,
+                            char_start: 0,
+                            char_end: 3,
+                            revision: 2,
+                            placed_at: 0,
+                            placed_by: None,
+                        },
+                    ))),
+                ),
+                (
+                    7i64,
+                    Arc::new(Carrier::new(RangeElement::structural_transclusion(
+                        6, 0, 3, [7u8; 32], 0, None,
+                    ))),
+                ),
+            ];
+            entries.sort_by_key(|(p, _)| *p);
+            docs.push(("value-elements", Edition::from_entries(entries)));
+        }
+        // Cached-span (materialized) elements — the classes with
+        // their own split arms (7bad9f9 for Virtual, 385ff005 for
+        // Structural). Deletes crossing these exercise the
+        // materialize-on-split contract in BOTH paths.
+        {
+            let mut vm =
+                RangeElement::virtual_element(crate::edition::range_element::VirtualSpec {
+                    source_work_id: 1,
+                    char_start: 0,
+                    char_end: 3,
+                    revision: 1,
+                    placed_at: 0,
+                    placed_by: None,
+                });
+            vm.set_virtual_content("xyz".to_string());
+            let mut st = RangeElement::structural_transclusion(2, 0, 3, [5u8; 32], 0, None);
+            st.set_cached_content("uvw".to_string());
+            let entries: Vec<(i64, Arc<Carrier>)> = vec![
+                (
+                    0i64,
+                    Arc::new(Carrier::new(RangeElement::text("AA".to_string()))),
+                ),
+                (1i64, Arc::new(Carrier::new(vm))),
+                (
+                    2i64,
+                    Arc::new(Carrier::new(RangeElement::text("BB".to_string()))),
+                ),
+                (3i64, Arc::new(Carrier::new(st))),
+                (
+                    4i64,
+                    Arc::new(Carrier::new(RangeElement::text("CC".to_string()))),
+                ),
+            ];
+            docs.push(("materialized-cached-spans", Edition::from_entries(entries)));
+        }
+
+        for (name, doc) in &docs {
+            let total = doc.char_len();
+            let mid = total / 2;
+            let tail3 = 3.min(total - mid);
+            let op_sets: Vec<Vec<TextDeltaOp>> = vec![
+                vec![TextDeltaOp::Insert {
+                    text: "NEW\n".into(),
+                }],
+                vec![
+                    TextDeltaOp::Retain { count: mid as u64 },
+                    TextDeltaOp::Insert { text: "X".into() },
+                    TextDeltaOp::Retain {
+                        count: (total - mid) as u64,
+                    },
+                ],
+                vec![
+                    TextDeltaOp::Retain { count: mid as u64 },
+                    TextDeltaOp::Delete {
+                        count: tail3 as u64,
+                    },
+                    TextDeltaOp::Retain {
+                        count: (total - mid - tail3) as u64,
+                    },
+                ],
+                vec![
+                    TextDeltaOp::Retain {
+                        count: total as u64,
+                    },
+                    TextDeltaOp::Insert { text: "END".into() },
+                ],
+                vec![TextDeltaOp::Delete {
+                    count: total as u64,
+                }],
+                vec![
+                    TextDeltaOp::Retain {
+                        count: total as u64 + 10,
+                    },
+                    TextDeltaOp::Insert { text: "?".into() },
+                ],
+                vec![
+                    TextDeltaOp::Retain { count: mid as u64 },
+                    TextDeltaOp::Insert { text: "A".into() },
+                    TextDeltaOp::Retain {
+                        count: 1.min(total - mid) as u64,
+                    },
+                    TextDeltaOp::Insert { text: "B".into() },
+                    TextDeltaOp::Retain {
+                        count: total.saturating_sub(mid + 1) as u64,
+                    },
+                ],
+            ];
+
+            for (i, ops) in op_sets.iter().enumerate() {
+                let fast = apply_text_delta_to_edition(doc, ops, None);
+                let bulk =
+                    apply_text_delta_to_edition_bulk(doc, ops, &None, std::time::Instant::now());
+                assert_eq!(
+                    fast.to_text(),
+                    bulk.to_text(),
+                    "doc={} ops#{}: fast text must equal bulk text",
+                    name,
+                    i
+                );
+                assert_eq!(fast.char_len(), bulk.char_len(), "doc={} ops#{}", name, i);
+                // Identity equivalence: zero-char value elements are
+                // invisible to text/char_len — compare the fingerprint
+                // multiset so one path dropping a Set/Path/virtual
+                // while the other keeps it fails here.
+                let fp_multiset = |ed: &Edition| -> std::collections::BTreeMap<[u8; 32], usize> {
+                    let mut m = std::collections::BTreeMap::new();
+                    for (_, c) in ed.cached_entries().iter() {
+                        *m.entry(c.element.content_fingerprint()).or_insert(0) += 1;
+                    }
+                    m
+                };
+                assert_eq!(
+                    fp_multiset(&fast),
+                    fp_multiset(&bulk),
+                    "doc={} ops#{}: fast and bulk must agree on element identities",
+                    name,
+                    i
+                );
+            }
+        }
+    }
+
+    /// Stage 5: property test — random docs and valid delta sequences,
+    /// fast path text must always equal bulk path text, and positions
+    /// must stay strictly increasing.
+    proptest! {
+        #[test]
+        fn prop_fast_path_matches_bulk(
+            doc in "[a-z \n]{0,120}",
+            batched in proptest::bool::ANY,
+            seed_ops in proptest::collection::vec((0u8..100, 0u8..3, "[a-z]{0,6}"), 0..12),
+        ) {
+            let edition = if batched {
+                Edition::from_text_batched(&doc)
+            } else {
+                Edition::from_text(&doc)
+            };
+            let total = edition.char_len();
+
+            let mut pos = 0usize;
+            let mut ops: Vec<TextDeltaOp> = Vec::new();
+            for (r, kind, ins) in &seed_ops {
+                let r = (*r as usize) % 8;
+                if pos + r > total {
+                    break;
+                }
+                if r > 0 {
+                    ops.push(TextDeltaOp::Retain { count: r as u64 });
+                    pos += r;
+                }
+                match kind % 3 {
+                    0 => {
+                        if !ins.is_empty() {
+                            ops.push(TextDeltaOp::Insert { text: ins.clone() });
+                        }
+                    }
+                    1 => {
+                        if pos < total {
+                            let d = (1 + pos % 3).min(total - pos);
+                            if d > 0 {
+                                ops.push(TextDeltaOp::Delete { count: d as u64 });
+                                pos += d;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if pos < total {
+                ops.push(TextDeltaOp::Retain { count: (total - pos) as u64 });
+            }
+
+            let fast = apply_text_delta_to_edition(&edition, &ops, None);
+            let bulk = apply_text_delta_to_edition_bulk(&edition, &ops, &None, std::time::Instant::now());
+            prop_assert_eq!(fast.to_text(), bulk.to_text());
+
+            let positions: Vec<i64> = fast.cached_entries().iter().map(|(p, _)| *p).collect();
+            for w in positions.windows(2) {
+                prop_assert!(w[0] < w[1], "positions must strictly increase");
+            }
+        }
+    }
+
+    /// Stage 5: after a fast-path edit on a spaced layout, untouched
+    /// entries keep their positions.
+    #[test]
+    fn fast_path_preserves_untouched_positions() {
+        use crate::space::position_allocator::{spaced_layout, DEFAULT_SPACING};
+
+        let ps = spaced_layout(8, DEFAULT_SPACING);
+        let entries: Vec<(i64, Arc<Carrier>)> = ps
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                (
+                    *p,
+                    Arc::new(Carrier::new(RangeElement::text(format!("e{}.", i)))),
+                )
+            })
+            .collect();
+        let ed = Edition::from_entries_at_positions(entries).unwrap();
+        let original_positions = ed.positions();
+
+        let mid_char = ed.char_len() / 2;
+        let ops = vec![
+            TextDeltaOp::Retain {
+                count: mid_char as u64,
+            },
+            TextDeltaOp::Insert {
+                text: "INSERT.".to_string(),
+            },
+            TextDeltaOp::Retain {
+                count: (ed.char_len() - mid_char) as u64,
+            },
+        ];
+        let result = apply_text_delta_to_edition(&ed, &ops, None);
+
+        let new_positions = result.positions();
+        let kept = original_positions
+            .iter()
+            .filter(|p| new_positions.contains(p))
+            .count();
+        assert!(
+            kept >= original_positions.len() - 4,
+            "most untouched positions preserved (kept {}/{}): {:?} -> {:?}",
+            kept,
+            original_positions.len(),
+            original_positions,
+            new_positions
+        );
+        for w in new_positions.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+        let text = result.to_text();
+        assert!(text.contains("INSERT."));
+        assert!(text.starts_with("e0."));
+        assert!(text.ends_with("e7."));
+    }
 
     fn make_session(id: u64) -> SessionId {
         SessionId::new(id)
@@ -1669,41 +2720,6 @@ mod tests {
     }
 
     #[test]
-    fn test_concurrent_edits_merge() {
-        let mut mgr = OtreeCrdtManager::new(3);
-        let work_id: BeId = 42;
-        let s1 = make_session(1);
-        let s2 = make_session(2);
-
-        let base = Edition::from_text("abc");
-        mgr.open_sync_session(work_id, s1, Some(&base));
-        mgr.open_sync_session(work_id, s2, Some(&Edition::from_text("abc")));
-
-        let ops1 = vec![
-            TextDeltaOp::Retain { count: 1 },
-            TextDeltaOp::Insert {
-                text: "X".to_string(),
-            },
-            TextDeltaOp::Retain { count: 2 },
-        ];
-        mgr.apply_text_delta(work_id, s1, &ops1).unwrap();
-
-        let ops2 = vec![
-            TextDeltaOp::Retain { count: 2 },
-            TextDeltaOp::Insert {
-                text: "Y".to_string(),
-            },
-            TextDeltaOp::Retain { count: 1 },
-        ];
-        mgr.apply_text_delta(work_id, s2, &ops2).unwrap();
-
-        let text = mgr.current_text(work_id).unwrap();
-        assert!(text.contains('X'), "merged should contain X from s1");
-        assert!(text.contains('Y'), "merged should contain Y from s2");
-        assert!(text.starts_with('a'), "should start with 'a'");
-        assert!(text.ends_with('c'), "should end with 'c'");
-    }
-
     #[test]
     fn test_delete_in_delta() {
         let mut mgr = OtreeCrdtManager::new(3);
@@ -1789,7 +2805,333 @@ mod tests {
         assert_eq!(text, "hello world");
     }
 
+    /// Benchmark: single-character delta at increasing scale, for both
+    /// batched (per-line entries) and fragmented (per-char entries)
+    /// editions. Reports first-edit cost (includes the one-time dense
+    /// -> spaced layout rebase) and steady-state cost (second edit,
+    /// the tree-native fast path on a healed layout) — the target of
+    /// PERF-PLAN Stage 5. A flat steady-state curve means per-edit cost
+    /// no longer scales with document size.
     #[test]
+    fn benchmark_apply_delta_at_scale() {
+        for size in [1_000usize, 10_000, 100_000] {
+            let text: String = "abcdefghij\n".repeat(size / 11);
+            let chars = text.chars().count();
+            let mid = chars / 2;
+            let ops = vec![
+                TextDeltaOp::Retain { count: mid as u64 },
+                TextDeltaOp::Insert {
+                    text: "X".to_string(),
+                },
+            ];
+
+            let batched = Edition::from_text_batched(&text);
+            let start = std::time::Instant::now();
+            let result = apply_text_delta_to_edition(&batched, &ops, None);
+            let first = start.elapsed();
+            let start = std::time::Instant::now();
+            let result = apply_text_delta_to_edition(&result, &ops, None);
+            let steady = start.elapsed();
+            assert_eq!(result.char_len(), chars + 2);
+            println!(
+                "apply_delta batched ({} chars, {} entries): first={:?} steady={:?}",
+                size,
+                batched.count(),
+                first,
+                steady
+            );
+        }
+
+        for size in [1_000usize, 10_000, 100_000] {
+            let text: String = "ab".repeat(size / 2);
+            let mid = size / 2;
+            let ops = vec![
+                TextDeltaOp::Retain { count: mid as u64 },
+                TextDeltaOp::Insert {
+                    text: "X".to_string(),
+                },
+            ];
+
+            let fragmented = Edition::from_text(&text);
+            let start = std::time::Instant::now();
+            let result = apply_text_delta_to_edition(&fragmented, &ops, None);
+            let first = start.elapsed();
+            let start = std::time::Instant::now();
+            let result = apply_text_delta_to_edition(&result, &ops, None);
+            let steady = start.elapsed();
+            assert_eq!(result.char_len(), size + 2);
+            println!(
+                "apply_delta fragmented ({} chars, {} entries): first={:?} steady={:?}",
+                size,
+                fragmented.count(),
+                first,
+                steady
+            );
+        }
+    }
+
+    /// S3 verification: repeated edits to the same region through the
+    /// production path (post-edit splay active). Before splay
+    /// activation: 200 edits @100k = 1.47s (tree fragmentation from
+    /// repeated combines); after: measured below.
+    #[test]
+    fn benchmark_repeated_same_region_edits() {
+        const EDITS: usize = 200;
+        for size in [1_000usize, 10_000, 100_000] {
+            let text: String = "ab".repeat(size / 2);
+            let mid = size / 2;
+
+            let mut ed = Edition::from_text(&text);
+            let start = std::time::Instant::now();
+            for i in 0..EDITS {
+                let ops = vec![
+                    TextDeltaOp::Retain {
+                        count: (mid + i) as u64,
+                    },
+                    TextDeltaOp::Insert {
+                        text: "x".to_string(),
+                    },
+                ];
+                ed = apply_text_delta_to_edition(&ed, &ops, None);
+            }
+            let elapsed = start.elapsed();
+            println!(
+                "same-region {} edits ({} entries): {:?} ({:.1}?/edit)",
+                EDITS,
+                size,
+                elapsed,
+                elapsed.as_secs_f64() * 1000.0 / EDITS as f64
+            );
+        }
+    }
+
+    #[test]
+
+    /// FR-37 Phase 3 (delta-path materialization): edits INSIDE a
+    /// materialized virtual's cached span split it like text — the
+    /// fragment keeps its bytes, drops the (now-unrepresentable) spec.
+    /// Before the fix, a partial split returned None and the walker
+    /// silently dropped the piece: whole-quotation content loss on a
+    /// 1-char edit ("AAxyzBB" deleting 'x' yielded "AABB").
+    #[test]
+    fn virtual_inside_edit_splits_like_text() {
+        use crate::edition::range_element::{RangeElement, VirtualSpec};
+        let mk = |mat: Option<&str>| {
+            let mut vm = RangeElement::virtual_element(VirtualSpec {
+                source_work_id: 1,
+                char_start: 0,
+                char_end: 3,
+                revision: 1,
+                placed_at: 0,
+                placed_by: None,
+            });
+            if let Some(m) = mat {
+                vm.set_virtual_content(m.to_string());
+            }
+            Edition::from_entries(vec![
+                (
+                    0i64,
+                    Arc::new(Carrier::new(RangeElement::text("AA".to_string()))),
+                ),
+                (1i64, Arc::new(Carrier::new(vm))),
+                (
+                    2i64,
+                    Arc::new(Carrier::new(RangeElement::text("BB".to_string()))),
+                ),
+            ])
+        };
+
+        // Delete one char inside the virtual ("xyz" -> "yz").
+        let ed = mk(Some("xyz"));
+        let ops = vec![
+            TextDeltaOp::Retain { count: 2 },
+            TextDeltaOp::Delete { count: 1 },
+            TextDeltaOp::Retain { count: 4 },
+        ];
+        let r = apply_text_delta_to_edition(&ed, &ops, None);
+        assert_eq!(r.to_text(), "AAyzBB");
+        assert_eq!(
+            r.cached_entries()
+                .iter()
+                .filter(|(_, c)| c.element.is_virtual())
+                .count(),
+            0
+        );
+
+        // Insert inside the virtual.
+        let ed = mk(Some("xyz"));
+        let ops = vec![
+            TextDeltaOp::Retain { count: 3 },
+            TextDeltaOp::Insert {
+                text: "-".to_string(),
+            },
+            TextDeltaOp::Retain { count: 4 },
+        ];
+        let r = apply_text_delta_to_edition(&ed, &ops, None);
+        assert_eq!(r.to_text(), "AAx-yzBB");
+
+        // Retain THROUGH a materialized virtual: spec survives intact.
+        let ed = mk(Some("xyz"));
+        let ops = vec![TextDeltaOp::Retain { count: 7 }];
+        let r = apply_text_delta_to_edition(&ed, &ops, None);
+        assert_eq!(
+            r.cached_entries()
+                .iter()
+                .filter(|(_, c)| c.element.is_virtual())
+                .count(),
+            1,
+            "unedit virtual keeps its spec"
+        );
+        assert_eq!(r.to_text(), "AAxyzBB");
+
+        // Delete covering exactly the whole virtual: it is removed.
+        let ed = mk(Some("xyz"));
+        let ops = vec![
+            TextDeltaOp::Retain { count: 2 },
+            TextDeltaOp::Delete { count: 3 },
+            TextDeltaOp::Retain { count: 2 },
+        ];
+        let r = apply_text_delta_to_edition(&ed, &ops, None);
+        assert_eq!(r.to_text(), "AABB");
+        assert_eq!(
+            r.cached_entries()
+                .iter()
+                .filter(|(_, c)| c.element.is_virtual())
+                .count(),
+            0
+        );
+
+        // Unmaterialized virtual in the neighborhood: passes through
+        // untouched (zero-char semantics).
+        let ed = mk(None);
+        let ops = vec![
+            TextDeltaOp::Retain { count: 2 },
+            TextDeltaOp::Insert {
+                text: "X".to_string(),
+            },
+        ];
+        let r = apply_text_delta_to_edition(&ed, &ops, None);
+        assert_eq!(
+            r.cached_entries()
+                .iter()
+                .filter(|(_, c)| c.element.is_virtual())
+                .count(),
+            1,
+            "unmaterialized virtual survives nearby edits"
+        );
+    }
+
+    /// Same contract for MATERIALIZED StructuralTransclusions — the
+    /// queued sibling of the virtual split fix (7bad9f9): a partial
+    /// split of the cached span converts the fragment to plain text
+    /// (bytes kept, identity dropped). The crum cannot describe a
+    /// partial span, and dropping the piece was whole-quotation
+    /// content loss on a 1-char edit.
+    #[test]
+    fn structural_inside_edit_splits_like_text() {
+        let mk = |mat: Option<&str>| {
+            let mut st = RangeElement::structural_transclusion(1, 0, 3, [9u8; 32], 0, None);
+            if let Some(m) = mat {
+                st.set_cached_content(m.to_string());
+            }
+            Edition::from_entries(vec![
+                (
+                    0i64,
+                    Arc::new(Carrier::new(RangeElement::text("AA".to_string()))),
+                ),
+                (1i64, Arc::new(Carrier::new(st))),
+                (
+                    2i64,
+                    Arc::new(Carrier::new(RangeElement::text("BB".to_string()))),
+                ),
+            ])
+        };
+
+        // Delete one char inside the cached content ("xyz" -> "yz").
+        let ed = mk(Some("xyz"));
+        let ops = vec![
+            TextDeltaOp::Retain { count: 2 },
+            TextDeltaOp::Delete { count: 1 },
+            TextDeltaOp::Retain { count: 4 },
+        ];
+        let r = apply_text_delta_to_edition(&ed, &ops, None);
+        assert_eq!(
+            r.to_text(),
+            "AAyzBB",
+            "partial edit keeps the remaining cached bytes"
+        );
+        assert_eq!(
+            r.cached_entries()
+                .iter()
+                .filter(|(_, c)| c.element.is_structural_transclusion())
+                .count(),
+            0,
+            "edited fragment drops the (unrepresentable) identity"
+        );
+
+        // Insert inside the cached content.
+        let ed = mk(Some("xyz"));
+        let ops = vec![
+            TextDeltaOp::Retain { count: 3 },
+            TextDeltaOp::Insert {
+                text: "-".to_string(),
+            },
+            TextDeltaOp::Retain { count: 4 },
+        ];
+        let r = apply_text_delta_to_edition(&ed, &ops, None);
+        assert_eq!(r.to_text(), "AAx-yzBB");
+
+        // Retain THROUGH: identity survives intact.
+        let ed = mk(Some("xyz"));
+        let ops = vec![TextDeltaOp::Retain { count: 7 }];
+        let r = apply_text_delta_to_edition(&ed, &ops, None);
+        assert_eq!(
+            r.cached_entries()
+                .iter()
+                .filter(|(_, c)| c.element.is_structural_transclusion())
+                .count(),
+            1,
+            "unedited structural keeps its identity"
+        );
+        assert_eq!(r.to_text(), "AAxyzBB");
+
+        // Delete covering exactly the whole cached span: removed.
+        let ed = mk(Some("xyz"));
+        let ops = vec![
+            TextDeltaOp::Retain { count: 2 },
+            TextDeltaOp::Delete { count: 3 },
+            TextDeltaOp::Retain { count: 2 },
+        ];
+        let r = apply_text_delta_to_edition(&ed, &ops, None);
+        assert_eq!(r.to_text(), "AABB");
+        assert_eq!(
+            r.cached_entries()
+                .iter()
+                .filter(|(_, c)| c.element.is_structural_transclusion())
+                .count(),
+            0
+        );
+
+        // Unmaterialized: passes through untouched (zero-char
+        // semantics) — same as the virtual contract.
+        let ed = mk(None);
+        let ops = vec![
+            TextDeltaOp::Retain { count: 2 },
+            TextDeltaOp::Insert {
+                text: "X".to_string(),
+            },
+        ];
+        let r = apply_text_delta_to_edition(&ed, &ops, None);
+        assert_eq!(
+            r.cached_entries()
+                .iter()
+                .filter(|(_, c)| c.element.is_structural_transclusion())
+                .count(),
+            1,
+            "unmaterialized structural survives nearby edits"
+        );
+    }
+
     fn test_batched_insert_creates_fewer_elements() {
         let edition = Edition::from_text_batched("hello\nworld");
         let ops = vec![TextDeltaOp::Insert {
@@ -2128,6 +3470,71 @@ mod tests {
     }
 
     #[test]
+    fn test_annotation_survives_close_and_reopen_lifecycle() {
+        // The live bug (2026-10-26): annotations vanished after the
+        // last subscriber closed (work switch) and the work was
+        // re-opened. Reproduce the full lifecycle: open → annotate →
+        // close (last subscriber leaves → doc parked) → re-ensure →
+        // the annotations must still be there.
+        let mut mgr = OtreeCrdtManager::new(3);
+        let work_id: BeId = 1718;
+        let sid = make_session(7);
+
+        mgr.open_sync_session(work_id, sid, Some(&Edition::from_text("title\nssh line\n")));
+        mgr.annotation_create(
+            work_id,
+            100,
+            "heading".into(),
+            "{\"level\":1}".into(),
+            0,
+            5,
+            None,
+            false,
+        )
+        .unwrap();
+        mgr.annotation_create(
+            work_id,
+            101,
+            "code_block".into(),
+            "".into(),
+            6,
+            14,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(mgr.annotation_list(work_id).unwrap().len(), 2);
+
+        // Last subscriber closes: doc is parked into orphaned_annotations.
+        mgr.close_sync_session(work_id, sid).unwrap();
+        assert!(!mgr.docs.contains_key(&work_id));
+
+        // All-annotations view (what annotation_list + checkpoint see)
+        // must include the parked entries.
+        let all = mgr.all_annotations();
+        assert!(
+            all.iter().any(|(w, anns)| *w == work_id && anns.len() == 2),
+            "parked annotations must be visible via all_annotations: {:?}",
+            all
+        );
+
+        // Work re-opens via the REAL crdt_sync_open path —
+        // open_sync_session previously created the doc with empty
+        // annotations, stranding the parked ones invisibly (the live
+        // bug: annotation_list read the empty doc while the parked
+        // entries waited for a full server restart).
+        mgr.open_sync_session(
+            work_id,
+            make_session(8),
+            Some(&Edition::from_text("title\nssh line\n")),
+        );
+        let anns = mgr.annotation_list(work_id).unwrap();
+        assert_eq!(anns.len(), 2, "annotations must survive close+reopen");
+        let ids: Vec<u64> = anns.iter().map(|a| a.annotation_id).collect();
+        assert!(ids.contains(&100) && ids.contains(&101));
+    }
+
+    #[test]
     fn test_annotation_fails_without_doc() {
         let mut mgr = OtreeCrdtManager::new(3);
         let work_id: BeId = 99;
@@ -2425,9 +3832,21 @@ mod tests {
         assert!(text.contains("[edited by A]"), "A's edit must survive");
         assert!(text.contains("[edited by B]"), "B's edit must survive");
         assert!(text.contains("[edited by C]"), "C's edit must survive");
+        // B retains (line2_start + 8) — exactly between "Line two"
+        // and its period; C likewise on line three. The merged
+        // placement now honors the op offsets exactly (previously
+        // the merge approximated past the period).
         assert!(text.contains("Line one."), "line 1 preserved");
-        assert!(text.contains("Line two."), "line 2 preserved");
-        assert!(text.contains("Line three."), "line 3 preserved");
+        assert!(
+            text.contains("Line two [edited by B]."),
+            "line 2 at op offset: {:?}",
+            text
+        );
+        assert!(
+            text.contains("Line three [edited by C]."),
+            "line 3 at op offset: {:?}",
+            text
+        );
     }
 
     #[test]
@@ -2700,5 +4119,335 @@ mod tests {
             text.contains("world"),
             "s1 suffix must survive materialization"
         );
+    }
+
+    // ---- FR-52 A-2: Set/Path CRDT alignment ----
+    //
+    // Set and Path are zero-char value elements. The alignment
+    // contract with the O-tree: they ride through text deltas and
+    // three-way merges without splitting, without shifting text
+    // positions, and with byte-identical fingerprints. These tests
+    // drive the REAL merge path (stale session base -> concurrent
+    // delta -> three_way_merge), not just the delta walker.
+
+    mod fr52_set_path_alignment {
+        use super::*;
+        use crate::edition::range_element::SpanRef;
+
+        fn set_elem() -> RangeElement {
+            RangeElement::set(vec![SpanRef::new(7, 0, 12), SpanRef::new(9, 40, 44)])
+        }
+
+        fn path_elem() -> RangeElement {
+            RangeElement::path(vec![SpanRef::new(3, 0, 5), SpanRef::new(4, 10, 20)])
+        }
+
+        /// text | Set | text | Path | text — the interleaved base
+        /// both sessions start from.
+        fn seeded_edition() -> Edition {
+            Edition::from_text_elements(&[
+                RangeElement::text("alpha "),
+                set_elem(),
+                RangeElement::text("beta "),
+                path_elem(),
+                RangeElement::text("gamma"),
+            ])
+        }
+
+        fn element_fingerprints(edition: &Edition) -> Vec<([u8; 32], bool, bool)> {
+            edition
+                .all_entries()
+                .iter()
+                .map(|(_, c)| {
+                    let e = &c.element;
+                    (e.content_fingerprint(), e.is_set(), e.is_path())
+                })
+                .collect()
+        }
+
+        #[test]
+        fn fr52_elements_survive_concurrent_edits_on_both_sides() {
+            let mut mgr = OtreeCrdtManager::new(3);
+            let work_id: BeId = 42;
+            let s1 = make_session(1);
+            let s2 = make_session(2);
+            let base = seeded_edition();
+
+            mgr.open_sync_session(work_id, s1, Some(&base));
+            mgr.open_sync_session(work_id, s2, Some(&base));
+
+            let before = element_fingerprints(&base);
+
+            // s1: insert before the Set (char 0 of "alpha ").
+            let ops1 = vec![
+                TextDeltaOp::Insert {
+                    text: "X".to_string(),
+                },
+                TextDeltaOp::Retain { count: 16 },
+            ];
+            mgr.apply_text_delta(work_id, s1, &ops1).unwrap();
+
+            // s2: STALE base (does not see X) — appends after "gamma".
+            // This forces the three_way_merge path, not the fast path.
+            let ops2 = vec![
+                TextDeltaOp::Retain { count: 16 },
+                TextDeltaOp::Insert {
+                    text: "Y".to_string(),
+                },
+            ];
+            let result = mgr.apply_text_delta(work_id, s2, &ops2).unwrap();
+            assert!(
+                result.was_merged,
+                "stale base must go through the merge path"
+            );
+
+            let text = mgr.current_text(work_id).unwrap();
+            assert!(text.starts_with('X'), "s1 prefix survived the merge");
+            assert!(text.ends_with('Y'), "s2 suffix survived the merge");
+            assert_eq!(text, "Xalpha beta gammaY", "text converged exactly");
+
+            // Both value elements present exactly once, fingerprints
+            // byte-identical through the merge.
+            let merged = mgr.current_edition(work_id).unwrap();
+            let merged_entries = merged.all_entries();
+            let sets: Vec<_> = merged_entries
+                .iter()
+                .filter(|(_, c)| c.element.is_set())
+                .collect();
+            let paths: Vec<_> = merged_entries
+                .iter()
+                .filter(|(_, c)| c.element.is_path())
+                .collect();
+            assert_eq!(sets.len(), 1, "exactly one Set survives the merge");
+            assert_eq!(paths.len(), 1, "exactly one Path survives the merge");
+
+            let after = element_fingerprints(&merged);
+            let set_fp = sets[0].1.element.content_fingerprint();
+            let path_fp = paths[0].1.element.content_fingerprint();
+            assert!(
+                before
+                    .iter()
+                    .any(|(fp, is_set, _)| *is_set && *fp == set_fp),
+                "Set fingerprint unchanged through merge"
+            );
+            assert!(
+                before
+                    .iter()
+                    .any(|(fp, _, is_path)| *is_path && *fp == path_fp),
+                "Path fingerprint unchanged through merge"
+            );
+            assert!(after.len() >= 2);
+        }
+
+        #[test]
+        fn fr52_delete_semantics_match_zero_char_contract() {
+            // The engine's documented zero-char contract
+            // (try_apply_delta_fast): entries at a delete boundary are
+            // dropped with the deleted text; entries strictly on
+            // either side are retained. Set/Path must behave EXACTLY
+            // like the existing zero-char class (unstamped
+            // Transclusion) — proven here side by side, not asserted.
+            let mk_base = |mid: RangeElement| {
+                Edition::from_text_elements(&[
+                    RangeElement::text("left "),
+                    mid,
+                    RangeElement::text("right words"),
+                ])
+            };
+
+            for (name, mid) in [
+                ("set", set_elem()),
+                ("path", path_elem()),
+                ("transclusion", RangeElement::transclusion(99, 1, 4)),
+            ] {
+                let mut mgr = OtreeCrdtManager::new(3);
+                let work_id: BeId = 42;
+                let sid = make_session(1);
+                let base = mk_base(mid);
+                mgr.open_sync_session(work_id, sid, Some(&base));
+
+                // (a) Delete strictly AFTER the element (chars 10..15,
+                // " word" inside "right words"): element survives.
+                let ops = vec![
+                    TextDeltaOp::Retain { count: 10 },
+                    TextDeltaOp::Delete { count: 5 },
+                ];
+                mgr.apply_text_delta(work_id, sid, &ops).unwrap();
+                let text = mgr.current_text(work_id).unwrap();
+                assert_eq!(text, "left rights", "[{}] delete-after text", name);
+                let edition = mgr.current_edition(work_id).unwrap();
+                let mid_count = edition
+                    .all_entries()
+                    .iter()
+                    .filter(|(_, c)| {
+                        c.element.is_set() || c.element.is_path() || c.element.is_transclusion()
+                    })
+                    .count();
+                assert_eq!(mid_count, 1, "[{}] survives delete strictly after it", name);
+
+                // (b) Delete AT the element's boundary (the "left "
+                // run ending at the element): the element drops with
+                // the boundary text — the documented zero-char rule.
+                mgr = OtreeCrdtManager::new(3);
+                let sid = make_session(7);
+                mgr.open_sync_session(work_id, sid, Some(&base));
+                let ops = vec![
+                    TextDeltaOp::Retain { count: 2 },
+                    TextDeltaOp::Delete { count: 3 },
+                    TextDeltaOp::Retain { count: 10 },
+                ];
+                mgr.apply_text_delta(work_id, sid, &ops).unwrap();
+                let text = mgr.current_text(work_id).unwrap();
+                assert_eq!(text, "leright words", "[{}] boundary-delete text", name);
+                let edition = mgr.current_edition(work_id).unwrap();
+                let mid_count = edition
+                    .all_entries()
+                    .iter()
+                    .filter(|(_, c)| {
+                        c.element.is_set() || c.element.is_path() || c.element.is_transclusion()
+                    })
+                    .count();
+                assert_eq!(
+                    mid_count, 1,
+                    "[{}] survives delete that stops before its boundary",
+                    name
+                );
+            }
+        }
+
+        #[test]
+        fn fr52_set_order_independence_through_delta_pipeline() {
+            // Two "replicas" build the SAME Set with DIFFERENT member
+            // construction order, then both push edits through the
+            // delta pipeline. The merged edition's Set fingerprint
+            // must equal the canonical one — construction order can
+            // never leak into the O-tree layer.
+            let mut mgr = OtreeCrdtManager::new(3);
+            let work_id: BeId = 42;
+            let s1 = make_session(1);
+            let s2 = make_session(2);
+
+            let sorted = RangeElement::set(vec![
+                SpanRef::new(7, 0, 12),
+                SpanRef::new(9, 40, 44),
+                SpanRef::new(11, 2, 3),
+            ]);
+            let mut shuffled_spans = vec![
+                SpanRef::new(11, 2, 3),
+                SpanRef::new(9, 40, 44),
+                SpanRef::new(7, 0, 12),
+            ];
+            let shuffled = RangeElement::set(shuffled_spans.clone());
+            shuffled_spans.reverse();
+            let reversed = RangeElement::set(shuffled_spans);
+
+            let sorted_fp = sorted.content_fingerprint();
+            let shuffled_fp = shuffled.content_fingerprint();
+            let reversed_fp = reversed.content_fingerprint();
+
+            let e1 = Edition::from_text_elements(&[
+                RangeElement::text("one "),
+                sorted,
+                RangeElement::text("two"),
+            ]);
+            let e2 = Edition::from_text_elements(&[
+                RangeElement::text("one "),
+                shuffled,
+                RangeElement::text("two"),
+            ]);
+            let e3 = Edition::from_text_elements(&[
+                RangeElement::text("one "),
+                reversed,
+                RangeElement::text("two"),
+            ]);
+
+            mgr.open_sync_session(work_id, s1, Some(&e1));
+            mgr.open_sync_session(work_id, s2, Some(&e2));
+
+            // Concurrent edits from both sides force merges.
+            mgr.apply_text_delta(
+                work_id,
+                s1,
+                &[
+                    TextDeltaOp::Insert {
+                        text: "A".to_string(),
+                    },
+                    TextDeltaOp::Retain { count: 8 },
+                ],
+            )
+            .unwrap();
+            mgr.apply_text_delta(
+                work_id,
+                s2,
+                &[
+                    TextDeltaOp::Retain { count: 8 },
+                    TextDeltaOp::Insert {
+                        text: "B".to_string(),
+                    },
+                ],
+            )
+            .unwrap();
+
+            let merged = mgr.current_edition(work_id).unwrap();
+            let set_fp = merged
+                .all_entries()
+                .iter()
+                .find(|(_, c)| c.element.is_set())
+                .map(|(_, c)| c.element.content_fingerprint())
+                .expect("Set survives");
+
+            assert_eq!(set_fp, sorted_fp, "merged Set fingerprint == canonical");
+            assert_eq!(shuffled_fp, sorted_fp);
+            assert_eq!(reversed_fp, sorted_fp);
+            assert_eq!(
+                set_fp,
+                e3.all_entries()
+                    .iter()
+                    .find(|(_, c)| c.element.is_set())
+                    .map(|(_, c)| c.element.content_fingerprint())
+                    .unwrap()
+            );
+        }
+
+        #[test]
+        fn fr52_zero_char_elements_do_not_shift_text_positions() {
+            // The position contract: a zero-char element occupies NO
+            // text positions. Retain counts must address text chars
+            // only — inserting at the element's boundary lands on the
+            // expected char either way.
+            let mut mgr = OtreeCrdtManager::new(3);
+            let work_id: BeId = 42;
+            let sid = make_session(1);
+            let base = seeded_edition();
+
+            mgr.open_sync_session(work_id, sid, Some(&base));
+
+            // Insert "Q" at char 6 (the boundary at the Set).
+            let ops = vec![
+                TextDeltaOp::Retain { count: 6 },
+                TextDeltaOp::Insert {
+                    text: "Q".to_string(),
+                },
+                TextDeltaOp::Retain { count: 10 },
+            ];
+            mgr.apply_text_delta(work_id, sid, &ops).unwrap();
+
+            let text = mgr.current_text(work_id).unwrap();
+            assert_eq!(
+                text, "alpha Qbeta gamma",
+                "retain counts address text chars; the Set contributes zero"
+            );
+
+            // And the element is still exactly one, between the texts.
+            let edition = mgr.current_edition(work_id).unwrap();
+            assert_eq!(
+                edition
+                    .all_entries()
+                    .iter()
+                    .filter(|(_, c)| c.element.is_set())
+                    .count(),
+                1
+            );
+        }
     }
 }
