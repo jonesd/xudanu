@@ -39,6 +39,7 @@ pub fn map_span_through_delta(
     let mut pos: i64 = 0;
     let mut displacement: i64 = 0;
     let mut parts: Vec<(i64, i64, i64)> = Vec::new();
+    let mut span_intersects_delete = false;
 
     for op in ops {
         match *op {
@@ -51,15 +52,37 @@ pub fn map_span_through_delta(
                 displacement += ins_len as i64;
             }
             DeltaOp::Delete(count) => {
-                pos += count as i64;
+                let del_start = pos;
+                let del_end = pos + count as i64;
+                // A span whose tail (or body) sits inside a deleted
+                // region followed by inserts is a replacement seam:
+                // algebraic mapping truncates it there, dropping the
+                // inserted continuation. The imperative path extends
+                // the end through the replacement — its semantics take
+                // precedence whenever the span actually touches a delete.
+                if (span_start as i64) < del_end && (span_end as i64) > del_start {
+                    span_intersects_delete = true;
+                }
                 displacement -= count as i64;
+                pos = del_end;
             }
         }
     }
 
+    if span_intersects_delete {
+        return map_span_through_delta_imperative(span_start, span_end, ops);
+    }
+
+    // The tail after the last op keeps the final displacement.
+    // Without this part, insert-only deltas (no trailing retain —
+    // the common client shape) collapsed to identity via the
+    // all-zero-offset shortcut and never shifted following spans
+    // (FR-50 finding 8, caught by the window-guard armor).
+    parts.push((pos, i64::MAX, displacement));
+
     // If there are no retained regions, algebra can't build a displacement.
     // Fall back to imperative logic which handles replace semantics.
-    if parts.is_empty() {
+    if parts.len() <= 1 && parts[0].2 == 0 {
         return map_span_through_delta_imperative(span_start, span_end, ops);
     }
 
@@ -75,11 +98,7 @@ pub fn map_span_through_delta(
                 )
             })
             .collect();
-        let mut result = super::mapping::Mapping::empty();
-        for m in mappings {
-            result = result.combine(&m);
-        }
-        result
+        super::mapping::Mapping::from_parts(mappings)
     };
 
     let new_span = dsp.of_region(&span);
@@ -264,19 +283,106 @@ impl CompoundSpan {
         self.char_start = new_start;
         self.char_end = new_end;
     }
+
+    /// Convert this span to a tumbler address using a document arrangement.
+    /// Produces `"server".work_id.char_start.char_end`.
+    pub fn to_tumbler(
+        &self,
+        arrangement: &super::tumbler::DocumentArrangement,
+    ) -> super::tumbler::XudanuTumbler {
+        arrangement.to_tumbler_range(self.char_start as i64, self.char_end as i64)
+    }
+
+    /// Construct a CompoundSpan from a tumbler address.
+    /// The tumbler must have at least 3 path elements: [work_id, start, end].
+    pub fn from_tumbler(tumbler: &super::tumbler::XudanuTumbler) -> Option<Self> {
+        let path = tumbler.path();
+        if path.len() < 3 {
+            return None;
+        }
+        Some(CompoundSpan::new(
+            path[0],
+            path[1] as usize,
+            path[2] as usize,
+        ))
+    }
+
+    /// Check if this span references the same source as another.
+    pub fn same_source(&self, other: &CompoundSpan) -> bool {
+        self.source_work_id == other.source_work_id
+    }
+
+    /// Check if this span overlaps with another (same source, overlapping ranges).
+    pub fn overlaps(&self, other: &CompoundSpan) -> bool {
+        self.source_work_id == other.source_work_id
+            && self.char_start < other.char_end
+            && other.char_start < self.char_end
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(feature = "serde", serde(tag = "type", rename_all = "snake_case"))]
 pub enum CompoundElement {
-    Text { content: String },
-    Span { span: CompoundSpan },
+    Text {
+        content: String,
+    },
+    Span {
+        span: CompoundSpan,
+    },
+    /// FR-55 T5: an image from the blob store, embedded in the
+    /// compound by content hash — stable across every edit.
+    Image {
+        content_hash: u64,
+        mime_type: String,
+        byte_size: u64,
+        width: Option<u32>,
+        height: Option<u32>,
+        caption: Option<String>,
+    },
 }
 
 impl CompoundElement {
     pub fn text(content: impl Into<String>) -> Self {
         CompoundElement::Text {
             content: content.into(),
+        }
+    }
+
+    pub fn image(
+        content_hash: u64,
+        mime_type: impl Into<String>,
+        byte_size: u64,
+        width: Option<u32>,
+        height: Option<u32>,
+        caption: Option<String>,
+    ) -> Self {
+        CompoundElement::Image {
+            content_hash,
+            mime_type: mime_type.into(),
+            byte_size,
+            width,
+            height,
+            caption,
+        }
+    }
+
+    pub fn image_content(&self) -> Option<(u64, &str, Option<u32>, Option<u32>, Option<&str>)> {
+        match self {
+            CompoundElement::Image {
+                content_hash,
+                mime_type,
+                width,
+                height,
+                caption,
+                ..
+            } => Some((
+                *content_hash,
+                mime_type,
+                *width,
+                *height,
+                caption.as_deref(),
+            )),
+            _ => None,
         }
     }
 
@@ -289,21 +395,21 @@ impl CompoundElement {
     pub fn text_content(&self) -> Option<&str> {
         match self {
             CompoundElement::Text { content } => Some(content),
-            CompoundElement::Span { .. } => None,
+            _ => None,
         }
     }
 
     pub fn span_content(&self) -> Option<&CompoundSpan> {
         match self {
-            CompoundElement::Text { .. } => None,
             CompoundElement::Span { span } => Some(span),
+            _ => None,
         }
     }
 
     pub fn span_content_mut(&mut self) -> Option<&mut CompoundSpan> {
         match self {
-            CompoundElement::Text { .. } => None,
             CompoundElement::Span { span } => Some(span),
+            _ => None,
         }
     }
 }
@@ -423,6 +529,33 @@ impl CompoundEdition {
                         flat_end: end,
                     });
                 }
+                CompoundElement::Image {
+                    caption,
+                    content_hash,
+                    width,
+                    height,
+                    ..
+                } => {
+                    // Images render as their caption (or a compact
+                    // marker) in flat text; the builder resolves the
+                    // blob itself via content hash.
+                    let marker = caption
+                        .clone()
+                        .unwrap_or_else(|| format!("[image {content_hash:016x}]"));
+                    let dims = match (width, height) {
+                        (Some(w), Some(h)) => format!(" ({w}×{h})"),
+                        _ => String::new(),
+                    };
+                    let content = format!("{marker}{dims}");
+                    let start = flat_text.chars().count();
+                    flat_text.push_str(&content);
+                    let end = flat_text.chars().count();
+                    resolved_elements.push(ResolvedElement::Text {
+                        content,
+                        flat_start: start,
+                        flat_end: end,
+                    });
+                }
                 CompoundElement::Span { span } => {
                     let source_text = fetcher(span.source_work_id())?;
                     let src_chars: Vec<char> = source_text.chars().collect();
@@ -478,16 +611,16 @@ pub struct SpanRange {
     pub content_len: usize,
     pub otree_position: usize,
     pub resolved_content: String,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub placed_at: u64,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub placed_by: Option<u64>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub source_changed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(feature = "serde", serde(tag = "type", rename_all = "snake_case"))]
 pub enum ResolvedElement {
     Text {
         content: String,
@@ -872,5 +1005,62 @@ mod tests {
         );
         assert_eq!(s, 0);
         assert_eq!(e, 3);
+    }
+
+    #[test]
+    fn compound_span_to_tumbler() {
+        let span = CompoundSpan::new(5, 10, 20);
+        let arr = super::super::tumbler::DocumentArrangement::new("alice.com", 5);
+        let t = span.to_tumbler(&arr);
+        assert_eq!(t.server(), "alice.com");
+        assert_eq!(t.path(), &[5, 10, 20]);
+    }
+
+    #[test]
+    fn compound_span_from_tumbler() {
+        let t = super::super::tumbler::XudanuTumbler::cross("alice.com", vec![5, 10, 20]);
+        let span = CompoundSpan::from_tumbler(&t).unwrap();
+        assert_eq!(span.source_work_id(), 5);
+        assert_eq!(span.char_start(), 10);
+        assert_eq!(span.char_end(), 20);
+    }
+
+    #[test]
+    fn compound_span_from_tumbler_too_short() {
+        let t = super::super::tumbler::XudanuTumbler::cross("alice.com", vec![5]);
+        assert!(CompoundSpan::from_tumbler(&t).is_none());
+    }
+
+    #[test]
+    fn compound_span_overlaps() {
+        let a = CompoundSpan::new(5, 10, 20);
+        let b = CompoundSpan::new(5, 15, 25);
+        let c = CompoundSpan::new(5, 20, 30);
+        let d = CompoundSpan::new(6, 10, 20);
+
+        assert!(a.overlaps(&b), "overlapping ranges same source");
+        assert!(!a.overlaps(&c), "adjacent ranges don't overlap");
+        assert!(!a.overlaps(&d), "different source doesn't overlap");
+    }
+
+    #[test]
+    fn compound_span_same_source() {
+        let a = CompoundSpan::new(5, 0, 10);
+        let b = CompoundSpan::new(5, 20, 30);
+        let c = CompoundSpan::new(6, 0, 10);
+
+        assert!(a.same_source(&b));
+        assert!(!a.same_source(&c));
+    }
+
+    #[test]
+    fn compound_span_tumbler_roundtrip() {
+        let span = CompoundSpan::new(42, 100, 200);
+        let arr = super::super::tumbler::DocumentArrangement::new("bob.com", 42);
+        let tumbler = span.to_tumbler(&arr);
+        let back = CompoundSpan::from_tumbler(&tumbler).unwrap();
+        assert_eq!(back.source_work_id(), 42);
+        assert_eq!(back.char_start(), 100);
+        assert_eq!(back.char_end(), 200);
     }
 }

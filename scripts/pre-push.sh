@@ -1,23 +1,32 @@
 #!/usr/bin/env bash
-# Pre-push validation: mirrors exactly what GitHub CI + Release workflows check.
-# Matches .github/workflows/ci.yml and .github/workflows/release.yml.
+# Pre-push validation: fast static checks. CI runs the full test suites.
+#
+# Rationale: the full lib test suite takes 10-15 min; CI runs it on every
+# push anyway (ci.yml), so running it in the hook duplicates work and makes
+# pushes painfully slow. Run tests explicitly before tagging/releasing:
 #
 # Usage:
-#   ./scripts/pre-push.sh           # full check (all tests + frontend build)
-#   ./scripts/pre-push.sh --quick   # skip integration tests and vite build
-#   ./scripts/pre-push.sh --release # also verify --release compiles
+#   ./scripts/pre-push.sh            # fast: scan + fmt + clippy + lint + tsc
+#   ./scripts/pre-push.sh --tests    # also run lib + integration tests
+#   ./scripts/pre-push.sh --quick    # skip vite build
+#   ./scripts/pre-push.sh --release  # also verify --release compiles
 set -euo pipefail
 
 QUICK=false
 RELEASE=false
+TESTS=false
 for arg in "$@"; do
     case "$arg" in
         --quick)   QUICK=true ;;
         --release) RELEASE=true ;;
+        --tests)   TESTS=true ;;
     esac
 done
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Resolve from the pushing worktree when invoked as a git hook (cwd is
+# the worktree root); fall back to the script's own location for manual
+# runs. Required because this repo is used through linked worktrees.
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 SRC_RUST="$REPO_ROOT/original-code/xanadugold/src-rust"
 WEB_APP="$REPO_ROOT/web/app"
 
@@ -38,15 +47,32 @@ if rg -q 'localStorage\.setItem.*password|localStorage\.setItem.*secret|localSto
 fi
 ok
 
-# ── 1. cargo fmt --check (ci.yml: fmt job) ──────────────────────────────────
-step "1/6. cargo fmt --check"
+# ── 1. cargo check with DEFAULT features (AGENTS.md convention) ────────────
+# The bare library build (default = []) must stay green — it broke for
+# ~3 months (May-Aug 2026, 378 accumulated errors) because nothing
+# exercised it. cargo check is fast (no codegen); failures here are
+# ungated serde/tracing/crypto references, fixable on the spot with
+# cfg_attr. The wasm target builds on the same foundation.
+step "1/8. cargo check (default features — AGENTS.md convention)"
+cd "$SRC_RUST"
+if cargo check --quiet 2>&1; then ok; else
+    echo ""
+    echo "FAIL: default-features build broken."
+    echo "Fix on the spot: gate the failing refs with"
+    echo '  #[cfg_attr(feature = "serde", serde(...))]  (attributes)'
+    echo '  #[cfg(feature = "server")]                  (server-only items)'
+    exit 1
+fi
+
+# ── 2. cargo fmt --check (ci.yml: fmt job) ──────────────────────────────────
+step "2/8. cargo fmt --check"
 cd "$SRC_RUST"
 if cargo fmt --check 2>&1; then ok; else
     echo ""; echo "FAIL: Run 'cargo fmt' to fix."; exit 1
 fi
 
-# ── 2. cargo clippy (ci.yml: clippy job) ────────────────────────────────────
-step "2/6. cargo clippy --features server"
+# ── 3. cargo clippy (ci.yml: clippy job) ────────────────────────────────────
+step "3/8. cargo clippy --features server"
 if cargo clippy --features server -- -W clippy::all \
     -A clippy::large-enum-variant \
     -A clippy::manual-range-contains \
@@ -58,25 +84,30 @@ else
 fi
 echo "(warnings above are informational — CI does not fail on them)"
 
-# ── 3. cargo test --lib (ci.yml + release.yml) ──────────────────────────────
-step "3/6. cargo test --features server --lib"
-if cargo test --features server --lib 2>&1; then ok; else
-    echo ""; echo "FAIL: Lib tests failed."; exit 1
+# ── 3. cargo test --lib (CI runs this on every push; opt in locally) ─────────
+if [ "$TESTS" = true ]; then
+    step "4/8. cargo test --features server --lib"
+    if cargo test --features server --lib 2>&1; then ok; else
+        echo ""; echo "FAIL: Lib tests failed."; exit 1
+    fi
+else
+    step "4/8. cargo test --features server --lib"
+    skip "(CI runs tests; use --tests to run locally)"
 fi
 
-# ── 4. cargo test --test integration (stricter than CI) ─────────────────────
-if [ "$QUICK" = true ]; then
-    step "4/6. cargo test --features server --test integration"
-    skip "(--quick mode)"
-else
-    step "4/6. cargo test --features server --test integration"
+# ── 4. cargo test --test integration (opt in via --tests) ───────────────────
+if [ "$TESTS" = true ]; then
+    step "5/8. cargo test --features server --test integration"
     if cargo test --features server --test integration 2>&1; then ok; else
         echo ""; echo "FAIL: Integration tests failed."; exit 1
     fi
+else
+    step "5/8. cargo test --features server --test integration"
+    skip "(CI runs tests; use --tests to run locally)"
 fi
 
 # ── 5. ESLint with security rules (catches credential leaks, eval, etc.) ─────
-step "5/8. ESLint (security + recommended)"
+step "6/8. ESLint (security + recommended)"
 cd "$WEB_APP"
 LINT_OUT=$(npx eslint . 2>&1 || true)
 if echo "$LINT_OUT" | grep -q "security/"; then
@@ -90,7 +121,7 @@ fi
 ok
 
 # ── 6. TypeScript type check (release.yml: tsc -b) ───────────────────────────
-step "6/8. TypeScript type check (tsc -b)"
+step "7/8. TypeScript type check (tsc -b)"
 cd "$WEB_APP"
 if npx tsc -b 2>&1; then ok; else
     echo ""; echo "FAIL: TypeScript errors. These WILL fail the release build."; exit 1
@@ -98,12 +129,19 @@ fi
 
 # ── 6. Frontend build (release.yml: vite build) ─────────────────────────────
 if [ "$QUICK" = true ]; then
-    step "7/8. Frontend build (vite build)"
+    step "8/8. Frontend build (vite build)"
     skip "(--quick mode)"
 else
-    step "7/8. Frontend build (vite build)"
+    step "8/8. Frontend build (vite build)"
     if npx vite build 2>&1; then ok; else
         echo ""; echo "FAIL: Vite build failed. This WILL fail the release build."; exit 1
+    fi
+    # Vite empties the output dir — the classic client's deployed
+    # bundle lives inside it and must be restored after every app
+    # build, or the server's classic-first landing silently breaks.
+    if [ -d "$REPO_ROOT/web/classic/dist" ]; then
+        rsync -a --delete "$REPO_ROOT/web/classic/dist/" "$REPO_ROOT/web/app/dist/classic/"
+        echo "classic client restored into web/app/dist/classic"
     fi
 fi
 

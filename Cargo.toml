@@ -22,7 +22,7 @@ xudanu-core = { path = "crates/core" }
 xudanu-signing = { path = "crates/signing" }
 xudanu-provenance = { path = "crates/provenance" }
 xudanu-sync = { path = "crates/sync" }
-ed25519-dalek = { version = "2", features = ["serde"] }
+ed25519-dalek = { version = "3", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 sha2 = "0.10"

@@ -1,481 +1,94 @@
-const PROTOCOL_VERSION = 2;
+import {
+  cacheDocument,
+  getCachedDocument,
+  setCachedStarred,
+} from "../offline-cache";
+import { storageGet, storageSet, storageRemove } from "../safe-storage";
+import { PROTOCOL_VERSION, extractValue, LICENSES } from "./protocol";
+import { EditSyncEngine, type TextDeltaSource } from "./edit-sync";
+import { rebasePosition, rebaseSpan } from "./position-transform";
+import {
+  enqueueAnnotationOp,
+  pendingAnnotationOps,
+  removePendingOp,
+  replacePendingOps,
+  mergePendingAnnotations,
+  type PendingAnnotationOp,
+} from "./annotation-queue";
+import type { TextDeltaOp } from "./text_buffer";
+import type {
+  PaginatedWorkList,
+  AwarenessState,
+  OutlineEntry,
+  SearchMatchItem,
+  SearchResult,
+  GlobalSearchResultItem,
+  FederatedSearchResultEntry,
+  GlobalSearchResults,
+  GotoResult,
+  ContentMatch,
+  AttributionSpan,
+  AttributionLogStatus,
+  HistoricalAuthor,
+  HistoricalAuthorEntry,
+  SourceDetectResult,
+  SourcePatternEntry,
+  WhoAmIEntry,
+  LlmUsageSummary,
+  LinkEntry,
+  ProvenanceHop,
+  SpanRangePayload,
+  RangeElementPayload,
+  RevisionComparePayload,
+  SuggestionCardPayload,
+  WorkSummary,
+  WorkVersionTimeline,
+  PassageComposition,
+  CrossServerRefPayload,
+  SharedRegion,
+  WorkDiffResult,
+  BacklinkEntry,
+  LinkTypeInfo,
+  LinkQuerySpec,
+  AgainHop,
+  CrossServerBacklinkPayload,
+  AnnotationEntry,
+  DetectorInfo,
+  WorkListEntry,
+  WorkKind,
+  LlmConnectionProposal,
+  LlmProposalResult,
+  SaveState,
+  License,
+  RevisionMeta,
+  BlobMeta,
+  BlobEntry,
+  WorkGraphPayload,
+  TrailPayload,
+  SkillClaimEntry,
+  SkillClaimRetractResult,
+  SkillListResult,
+  ChangeHighlight
+} from "./protocol";
 
-export interface AwarenessState {
-  session_id: number;
-  user_name: string;
-  cursor: { index: number } | null;
-  selection: { start: number; end: number } | null;
-  is_typing: boolean;
-}
-
-export interface OutlineEntry {
-  level: number;
-  text: string;
-  line: number;
-  char_offset: number;
-}
-
-export interface SearchMatchItem {
-  char_offset: number;
-  line: number;
-  context: string;
-}
-
-export interface SearchResult {
-  matches: SearchMatchItem[];
-  totalMatches: number;
-}
-
-export interface GlobalSearchResultItem {
-  work_id: number;
-  title?: string;
-  owner?: number;
-  revision_count: number;
-  matches: SearchMatchItem[];
-}
-
-export interface GlobalSearchResults {
-  results: GlobalSearchResultItem[];
-  totalWorksMatched: number;
-}
-
-export interface GotoResult {
-  line: number;
-  charOffset: number;
-  context: string;
-  contextStartLine: number;
-}
-
-export interface ContentMatch {
-  fossil_id: number;
-  edition_be_id: number;
-  is_direct: boolean;
-  work_be_id?: number;
-  title?: string;
-}
-
-export interface AttributionSpan {
-  start: number;
-  end: number;
-  author_public_key: number[];
-  author_display_name: string | null;
-  author_club_id: number | null;
-  signature_valid: boolean;
-  timestamp: number;
-  server_id: number[];
-  author_type: string | null;
-  llm_model: string | null;
-  historical_author_id: number | null;
-  source_work_id?: number | null;
-  transcluded_by_name?: string | null;
-  transcluded_by_club_id?: number | null;
-  provenance_chain?: ProvenanceHop[] | null;
-}
-
-export interface AttributionLogStatus {
-  entry_count: number;
-  chain_valid: boolean;
-  last_sequence: number;
-  has_log: boolean;
-}
-
-export interface HistoricalAuthor {
-  be_id: number;
-  name: string;
-  display_name: string;
-  birth_year: number | null;
-  death_year: number | null;
-  external_ids: Record<string, string>;
-  source_bibliography: string;
-}
-
-export interface HistoricalAuthorEntry {
-  be_id: number;
-  name: string;
-  display_name: string;
-  birth_year: number | null;
-  death_year: number | null;
-}
-
-export interface SourceDetectResult {
-  source_type: string;
-  detected: boolean;
-  content_start_line: number;
-  content_end_line: number;
-  total_lines: number;
-  metadata: Record<string, string>;
-}
-
-export interface SourcePatternEntry {
-  source_type: string;
-  display_name: string;
-}
-
-export interface WhoAmIEntry {
-  club_id: number;
-  display_name: string;
-  verifying_key?: string;
-  clubs?: [number, string][];
-}
-
-export interface LlmUsageSummary {
-  total_requests: number;
-  total_prompt_chars: number;
-  total_response_chars: number;
-  by_feature: Record<string, { count: number; prompt_chars: number; response_chars: number }>;
-}
-
-export interface LinkEntry {
-  link_id: number;
-  origin: number;
-  destination: number;
-  origin_ref: HyperRefPayload | null;
-  destination_ref: HyperRefPayload | null;
-  // Ghost metadata (server-side archive state + title + owner per endpoint).
-  origin_archived?: boolean;
-  origin_title?: string | null;
-  origin_owner?: number | null;
-  destination_archived?: boolean;
-  destination_title?: string | null;
-  destination_owner?: number | null;
-  link_types?: number[];
-}
-
-export interface ProvenanceHop {
-  source_work_id: number;
-  link_id: number;
-  source_work_title?: string | null;
-  source_author_name?: string | null;
-  dest_work_id?: number;
-}
-
-export interface CompoundSpanPayload {
-  source_work_id: number;
-  char_start: number;
-  char_end: number;
-}
-
-export interface SpanRangePayload {
-  source_work_id: number;
-  char_start: number;
-  char_end: number;
-  flat_start: number;
-  flat_end: number;
-  content_len: number;
-  otree_position?: number;
-  resolved_content?: string;
-  placed_at?: number;
-  placed_by?: number | null;
-  source_changed?: boolean;
-}
-
-export type RangeElementPayload =
-  | { type: "text"; text: string }
-  | { type: "transclusion"; transclusion_source: number; transclusion_start: number; transclusion_end: number }
-  | { type: "blob"; blob_hash: number; blob_mime: string; blob_size: number; blob_width?: number; blob_height?: number; blob_caption?: string };
-
-export interface AuthorContribution {
-  club_id: number;
-  display_name: string;
-  char_count: number;
-  percentage: number;
-  author_type: string | null;
-}
-
-export interface ReusedInDoc {
-  work_id: number;
-  title: string;
-  shared_char_count: number;
-}
-
-export interface WorkSummary {
-  unique_sources: number;
-  unique_authors: number;
-  version_count: number;
-  char_count: number;
-  author_contributions: AuthorContribution[];
-  reused_in_count: number;
-  reused_in_docs: ReusedInDoc[];
-}
-
-export interface RevisionMeta {
-  revision: number;
-  char_count: number;
-  author_club_id: number | null;
-  author_display_name: string | null;
-  author_type: string | null;
-}
-
-export interface WorkVersionTimeline {
-  revisions: RevisionMeta[];
-}
-
-export interface CompositionLayer {
-  revision: number;
-  author_club_id: number | null;
-  author_display_name: string | null;
-  text: string;
-  operation: string;
-}
-
-export interface PassageComposition {
-  layers: CompositionLayer[];
-}
-
-export interface CrossServerRefPayload {
-  tumbler: string;
-  origin_server_id?: number;
-  origin_server_address?: string | null;
-  content_hash: string;
-  mime_type?: string;
-  byte_size?: number;
-  origin_author: string;
-  origin_author_key: string;
-  origin_server_sig?: string;
-  fetched_at?: number;
-  excerpt?: string;
-}
-
-export interface HyperRefPayload {
-  kind: string;
-  work_context: number | null;
-  original_context: number | null;
-  excerpt: string | null;
-  provenance_chain?: ProvenanceHop[];
-  start_position?: number | null;
-  end_position?: number | null;
-  cross_server_ref?: CrossServerRefPayload | null;
-}
-
-export interface SharedRegion {
-  work_a: number;
-  start_a: number;
-  end_a: number;
-  work_b: number;
-  start_b: number;
-  end_b: number;
-  text: string;
-}
-
-export interface WorkDiffResult {
-  shared: Array<{
-    start_a: number;
-    end_a: number;
-    start_b: number;
-    end_b: number;
-    text: string;
-  }>;
-  changed_a: [number, number][];
-  changed_b: [number, number][];
-  text_len_a: number;
-  text_len_b: number;
-  coverage: number;
-}
-
-export interface BacklinkEntry {
-  source_work_id: number;
-  link_id: number;
-  link_type: string;
-  excerpt?: string;
-  title?: string;
-}
-
-export interface LinkTypeInfo {
-  type_id: number;
-  name: string;
-}
-
-export interface AgainHop {
-  work_id: number;
-  work_title: string;
-  element_text: string;
-  author_name: string;
-  author_type: string;
-  is_original: boolean;
-}
-
-export interface CrossServerBacklinkPayload {
-  target_work_id: number;
-  origin_server_address: string;
-  origin_server_name: string;
-  origin_work_id: string;
-  origin_work_title: string;
-  excerpt: string;
-  link_type: string;
-  received_at: number;
-}
-
-export interface AnnotationEntry {
-  annotation_id: number;
-  kind: string;
-  payload: string;
-  char_start: number;
-  char_end: number;
-  created_by: number | null;
-  created_by_name: string | null;
-  created_at?: number;
-  is_private?: boolean;
-}
-
-export interface TransclusionMarker {
-  start: number;
-  end: number;
-  linkId: number;
-  direction: "outgoing" | "incoming";
-  otherWorkId: number;
-  otherWorkTitle: string;
-  color: string;
-  excerpt?: string;
-  provenanceChain?: ProvenanceHop[];
-  linkTypeId?: number;
-  otherWorkIsArchived?: boolean;
-  otherWorkOwner?: number | null;
-  crossServerRef?: { tumbler: string; contentHash: string } | null;
-}
-
-export interface WorkListEntry {
-  work_id: number;
-  owner: number | null;
-  revision_count: number;
-  is_grabbed: boolean;
-  title: string;
-  read_club: number | null;
-  is_source?: boolean;
-  content_start_line?: number;
-  content_end_line?: number;
-  source_author_id?: number;
-  source_edition_info?: string;
-  is_starred?: boolean;
-  updated_at?: number;
-}
-
-export type WorkKind = "document" | "note" | "person" | "concept" | "collection" | "commentary" | "book";
-
-export type SaveState = "idle" | "saving" | "saved" | "error";
-
-export type License = "all-rights-reserved" | "transcopyright" | "cc-by" | "cc-by-sa" | "public-domain";
-
-export const LICENSES: { value: License; label: string; short: string; url: string | null }[] = [
-  { value: "all-rights-reserved", label: "All Rights Reserved", short: "\u00A9", url: null },
-  { value: "transcopyright", label: "Transcopyright", short: "TCo", url: "https://xanadu.com/xuTco.html" },
-  { value: "cc-by", label: "CC-BY (Attribution)", short: "CC-BY", url: "https://creativecommons.org/licenses/by/4.0/" },
-  { value: "cc-by-sa", label: "CC-BY-SA (Share-Alike)", short: "CC-BY-SA", url: "https://creativecommons.org/licenses/by-sa/4.0/" },
-  { value: "public-domain", label: "Public Domain (CC0)", short: "CC0", url: "https://creativecommons.org/publicdomain/zero/1.0/" },
-];
-
-export interface RevisionMeta {
-  revision_id: number;
-  parent?: number;
-  created_at: number;
-  created_by?: number;
-  description?: string;
-  is_notable: boolean;
-  char_count: number;
-  change_summary?: string;
-}
-
-export interface BlobMeta {
-  content_hash: number[] | number;
-  byte_size: number;
-  mime_type: string;
-  preview_hash?: number[] | number | null;
-  width?: number | null;
-  height?: number | null;
-}
-
-export interface BlobEntry {
-  char_position: number;
-  content_hash: number;
-  mime_type: string;
-  byte_size: number;
-  width?: number | null;
-  height?: number | null;
-  caption?: string | null;
-}
-
-export function blobHashToU64(hash: number[] | number): number {
-  if (typeof hash === "number") return hash;
-  if (Array.isArray(hash) && hash.length >= 8) {
-    let result = 0;
-    for (let i = 0; i < 8; i++) {
-      result = result * 256 + (hash[i] || 0);
-    }
-    return result;
-  }
-  return 0;
-}
-
-export interface GraphNode {
-  work_id: number;
-  title: string;
-  is_starred: boolean;
-  is_source: boolean;
-  revision_count: number;
-  author_type?: string;
-  kind?: WorkKind;
-  license?: License;
-}
-
-export interface GraphEdge {
-  source: number;
-  target: number;
-  edge_type: string;
-  weight: number;
-}
-
-export interface WorkGraphPayload {
-  nodes: GraphNode[];
-  edges: GraphEdge[];
-}
-
-export interface TrailStop {
-  work_id: number;
-  char_start?: number;
-  char_end?: number;
-  note?: string;
-  title: string;
-  server_domain?: string;
-}
-
-export interface TrailPayload {
-  trail_id: number;
-  name: string;
-  introduction?: string;
-  categories?: string[];
-  published?: boolean;
-  owner_club: number;
-  stops: TrailStop[];
-  created_at: number;
-  updated_at: number;
-}
+export * from "./protocol";
+export * from "./edit-sync";
 
 type IdentityListener = (identity: WhoAmIEntry | null) => void;
 
 type ResponseHandler = (value: unknown, isError: boolean) => void;
 
-export interface ChangeHighlight {
-  start: number;
-  end: number;
-  timestamp: number;
-  author: string;
-}
-
 export class CrdtSyncClient {
   private ws: WebSocket | null = null;
   private requestId = 0;
   private pending = new Map<number, ResponseHandler>();
-  private text = "";
-  private textListeners = new Set<(text: string) => void>();
+  private accessDeniedListeners = new Set<(workId: number) => void>();
   private awarenessListeners = new Set<(states: AwarenessState[]) => void>();
   private connectionListeners = new Set<(connected: boolean) => void>();
   private contentMatchListeners = new Set<(match: ContentMatch) => void>();
-  private changeHighlightListeners = new Set<(changes: ChangeHighlight[]) => void>();
   private compoundSourceListeners = new Set<(compoundWorkId: number, sourceWorkId: number) => void>();
-  private saveStateListeners = new Set<(state: SaveState) => void>();
-  private saveState: SaveState = "idle";
-  private saveStateTimer: ReturnType<typeof setTimeout> | null = null;
-  private recentChanges: ChangeHighlight[] = [];
   private identityListeners = new Set<IdentityListener>();
+  private workOpenedListeners = new Set<(workId: number) => void>();
   private connected = false;
   private disposed = false;
   private connecting = false;
@@ -491,21 +104,164 @@ export class CrdtSyncClient {
   private url: string;
   private workBeId: number;
   private sessionId: number | null = null;
+  /** Server-side masked SessionId for this connection (learned from
+   * the awareness echo); differs from the session_connect id. */
+  private serverSessionId: number | null = null;
 
   getSessionId(): number | null {
     return this.sessionId;
   }
-  private crdtReady = false;
-  private deltaInFlight = false;
-  private pendingServerText: string | null = null;
   private crdtOpenedThisConnection = false;
   currentIdentity: WhoAmIEntry | null = null;
   private isAdmin = false;
+  private openWorkTitle = "";
+  private currentStarred = false;
   private skipCrdt = false;
+  /** FR-69 S2: last known edit permission — survives disconnects. */
+  private lastCanEdit = false;
+
+  /** The text/delta/offline sync engine: text state, the
+   * one-in-flight delta queue, the echo-race guard, offline
+   * persistence — everything WebSocket-free behind EditSyncHost. */
+  private readonly engine: EditSyncEngine;
 
   constructor(url: string, workBeId: number) {
     this.url = url;
     this.workBeId = workBeId;
+    this.engine = new EditSyncEngine({
+      sendRequest: (op, payload) => this.sendRequest(op, payload),
+      isSocketOpen: () => !!this.ws && this.ws.readyState === WebSocket.OPEN,
+      isConnected: () => this.connected,
+      getWorkBeId: () => this.workBeId,
+      getCacheMeta: () => ({ title: this.openWorkTitle, starred: this.currentStarred }),
+    });
+    // Cursor rebase (step 1): every visible text transition shifts
+    // displayed remote carets so they track the same characters
+    // instead of floating mid-word after concurrent edits.
+    this.engine.onTextDeltaApplied((ops) => {
+      this.rebaseAwarenessCursors(ops);
+      this.rebasePendingAnnotations(ops);
+    });
+  }
+
+  /** Pending annotation ops for the currently open work (offline
+   * creates/deletes awaiting replay). Mirror of the persisted
+   * queue — rebased through text deltas so spans stay anchored to
+   * the text that lands after the reconnect merge. */
+  private pendingAnnotationOps: PendingAnnotationOp[] = [];
+  private pendingAnnotationsLoadedFor: number | null = null;
+
+  private async loadPendingAnnotations(workId: number): Promise<void> {
+    if (this.pendingAnnotationsLoadedFor === workId) return;
+    this.pendingAnnotationsLoadedFor = workId;
+    this.pendingAnnotationOps = await pendingAnnotationOps(workId);
+  }
+
+  private async persistPendingAnnotations(): Promise<void> {
+    if (this.pendingAnnotationsLoadedFor === null) return;
+    await replacePendingOps(this.pendingAnnotationsLoadedFor, this.pendingAnnotationOps);
+  }
+
+  private async enqueuePendingAnnotation(op: PendingAnnotationOp): Promise<void> {
+    if (!this.pendingAnnotationOps.some((e) => e.id === op.id)) {
+      this.pendingAnnotationOps.push(op);
+      await enqueueAnnotationOp(op);
+    }
+  }
+
+  /** Rebase pending annotation spans through a text delta (same
+   * own-your-characters policy as overlays). */
+  private rebasePendingAnnotations(ops: import("./text_buffer").TextDeltaOp[]): void {
+    if (this.pendingAnnotationOps.length === 0) return;
+    let changed = false;
+    this.pendingAnnotationOps = this.pendingAnnotationOps.map((p) => {
+      if (p.kind !== "create" || p.char_start === undefined) return p;
+      const r = rebaseSpan({ start: p.char_start, end: p.char_end ?? p.char_start }, ops);
+      if (r.start !== p.char_start || r.end !== p.char_end) {
+        changed = true;
+        return { ...p, char_start: r.start, char_end: r.end };
+      }
+      return p;
+    });
+    if (changed) void this.persistPendingAnnotations();
+  }
+
+  /** Replay queued annotation ops to the server (reconnect/open).
+   * Client-supplied ids make creates idempotent; a delete that
+   * targets an annotation the server never saw simply drops. */
+  async replayPendingAnnotations(): Promise<void> {
+    if (!this.isConnected() || this.pendingAnnotationOps.length === 0) return;
+    const workId = this.pendingAnnotationsLoadedFor;
+    if (workId === null) return;
+    const queue = [...this.pendingAnnotationOps];
+    for (const op of queue) {
+      try {
+        if (op.kind === "create") {
+          await this.sendRequest("annotation_create", {
+            work_id: op.work_id,
+            annotation_id: op.annotation_id,
+            kind: op.ann_kind,
+            payload: op.payload,
+            char_start: op.char_start,
+            char_end: op.char_end,
+            is_private: op.is_private ?? false,
+          });
+        } else {
+          await this.sendRequest("annotation_delete", {
+            work_id: op.work_id,
+            annotation_id: op.annotation_id,
+          });
+        }
+      } catch (e) {
+        const msg = String((e as Error)?.message || e || "");
+        if (msg.includes("WebSocket not open") || msg.includes("connection closed")) {
+          return; // offline again — keep the queue for the next open
+        }
+        // Only delete-of-a-vanished-annotation is genuinely permanent.
+        // Auth errors (public session vs logged-in), validation races,
+        // anything else: KEEP the op queued and retry on a later open.
+        // Dropping on transient errors silently destroyed offline
+        // formatting (observed: heading/code_block styles lost after
+        // navigation — replay hit not-authorized and discarded).
+        if (op.kind === "delete" && (msg.includes("not found") || msg.includes("no such"))) {
+          console.warn("[crdt] pending annotation delete target gone, dropping:", msg);
+        } else {
+          console.warn("[crdt] pending annotation replay deferred (will retry):", msg);
+          continue;
+        }
+      }
+      this.pendingAnnotationOps = this.pendingAnnotationOps.filter((e) => e.id !== op.id);
+      await removePendingOp(op.id);
+    }
+  }
+
+  /** Rebase remote cursors/selections through a text delta and
+   * re-emit awareness. Approximate by design (no version vectors on
+   * awareness traffic): positions are rebased against deltas that
+   * arrive AFTER the cursor was received; a peer's re-send can
+   * momentarily overwrite with their un-rebased index until their
+   * next update — strictly better than never rebasing. */
+  private rebaseAwarenessCursors(ops: TextDeltaOp[]): void {
+    if (this.awarenessMap.size === 0) return;
+    let changed = false;
+    for (const [sid, st] of this.awarenessMap) {
+      const cursor = st.cursor
+        ? { index: rebasePosition(st.cursor.index, ops, "right") }
+        : st.cursor;
+      const selection = st.selection
+        ? {
+            start: rebasePosition(st.selection.start, ops, "right"),
+            end: rebasePosition(st.selection.end, ops, "right"),
+          }
+        : st.selection;
+      if (cursor !== st.cursor || selection !== st.selection) {
+        this.awarenessMap.set(sid, { ...st, cursor, selection });
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.awarenessListeners.forEach((cb) => cb(Array.from(this.awarenessMap.values())));
+    }
   }
 
   setSkipCrdt(skip: boolean): void {
@@ -522,9 +278,17 @@ export class CrdtSyncClient {
     const wsUrl = `${this.url}?format=json&version=${PROTOCOL_VERSION}`;
 
     fetch("/csrf-token")
-      .then((r) => r.ok ? r.json() : Promise.reject(new Error("csrf disabled")))
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error("csrf disabled"))))
       .then((d) => {
-        if (gen !== this.generation) return;
+        if (gen !== this.generation) {
+          // A disconnect() bumped the generation mid-fetch: this client
+          // is dead. Clear the guard so a future connect() (should this
+          // client be reused) isn't locked out forever — the historical
+          // bug: leaving connecting=true here stranded every later
+          // connect at the guard, while orphan timers kept firing.
+          this.connecting = false;
+          return;
+        }
         if (d.csrf_token) {
           this.openWs(wsUrl + "&csrf_token=" + encodeURIComponent(d.csrf_token));
         } else {
@@ -532,7 +296,10 @@ export class CrdtSyncClient {
         }
       })
       .catch(() => {
-        if (gen !== this.generation) return;
+        if (gen !== this.generation) {
+          this.connecting = false;
+          return;
+        }
         this.openWs(wsUrl);
       });
   }
@@ -568,9 +335,9 @@ export class CrdtSyncClient {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
-    if (this.crdtReady && this.sessionId !== null) {
+    if (this.engine.crdtReady && this.sessionId !== null) {
       this.sendRequest("crdt_sync_close", { work_id: this.workBeId });
-      this.crdtReady = false;
+      this.engine.crdtReady = false;
     }
     this.ws?.close();
     this.ws = null;
@@ -578,30 +345,40 @@ export class CrdtSyncClient {
   }
 
   getText(): string {
-    return this.text;
+    return this.engine.getText();
   }
 
   setText(newText: string): void {
-    const oldText = this.text;
-    if (newText === oldText) return;
-    this.text = newText;
-
-    if (this.crdtReady) {
-      this.sendTextDelta(oldText, newText);
-    }
-
-    this.textListeners.forEach((cb) => cb(newText));
+    this.engine.setText(newText);
   }
 
   setTextLocal(newText: string): void {
-    if (newText === this.text) return;
-    this.text = newText;
-    this.textListeners.forEach((cb) => cb(newText));
+    this.engine.setTextLocal(newText);
+  }
+
+  /** Server-authoritative text adoption — the open/reconnect flows
+   * and tests reach through to the engine here. */
+  adoptServerText(t: string): void {
+    this.engine.adoptServerText(t);
+  }
+
+  get offlineReading(): boolean {
+    return this.engine.offlineReading;
   }
 
   onTextChange(cb: (text: string) => void): () => void {
-    this.textListeners.add(cb);
-    return () => { this.textListeners.delete(cb); };
+    return this.engine.onTextChange(cb);
+  }
+
+  /** Fired when a text edit is ACKNOWLEDGED by the server — the
+   * authoritative "this change is now real" moment. */
+  onEditCommit(cb: (info: { inserted: number; deleted: number; net: number; total: number }) => void): () => void {
+    return this.engine.onEditCommit(cb);
+  }
+
+  onAccessDenied(cb: (workId: number) => void): () => void {
+    this.accessDeniedListeners.add(cb);
+    return () => { this.accessDeniedListeners.delete(cb); };
   }
 
   onAwarenessChange(cb: (states: AwarenessState[]) => void): () => void {
@@ -621,8 +398,24 @@ export class CrdtSyncClient {
   }
 
   onChangeHighlights(cb: (changes: ChangeHighlight[]) => void): () => void {
-    this.changeHighlightListeners.add(cb);
-    return () => { this.changeHighlightListeners.delete(cb); };
+    return this.engine.onChangeHighlights(cb);
+  }
+
+  /** Fired at the true end of every successful tryOpenWork — both
+   * the initial connection open and switchWork re-opens. This is
+   * the moment per-work span data may load; switchWork's promise
+   * alone is wrong (the same-work early-return resolves before the
+   * session handshake has even completed — annotationList then ran
+   * against a half-born session and came back empty). */
+  onWorkOpened(cb: (workId: number) => void): () => void {
+    this.workOpenedListeners.add(cb);
+    return () => { this.workOpenedListeners.delete(cb); };
+  }
+
+  /** Fires once per visible text transition (local/remote/server)
+   * with the delta ops — the seam overlay rebasing consumes. */
+  onTextDeltaApplied(cb: (ops: TextDeltaOp[], source: TextDeltaSource) => void): () => void {
+    return this.engine.onTextDeltaApplied(cb);
   }
 
   onCompoundSourceChange(cb: (compoundWorkId: number, sourceWorkId: number) => void): () => void {
@@ -631,22 +424,11 @@ export class CrdtSyncClient {
   }
 
   onSaveStateChange(cb: (state: SaveState) => void): () => void {
-    this.saveStateListeners.add(cb);
-    return () => { this.saveStateListeners.delete(cb); };
+    return this.engine.onSaveStateChange(cb);
   }
 
   getSaveState(): SaveState {
-    return this.saveState;
-  }
-
-  private setSaveState(state: SaveState): void {
-    if (this.saveState === state) return;
-    this.saveState = state;
-    if (this.saveStateTimer) {
-      clearTimeout(this.saveStateTimer);
-      this.saveStateTimer = null;
-    }
-    this.saveStateListeners.forEach((cb) => cb(state));
+    return this.engine.getSaveState();
   }
 
   async subscribeContentWorks(targetId: number): Promise<number> {
@@ -753,6 +535,12 @@ export class CrdtSyncClient {
       results: (val.results as GlobalSearchResultItem[]) || [],
       totalWorksMatched: (val.total_works_matched as number) || 0,
     };
+  }
+
+  async federatedSearch(query: string): Promise<FederatedSearchResultEntry[]> {
+    const resp = await this.sendRequest("federated_search", { query });
+    const val = extractValue(resp) as Record<string, unknown>;
+    return (val.results as FederatedSearchResultEntry[]) || [];
   }
 
   async workGoto(workId: number, line?: number, char?: number): Promise<GotoResult> {
@@ -959,12 +747,52 @@ export class CrdtSyncClient {
     return (val.patterns as SourcePatternEntry[]) || [];
   }
 
-  async fetchWorkList(): Promise<WorkListEntry[]> {
-    const resp = await this.sendRequest("work_list", { limit: 1000 });
+  /** One page of the work list. The wire protocol is pagination-native
+   * (PaginatedWorkList: entries + total_count + has_more); the
+   * sidebar consumes fetchWorkList (all pages) today — windowing is
+   * FR-154. */
+  async fetchWorkListPage(offset = 0, limit = 1000): Promise<PaginatedWorkList> {
+    const resp = await this.sendRequest("work_list", { offset, limit });
     const val = extractValue(resp);
-    if (Array.isArray(val)) return val as WorkListEntry[];
-    const rec = val as Record<string, unknown>;
-    return (rec.entries as WorkListEntry[]) || (rec.work_list as WorkListEntry[]) || (rec.value as WorkListEntry[]) || [];
+    const rec = (val ?? {}) as Record<string, unknown>;
+    const entries: WorkListEntry[] = Array.isArray(val)
+      ? (val as WorkListEntry[])
+      : (rec.entries as WorkListEntry[])
+        || (rec.work_list as WorkListEntry[])
+        || (rec.value as WorkListEntry[])
+        || [];
+    return {
+      entries,
+      total_count: (rec.total_count as number) ?? entries.length,
+      has_more: rec.has_more === true,
+    };
+  }
+
+  async fetchWorkList(): Promise<WorkListEntry[]> {
+    // Page until the server says done — the old single-request form
+    // silently truncated at 1,000 works (FR-154 bug 1: 90% of a 10k
+    // library invisible, has_more discarded). Bound: 100 pages x
+    // 1,000 = MAX_WORK_COUNT (100,000) server-side.
+    const all: WorkListEntry[] = [];
+    const PAGE = 1000;
+    let offset = 0;
+    for (let page = 0; page < 100; page++) {
+      const { entries, has_more } = await this.fetchWorkListPage(offset, PAGE);
+      all.push(...entries);
+      if (entries.length === 0) break;
+      // Accumulate by entries actually received — servers may cap
+      // page sizes below the requested limit, and a fixed stride
+      // would skip whatever a short page omitted.
+      offset += entries.length;
+      if (!has_more) break;
+    }
+    // Feed the offline mirror's star pinning + title for the open work.
+    const mine = all.find((w) => w.work_id === this.workBeId);
+    if (mine) {
+      this.openWorkTitle = mine.title || "";
+      this.currentStarred = !!mine.is_starred;
+    }
+    return all;
   }
 
   async linkCreate(
@@ -972,6 +800,8 @@ export class CrdtSyncClient {
     destination: number,
     originRef?: { excerpt: string; start: number; end: number },
     destinationRef?: { excerpt: string; start: number; end: number },
+    homeDocument?: number,
+    linkTypes?: number[],
   ): Promise<number> {
     const payload: Record<string, unknown> = { origin, destination };
     if (originRef) {
@@ -996,7 +826,44 @@ export class CrdtSyncClient {
         end_position: destinationRef.end,
       };
     }
+    if (homeDocument !== undefined && homeDocument !== null) {
+      payload.home_document = homeDocument;
+    }
+    if (linkTypes && linkTypes.length > 0) {
+      payload.link_types = linkTypes;
+    }
     const resp = await this.sendRequest("link_create", payload);
+    return extractValue(resp) as number;
+  }
+
+  /** FR-71: create an OPEN-ENDED link — tethered to `origin`
+   * (optionally to a passage), the other end reserved for later
+   * completion via linkAddEnd("RightEnd", …). */
+  async linkCreateOpen(
+    origin: number,
+    originRef?: { excerpt: string; start: number; end: number },
+    linkTypes?: number[],
+    homeDocument?: number,
+  ): Promise<number> {
+    const payload: Record<string, unknown> = { origin };
+    if (originRef) {
+      payload.origin_ref = {
+        kind: "single",
+        work_context: origin,
+        original_context: null,
+        path_context: null,
+        excerpt: originRef.excerpt,
+        start_position: originRef.start,
+        end_position: originRef.end,
+      };
+    }
+    if (linkTypes && linkTypes.length > 0) {
+      payload.link_types = linkTypes;
+    }
+    if (homeDocument !== undefined && homeDocument !== null) {
+      payload.home_document = homeDocument;
+    }
+    const resp = await this.sendRequest("link_create_open", payload);
     return extractValue(resp) as number;
   }
 
@@ -1038,6 +905,22 @@ export class CrdtSyncClient {
     return extractValue(resp) as LinkEntry;
   }
 
+  async duplicateWork(workId: number): Promise<number> {
+    const resp: unknown = await this.sendRequest("work_duplicate", { work_id: workId });
+    const r = resp as { value?: { value?: { work_id?: number } | number } | number } | number;
+    const outer = (r as { value?: { value?: unknown } | unknown })?.value;
+    const inner =
+      typeof outer === "object" && outer !== null
+        ? (outer as { value?: unknown }).value ?? outer
+        : outer;
+    if (typeof inner === "number") return inner;
+    if (typeof inner === "object" && inner !== null) {
+      const wid = (inner as { work_id?: unknown }).work_id;
+      if (typeof wid === "number") return wid;
+    }
+    throw new Error("duplicateWork: unexpected response");
+  }
+
   async linkListForWork(workId: number): Promise<LinkEntry[]> {
     const resp = await this.sendRequest("link_list_for_work", { work_id: workId });
     const val = extractValue(resp);
@@ -1052,6 +935,115 @@ export class CrdtSyncClient {
 
   async linkSetTypes(linkId: number, linkTypes: number[]): Promise<void> {
     await this.sendRequest("link_set_types", { link_id: linkId, link_types: linkTypes });
+  }
+
+  /** FR-85 Phase 3: mark (or clear with null) a link as a response
+   * to another link. Makes argument chains exact — no heuristic. */
+  async linkSetRespondsTo(linkId: number, respondsTo: number | null): Promise<void> {
+    await this.sendRequest("link_set_responds_to", {
+      link_id: linkId,
+      responds_to: respondsTo,
+    });
+  }
+
+  async linkAddEnd(
+    linkId: number,
+    endName: string,
+    endRef: { workContext: number; excerpt?: string; start?: number | null; end?: number | null },
+  ): Promise<void> {
+    await this.sendRequest("link_add_end", {
+      link_id: linkId,
+      end_name: endName,
+      end_ref: {
+        kind: "single",
+        work_context: endRef.workContext,
+        original_context: null,
+        path_context: null,
+        excerpt: endRef.excerpt ?? null,
+        start_position: endRef.start ?? null,
+        end_position: endRef.end ?? null,
+      },
+    });
+  }
+
+  async linkRemoveEnd(linkId: number, endName: string): Promise<void> {
+    await this.sendRequest("link_remove_end", { link_id: linkId, end_name: endName });
+  }
+
+  /** FR-40 S6: add one attachment to an end-set. */
+  async linkEndAddAttachment(
+    linkId: number,
+    endName: string,
+    attachment: {
+      workContext: number;
+      excerpt?: string;
+      start?: number | null;
+      end?: number | null;
+      linkAttachment?: number | null;
+    },
+  ): Promise<void> {
+    await this.sendRequest("link_end_add_attachment", {
+      link_id: linkId,
+      end_name: endName,
+      attachment: {
+        kind: attachment.linkAttachment != null ? "link_attachment" : "single",
+        work_context: attachment.workContext,
+        original_context: null,
+        path_context: null,
+        excerpt: attachment.excerpt ?? null,
+        start_position: attachment.start ?? null,
+        end_position: attachment.end ?? null,
+        link_attachment: attachment.linkAttachment ?? null,
+      },
+    });
+  }
+
+  /** FR-40 S6: remove one attachment from an end-set. */
+  async linkEndRemoveAttachment(
+    linkId: number,
+    endName: string,
+    attachment: {
+      workContext: number;
+      start?: number | null;
+      end?: number | null;
+      linkAttachment?: number | null;
+    },
+  ): Promise<void> {
+    await this.sendRequest("link_end_remove_attachment", {
+      link_id: linkId,
+      end_name: endName,
+      attachment: {
+        kind: attachment.linkAttachment != null ? "link_attachment" : "single",
+        work_context: attachment.workContext,
+        original_context: null,
+        path_context: null,
+        excerpt: null,
+        start_position: attachment.start ?? null,
+        end_position: attachment.end ?? null,
+        link_attachment: attachment.linkAttachment ?? null,
+      },
+    });
+  }
+
+  async linkQuery(spec: LinkQuerySpec): Promise<LinkEntry[]> {
+    const payload: Record<string, unknown> = {
+      from_spec: spec.from_spec ?? {},
+      to_spec: spec.to_spec ?? {},
+      type_ids: spec.type_ids ?? [],
+      home_spec: spec.home_spec ?? {},
+    };
+    const resp = await this.sendRequest("link_query", payload);
+    const val = extractValue(resp);
+    if (Array.isArray(val)) return val as LinkEntry[];
+    return [];
+  }
+
+  async registerLinkType(typeId: number, name: string, definitionWork: number): Promise<void> {
+    await this.sendRequest("link_type_register", {
+      type_id: typeId,
+      name,
+      definition_work: definitionWork,
+    });
   }
 
   async linkTypeList(): Promise<LinkTypeInfo[]> {
@@ -1192,6 +1184,21 @@ export class CrdtSyncClient {
     return (val.revision as number) || 0;
   }
 
+  async revisionCompare(workId: number, revA: number, revB: number): Promise<RevisionComparePayload> {
+    const resp = await this.sendRequest("revision_compare", { work_id: workId, rev_a: revA, rev_b: revB });
+    return extractValue(resp) as RevisionComparePayload;
+  }
+
+  async suggestionQuery(workId: number, text: string): Promise<SuggestionCardPayload[]> {
+    const resp = await this.sendRequest("suggestion_query", { work_id: workId, text });
+    const val = extractValue(resp) as SuggestionCardPayload[];
+    return Array.isArray(val) ? val : [];
+  }
+
+  async suggestionConfigSet(enabled: boolean): Promise<void> {
+    await this.sendRequest("suggestion_config_set", { enabled });
+  }
+
   async elementUpdate(workId: number, charPosition: number, element: RangeElementPayload): Promise<number> {
     const resp = await this.sendRequest("element_update", { work_id: workId, char_position: charPosition, element });
     const val = extractValue(resp) as Record<string, unknown>;
@@ -1211,6 +1218,17 @@ export class CrdtSyncClient {
     const val = extractValue(resp);
     if (Array.isArray(val)) return val as AgainHop[];
     return [];
+  }
+
+    async trailDerivedWork(trailId: number): Promise<number | null> {
+    try {
+      const resp = await this.sendRequest("trail_derived_work", { trail_id: trailId });
+      const val = extractValue(resp);
+      if (typeof val === "number") return val;
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   async migrateCompoundToInline(workId: number): Promise<number | null> {
@@ -1248,12 +1266,20 @@ export class CrdtSyncClient {
     return (rec.work_list as WorkListEntry[]) || [];
   }
 
+  async workSetSource(workId: number, isSource: boolean): Promise<void> {
+    await this.sendRequest("work_set_source", { work_id: workId, is_source: isSource });
+  }
+
   async workStar(workId: number): Promise<void> {
     await this.sendRequest("work_star", { work_id: workId });
+    if (workId === this.workBeId) this.currentStarred = true;
+    setCachedStarred(workId, true).catch(() => {});
   }
 
   async workUnstar(workId: number): Promise<void> {
     await this.sendRequest("work_unstar", { work_id: workId });
+    if (workId === this.workBeId) this.currentStarred = false;
+    setCachedStarred(workId, false).catch(() => {});
   }
 
   async connectionPinSet(key: string): Promise<void> {
@@ -1309,7 +1335,7 @@ export class CrdtSyncClient {
     const resp = await this.sendRequest("work_kind_get", { work_id: workId });
     const val = extractValue(resp);
     const idx = typeof val === "number" ? val : 0;
-    return (["document", "note", "person", "concept", "collection", "commentary"][idx] || "document") as WorkKind;
+    return (["document", "note", "person", "concept", "collection", "commentary", "book", "web-shadow"][idx] || "document") as WorkKind;
   }
 
   async workKindSet(workId: number, kind: WorkKind): Promise<void> {
@@ -1443,6 +1469,51 @@ export class CrdtSyncClient {
     return extractValue(resp) as string[];
   }
 
+  // ── FR-158 Stage A: skills claims ──
+
+  async skillListByClub(clubId: number): Promise<SkillListResult> {
+    const resp = await this.sendRequest("skill_list", { club: clubId });
+    return extractValue(resp) as SkillListResult;
+  }
+
+  async skillListBySkill(skill: string): Promise<SkillListResult> {
+    const resp = await this.sendRequest("skill_list", { skill });
+    return extractValue(resp) as SkillListResult;
+  }
+
+  async skillClaimSubmit(
+    subject: number,
+    skill: string,
+    summary: string,
+    evidence: Array<{ work_id: string; note: string }>,
+    supersedes?: string,
+  ): Promise<SkillClaimEntry> {
+    const resp = await this.sendRequest("skill_claim_submit", {
+      subject,
+      skill,
+      summary,
+      evidence,
+      ...(supersedes ? { supersedes } : {}),
+    });
+    return extractValue(resp) as SkillClaimEntry;
+  }
+
+  async skillEndorse(claim: string): Promise<SkillClaimEntry> {
+    const resp = await this.sendRequest("skill_endorse", { claim });
+    return extractValue(resp) as SkillClaimEntry;
+  }
+
+  async skillUnendorse(claim: string): Promise<SkillClaimEntry> {
+    const resp = await this.sendRequest("skill_unendorse", { claim });
+    return extractValue(resp) as SkillClaimEntry;
+  }
+
+  /** Retract your own claim — subject-only, zero endorsements. */
+  async skillClaimRetract(claim: string): Promise<SkillClaimRetractResult> {
+    const resp = await this.sendRequest("skill_claim_retract", { claim });
+    return extractValue(resp) as SkillClaimRetractResult;
+  }
+
   // ── Blob / Image API ──
 
   async blobUpload(data: Uint8Array, mimeType: string): Promise<BlobMeta> {
@@ -1453,7 +1524,7 @@ export class CrdtSyncClient {
     return extractValue(resp) as BlobMeta;
   }
 
-  async blobGet(hashU64: number): Promise<Uint8Array> {
+  async blobGet(hashU64: string): Promise<Uint8Array> {
     const resp = await this.sendRequest("blob_get", { content_hash: hashU64 });
     const val = extractValue(resp);
     if (val instanceof Uint8Array) return val;
@@ -1461,7 +1532,7 @@ export class CrdtSyncClient {
     return new Uint8Array(arr);
   }
 
-  async blobGetPreview(hashU64: number): Promise<Uint8Array | null> {
+  async blobGetPreview(hashU64: string): Promise<Uint8Array | null> {
     const resp = await this.sendRequest("blob_get_preview", { content_hash: hashU64 });
     const val = extractValue(resp);
     if (val === null || val === undefined) return null;
@@ -1470,12 +1541,12 @@ export class CrdtSyncClient {
     return arr.length > 0 ? new Uint8Array(arr) : null;
   }
 
-  async blobExists(hashU64: number): Promise<boolean> {
+  async blobExists(hashU64: string): Promise<boolean> {
     const resp = await this.sendRequest("blob_exists", { content_hash: hashU64 });
     return extractValue(resp) as boolean;
   }
 
-  async blobInfo(hashU64: number): Promise<BlobMeta> {
+  async blobInfo(hashU64: string): Promise<BlobMeta> {
     const resp = await this.sendRequest("blob_info", { content_hash: hashU64 });
     return extractValue(resp) as BlobMeta;
   }
@@ -1511,6 +1582,53 @@ export class CrdtSyncClient {
     const resp = await this.sendRequest("work_get_edition", { work_id: workId });
     const v = extractValue(resp) as { title?: string };
     return v.title || "";
+  }
+
+  /** FR-84: one-shot text fetch for any work (panes, previews,
+   * pickers). Independent of the CRDT stream (which is coupled to
+   * the single "open" work) — snapshot semantics: exactly what
+   * read-select panes and link anchoring want. */
+  async fetchWorkText(
+    workId: number,
+  ): Promise<{ title: string; text: string; revision: number }> {
+    const resp = await this.sendRequest("work_get_edition", { work_id: workId });
+    const v = extractValue(resp) as Record<string, unknown>;
+    const text =
+      (typeof v.text === "string" ? v.text : undefined) ??
+      (typeof (v as { edition?: { text?: string } }).edition?.text === "string"
+        ? ((v as { edition?: { text?: string } }).edition?.text as string)
+        : "") ??
+      "";
+    return {
+      title: (v.title as string) || "",
+      text,
+      revision: typeof v.revision === "number" ? v.revision : 0,
+    };
+  }
+
+  /** FR-86: ask the server's LLM (reader-critic) to propose typed
+   * connections for a work. Slow — the model reads the work, its
+   * connected works, and the library catalog; local models may need
+   * 30-60s just to load before generating, so the server allows
+   * 180s and we allow 185s here (vs the default 30s request
+   * timeout). Returns proposals for human confirm/edit/reject; no
+   * links are created. */
+  async llmProposeConnections(workId: number): Promise<LlmProposalResult> {
+    const resp = await this.sendRequest(
+      "llm_propose_connections",
+      { work_id: workId },
+      185_000,
+    );
+    const val = extractValue(resp) as Record<string, unknown>;
+    const raw = (val.proposals as LlmConnectionProposal[]) || [];
+    const proposals = raw.filter(
+      (p) => typeof p.excerpt === "string" && p.excerpt.length > 0 && p.type_id >= 1,
+    );
+    return {
+      proposals,
+      model: (val.model as string) || "unknown",
+      backend: (val.backend as string) || "",
+    };
   }
 
   async workVersionTimeline(workId: number): Promise<WorkVersionTimeline> {
@@ -1557,7 +1675,63 @@ export class CrdtSyncClient {
     try {
       const resp = await this.sendRequest("work_can_revise", { work_id: workId });
       const val = extractValue(resp);
-      return val === true;
+      const ok = val === true;
+      this.lastCanEdit = ok;
+      return ok;
+    } catch {
+      // FR-69 S2: while disconnected, keep the last known permission —
+      // dropping to false on a network gap blanks and locks the
+      // editor mid-session, and offline-typed edits never enter the
+      // sync layer. A genuine denial arrives on the next probe once
+      // the wire is back.
+      if (!this.isConnected()) {
+        return this.lastCanEdit;
+      }
+      return false;
+    }
+  }
+
+  // ── FR-80: detectors (persistent watches on works) ──────────────
+
+  async detectorCreate(
+    workId: number,
+    kind: "links" | "revisions",
+    match?: { link_types?: number[]; direction?: "in" | "out" | "any"; from_clubs?: number[] },
+  ): Promise<DetectorInfo | null> {
+    try {
+      const resp = await this.sendRequest("detector_create", { work_id: workId, kind, match });
+      return extractValue(resp) as DetectorInfo;
+    } catch {
+      return null;
+    }
+  }
+
+  async detectorList(): Promise<DetectorInfo[]> {
+    try {
+      const resp = await this.sendRequest("detector_list");
+      const val = extractValue(resp);
+      const payload = val as { detectors?: DetectorInfo[] } | DetectorInfo[];
+      return Array.isArray(payload) ? payload : (payload.detectors ?? []);
+    } catch {
+      return [];
+    }
+  }
+
+  async detectorAck(detectorId: number): Promise<number> {
+    try {
+      const resp = await this.sendRequest("detector_ack", { detector_id: detectorId });
+      const val = extractValue(resp) as { acked?: number } | number;
+      return typeof val === "number" ? val : (val.acked ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  async detectorDelete(detectorId: number): Promise<boolean> {
+    try {
+      const resp = await this.sendRequest("detector_delete", { detector_id: detectorId });
+      const val = extractValue(resp) as { deleted?: boolean } | boolean;
+      return typeof val === "boolean" ? val : (val.deleted ?? false);
     } catch {
       return false;
     }
@@ -1626,6 +1800,13 @@ export class CrdtSyncClient {
     return identity;
   }
 
+  async clubSetPassword(clubId: number, password: string): Promise<void> {
+    await this.sendRequest("club_set_password", {
+      club_id: clubId,
+      password: Array.from(new TextEncoder().encode(password)),
+    });
+  }
+
   async loginByName(clubName: string, password: string): Promise<void> {
     await this.sendRequest("session_login_by_name", { club_name: clubName });
     const pwBytes = Array.from(new TextEncoder().encode(password));
@@ -1643,7 +1824,13 @@ export class CrdtSyncClient {
       this.currentIdentity = { club_id: clubId, display_name: name, verifying_key: val.verifying_key, clubs };
     }
 
-    if (this.crdtReady && this.workBeId) {
+    // Identity changed on a live connection: admin authority is
+    // identity-scoped, so the cached flag from the previous login is
+    // stale (observed: admin -> normal-user sign-in kept the Admin
+    // button visible). Re-probe.
+    this.checkAdminStatus().catch(() => {});
+
+    if (this.engine.crdtReady && this.workBeId) {
       try {
         await this.sendRequest("crdt_register_author", { work_id: this.workBeId });
       } catch {
@@ -1678,18 +1865,18 @@ export class CrdtSyncClient {
   /// handle identity verification. Don't call checkWhoAmI here (causes issues).
   async tryTicketAuth(): Promise<boolean> {
     try {
-      const b64 = localStorage.getItem("xudanu_session_ticket");
+      const b64 = storageGet("xudanu_session_ticket");
       if (!b64) return false;
       const binary = atob(b64);
       if (binary.length !== 112) {
-        localStorage.removeItem("xudanu_session_ticket");
+        storageRemove("xudanu_session_ticket");
         return false;
       }
       const arr = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) arr[i] = binary.charCodeAt(i);
       const ok = await this.sessionTicketRedeem(arr);
       if (!ok) {
-        localStorage.removeItem("xudanu_session_ticket");
+        storageRemove("xudanu_session_ticket");
         return false;
       }
       // Rolling renewal — non-blocking
@@ -1697,7 +1884,7 @@ export class CrdtSyncClient {
         if (newTicket) {
           try {
             const b = btoa(String.fromCharCode(...newTicket));
-            localStorage.setItem("xudanu_session_ticket", b);
+            storageSet("xudanu_session_ticket", b);
           } catch { /* no-op */ }
         }
       }).catch(() => {});
@@ -1737,7 +1924,7 @@ export class CrdtSyncClient {
       if (newTicketArr && newTicketArr.length > 0) {
         const newTicket = new Uint8Array(newTicketArr);
         const b64 = btoa(String.fromCharCode(...newTicket));
-        try { localStorage.setItem("xudanu_session_ticket", b64); } catch { /* no-op */ }
+        try { storageSet("xudanu_session_ticket", b64); } catch { /* no-op */ }
       }
       return true;
     } catch {
@@ -1761,7 +1948,7 @@ export class CrdtSyncClient {
   }
 
   sendAwareness(cursor: number | null, selection: { start: number; end: number } | null, isTyping: boolean): void {
-    if (!this.crdtReady) return;
+    if (!this.engine.crdtReady) return;
     this.pendingAwareness = { cursor, selection, isTyping };
     if (this.awarenessSendTimer !== null) return;
     this.awarenessSendTimer = setTimeout(() => {
@@ -1783,12 +1970,19 @@ export class CrdtSyncClient {
   }
 
   private nextId(): number {
-    return ++this.requestId;
+    // WS request ids are u16 on the wire; id 0 is reserved (error
+    // frames return with id:0). Long-lived sessions ran the counter
+    // past 65535 → every subsequent request rejected as a protocol
+    // violation (observed live: ~5k violations after id 71640).
+    // Wrap 1..=65535; collision risk needs 65k requests in flight
+    // within the 30s timeout — unreachable.
+    this.requestId = (this.requestId % 65535) + 1;
+    return this.requestId;
   }
 
   private static readonly REQUEST_TIMEOUT_MS = 30000;
 
-  sendRequest(op: string, payload?: object): Promise<unknown> {
+  sendRequest(op: string, payload?: object, timeoutMs?: number): Promise<unknown> {
     const p = new Promise((resolve, reject) => {
       const id = this.nextId();
       const frame: Record<string, unknown> = {
@@ -1807,12 +2001,13 @@ export class CrdtSyncClient {
         return;
       }
 
+      const timeout = timeoutMs ?? CrdtSyncClient.REQUEST_TIMEOUT_MS;
       const timer = setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
-          reject(new Error(`Request "${op}" timed out after ${CrdtSyncClient.REQUEST_TIMEOUT_MS}ms`));
+          reject(new Error(`Request "${op}" timed out after ${timeout}ms`));
         }
-      }, CrdtSyncClient.REQUEST_TIMEOUT_MS);
+      }, timeout);
 
       this.pending.set(id, (value, isError) => {
         clearTimeout(timer);
@@ -1848,10 +2043,13 @@ export class CrdtSyncClient {
 
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
+        console.log(`[crdt] session setup attempt ${attempt + 1}`);
         const resp = await this.sendRequest("session_connect");
         this.sessionId = extractValue(resp) as number;
+        console.log(`[crdt] session_connect ok (id ${this.sessionId})`);
 
         const ticketOk = await this.tryTicketAuth();
+        console.log(`[crdt] ticket auth done (ok=${ticketOk})`);
 
         const who = await this.checkWhoAmI();
         if (!who && !ticketOk) {
@@ -1859,6 +2057,7 @@ export class CrdtSyncClient {
         }
 
         await this.tryOpenWork();
+        console.log(`[crdt] tryOpenWork done`);
         this.checkAdminStatus().catch(() => {});
 
         this.connected = true;
@@ -1877,7 +2076,9 @@ export class CrdtSyncClient {
 
   async tryOpenWork(): Promise<void> {
     if (!this.workBeId || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    void this.loadPendingAnnotations(this.workBeId);
     let loaded = false;
+    let accessDenied = false;
     if (!this.skipCrdt) {
       try {
         const openPromise = this.sendRequest("crdt_sync_open", {
@@ -1887,27 +2088,61 @@ export class CrdtSyncClient {
           setTimeout(() => reject(new Error("crdt_sync_open timeout")), 5000)
         );
         const openResp = await Promise.race([openPromise, timeoutPromise]);
-        const inner = extractValue(openResp) as Record<string, unknown>;
 
+        // Mark this connection's initial open only AFTER a successful
+        // response: a timed-out open left the flag set and the
+        // reconnect merge (offline-edit push) skipped forever on
+        // that connection (FR-69 S2).
         const wasInitialOpen = !this.crdtOpenedThisConnection;
         if (wasInitialOpen) {
           this.crdtOpenedThisConnection = true;
         }
+        const inner = extractValue(openResp) as Record<string, unknown>;
 
         if (wasInitialOpen) {
-          this.text = (inner.current_text as string) || "";
+          const serverText = (inner.current_text as string) || "";
+          const localText = this.engine.getText();
+
+          // Register author BEFORE the merge push (FR-69 S2 / S-2): a
+          // delta from an unregistered author can be rejected, which
+          // used to fail the push and trigger the destructive rollback.
+          if (this.currentIdentity) {
+            await this.sendRequest("crdt_register_author", { work_id: this.workBeId })
+              .catch((e) => console.warn("crdt_sync: register_author failed:", e));
+          }
+
+          if (localText && localText !== serverText) {
+            // Reconnect recovery: the client has unsynced edits (server
+            // crash, network gap, or offline editing). Push the local
+            // version — the CRDT merges concurrent changes. Without
+            // this, the client would silently discard its edits.
+            console.log(
+              "[crdt] reconnect: local state differs from server — pushing local (local=" +
+                localText.length + " chars, server=" + serverText.length + " chars)",
+            );
+            this.engine.sendTextDelta(serverText, localText, { protectLocal: true });
+            this.engine.setTextSilent(localText);
+            // Pushed but not yet acked: the unacked guard stays armed
+            // until the real acknowledgement lands (FR-69 S2).
+          } else {
+            this.engine.adoptServerText(serverText);
+            // Adopting the server view: this IS the acknowledged state.
+            this.engine.markSynced();
+          }
+          // Offline mirror: every successful read is a cache candidate
+          // (starred pinning + LRU budget handled inside).
+          cacheDocument({
+            work_id: this.workBeId,
+            title: this.openWorkTitle || "",
+            text: this.engine.getText(),
+            starred: this.currentStarred,
+          }).catch(() => {});
         }
 
-        this.crdtReady = true;
+        this.engine.crdtReady = true;
         loaded = true;
         if (wasInitialOpen) {
-          this.textListeners.forEach((cb) => cb(this.text));
-        }
-
-        // Register author non-blocking — don't delay text display
-        if (this.currentIdentity) {
-          this.sendRequest("crdt_register_author", { work_id: this.workBeId })
-            .catch((e) => console.warn("crdt_sync: register_author failed:", e));
+          this.engine.notifyText();
         }
 
         this.sendRequest("crdt_awareness_get", {
@@ -1917,11 +2152,19 @@ export class CrdtSyncClient {
           const states = awareVal.states as AwarenessState[] || [];
           this.awarenessMap.clear();
           for (const s of states) {
+            if (s.session_id === this.sessionId) continue;
             this.awarenessMap.set(s.session_id, s);
           }
           this.awarenessListeners.forEach((cb) => cb(Array.from(this.awarenessMap.values())));
         }).catch(() => {});
-      } catch {
+      } catch (e) {
+        // Distinguish "cannot access this work" from transient failures —
+        // the user must SEE the former (an empty dead editor reads as
+        // broken software).
+        const msg = e instanceof Error ? e.message.toLowerCase() : String(e).toLowerCase();
+        if (msg.includes("not authorized") || msg.includes("permission") || msg.includes("no access") || msg.includes("forbidden")) {
+          accessDenied = true;
+        }
         // CRDT open failed — fall through to edition fallback below
       }
     }
@@ -1932,15 +2175,62 @@ export class CrdtSyncClient {
         });
         const edVal = extractValue(edResp) as Record<string, unknown>;
         if (edVal) {
-          const edText = (edVal as { text?: string }).text
+          let edText = (edVal as { text?: string }).text
             || (edVal as { type?: string; value?: string }).value
             || "";
-          this.text = edText;
-          this.textListeners.forEach((cb) => cb(this.text));
+          if (!edText) {
+            const entries = (edVal as { entries?: unknown[] }).entries;
+            if (Array.isArray(entries)) {
+              edText = entries.map((e) => {
+                const el = Array.isArray(e)
+                  ? (e[1] as Record<string, unknown> | undefined)
+                  : ((e as Record<string, unknown>).element as Record<string, unknown> | undefined);
+                const textEl = el?.Text as { text?: string } | undefined;
+                return textEl?.text ?? (el?.text as string | undefined) ?? "";
+              }).join("");
+            }
+          }
+          this.adoptServerText(edText);
+          // A successful edition response proves the work is readable —
+          // clear the denied flag regardless of the payload text shape
+          // (the edition may arrive as per-position entries, not text).
+          accessDenied = false;
+          cacheDocument({
+            work_id: this.workBeId,
+            title: this.openWorkTitle || "",
+            text: edText,
+            starred: this.currentStarred,
+          }).catch(() => {});
         }
-      } catch {
-        // Expected during identity transitions
+      } catch (e) {
+        const msg = e instanceof Error ? e.message.toLowerCase() : String(e).toLowerCase();
+        if (msg.includes("not authorized") || msg.includes("permission") || msg.includes("no access") || msg.includes("forbidden")) {
+          accessDenied = true;
+        }
       }
+    }
+    if (accessDenied && !loaded) {
+      this.accessDeniedListeners.forEach((cb) => cb(this.workBeId));
+      return;
+    }
+    // Offline: the wire is down and no in-memory text loaded — serve
+    // the cached mirror read-only, marked so the UI can say so.
+    // FR-69 S2: never over unsynced local edits — this branch runs
+    // mid-outage, and adopting a stale/empty cache entry over
+    // offline-typed text silently destroyed it (observed as
+    // local=0/unsynced=true at reopen).
+    if (!loaded && !this.connected && !this.engine.hasUnsynced()) {
+      const cached = await getCachedDocument(this.workBeId);
+      if (cached) {
+        this.engine.serveOfflineCache(cached.text);
+      }
+    }
+    // Offline annotations recorded earlier replay now (idempotent,
+    // client-supplied ids); a fresh open while still offline is a
+    // no-op inside replayPendingAnnotations.
+    void this.replayPendingAnnotations();
+    if (!accessDenied) {
+      this.workOpenedListeners.forEach((cb) => cb(this.workBeId));
     }
   }
 
@@ -1953,7 +2243,12 @@ export class CrdtSyncClient {
     * while one is in progress, the latest request is queued.
     */
   async switchWork(newWorkId: number): Promise<void> {
-    if (this.workBeId === newWorkId && this.crdtReady) return;
+    // Re-selecting the CURRENT work is always a no-op. The old guard
+    // required crdtReady, so a reconnect-time re-select (crdtReady
+    // false) fell through and cleared this.text — destroying
+    // offline-typed edits before the initial-open merge could push
+    // them (FR-69 S2: local=0/unsynced=true at reopen).
+    if (this.workBeId === newWorkId) return;
     if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
     if (this.switching) {
@@ -1964,18 +2259,16 @@ export class CrdtSyncClient {
 
     try {
       // Close the old work's CRDT channel (keeps the WebSocket alive)
-      if (this.crdtReady && this.workBeId) {
+      if (this.engine.crdtReady && this.workBeId) {
         this.sendRequest("crdt_sync_close", { work_id: this.workBeId }).catch(() => {});
-        this.crdtReady = false;
+        this.engine.crdtReady = false;
       }
 
       // Clear local state for the new work
-      this.text = "";
       this.skipCrdt = false;
       this.crdtOpenedThisConnection = false;
       this.awarenessMap.clear();
-      this.recentChanges = [];
-      this.textListeners.forEach((cb) => cb(""));
+      this.engine.resetText();
 
       // Open the new work's CRDT channel on the SAME connection
       this.workBeId = newWorkId;
@@ -2037,44 +2330,22 @@ export class CrdtSyncClient {
 
     if (eventType === "crdt_text_update") {
       const payload = event.payload as Record<string, unknown> | undefined;
-      if (payload && payload.work_id === this.workBeId && !this.skipCrdt) {
-        const newText = payload.text as string;
-        if (this.deltaInFlight) {
-          this.pendingServerText = newText;
-        } else if (newText !== this.text) {
-          this.text = newText;
-          this.textListeners.forEach((cb) => cb(newText));
-        }
+      // FR-69 S2 ordering rule: broadcasts before the CRDT session's
+      // first open completes are meaningless — the open response is
+      // the authoritative state sync (it carries the offline-edit
+      // merge). Adopting or pushing against a pre-open broadcast
+      // raced the merge and could lose offline edits.
+      if (payload && payload.work_id === this.workBeId && !this.skipCrdt && this.engine.crdtReady) {
+        this.engine.handleServerTextUpdate(payload.text as string);
       }
     }
 
     if (eventType === "crdt_text_delta") {
       const payload = event.payload as Record<string, unknown> | undefined;
-      if (payload && payload.work_id === this.workBeId && !this.skipCrdt) {
+      if (payload && payload.work_id === this.workBeId && !this.skipCrdt && this.engine.crdtReady) {
         const ops = payload.ops as Array<{ type: string; count?: number; text?: string }>;
         const author = (payload.author_name as string) || "unknown";
-        try {
-          const newText = applyDeltaOps(this.text, ops);
-          if (newText !== this.text) {
-            const changes = this.computeChangesFromDelta(ops);
-            if (changes.length > 0) {
-              const now = Date.now();
-              for (const c of changes) {
-                this.recentChanges.push({ ...c, timestamp: now, author });
-              }
-              this.recentChanges = this.recentChanges.filter(
-                (c) => now - c.timestamp < 5000,
-              );
-              this.changeHighlightListeners.forEach((cb) =>
-                cb([...this.recentChanges]),
-              );
-            }
-            this.text = newText;
-            this.textListeners.forEach((cb) => cb(newText));
-          }
-        } catch {
-          this.refreshText();
-        }
+        this.engine.applyRemoteDelta(ops, author);
       }
     }
 
@@ -2082,6 +2353,22 @@ export class CrdtSyncClient {
       const payload = event.payload as Record<string, unknown> | undefined;
       if (payload && payload.work_id === this.workBeId) {
         const incoming = payload.state as AwarenessState;
+        // Self-echo guard: the server broadcasts awareness to all
+        // sessions including the originator. Rendering your own
+        // caret as a "remote" cursor produced a phantom colored
+        // caret+label following the user's own typing.
+        if (incoming.session_id === this.serverSessionId) return;
+        // Learn our server-side id from the echo: same user marker +
+        // matching connect id means this IS us under the masked id.
+        if (this.serverSessionId === null && incoming.session_id !== this.sessionId) {
+          // The server stamps awareness with its own masked id; the
+          // first echo carrying OUR user marker is ours.
+          const mine = incoming.user_name === (this.currentIdentity?.display_name || `user-${(this.sessionId ?? 0).toString(16).slice(-4)}`);
+          if (mine) {
+            this.serverSessionId = incoming.session_id;
+            return;
+          }
+        }
         this.awarenessMap.set(incoming.session_id, incoming);
         this.awarenessListeners.forEach((cb) => cb(Array.from(this.awarenessMap.values())));
       }
@@ -2122,45 +2409,13 @@ export class CrdtSyncClient {
     }
   }
 
-  private async refreshText(): Promise<void> {
-    if (!this.crdtReady) return;
-    try {
-      await this.sendRequest("crdt_sync_full_state", {
-        work_id: this.workBeId,
-      });
-    } catch {
-      // ignore
-    }
-  }
-
-  private computeChangesFromDelta(
-    ops: Array<{ type: string; count?: number; text?: string }>,
-  ): Array<{ start: number; end: number }> {
-    const changes: Array<{ start: number; end: number }> = [];
-    let offset = 0;
-    for (const op of ops) {
-      if (op.type === "retain") {
-        offset += op.count ?? 0;
-      } else if (op.type === "insert") {
-        const len = op.text?.length ?? 0;
-        if (len > 0) {
-          changes.push({ start: offset, end: offset + len });
-          offset += len;
-        }
-      }
-    }
-    return changes;
-  }
-
   private onClose(): void {
     if (this.ws && this.ws.readyState !== WebSocket.CLOSED) {
       return;
     }
     this.connected = false;
-    this.crdtReady = false;
     this.crdtOpenedThisConnection = false;
-    this.deltaInFlight = false;
-    this.pendingServerText = null;
+    this.engine.resetConnectionState();
     if (this.awarenessSendTimer !== null) {
       clearTimeout(this.awarenessSendTimer);
       this.awarenessSendTimer = null;
@@ -2180,6 +2435,12 @@ export class CrdtSyncClient {
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer) return;
+    // Never self-resurrect: if disconnect() ran, this client is dead —
+    // the owning hook will build a fresh one. connect() flips disposed
+    // back to false, so an orphan timer here would silently dual-run
+    // two clients against one page (observed as a ~1s connect/kill
+    // loop after editor switches).
+    if (this.disposed) return;
     let delay: number;
     if (this.reconnectAttempts < 3) {
       delay = [200, 500, 1000][this.reconnectAttempts];
@@ -2207,63 +2468,6 @@ export class CrdtSyncClient {
     return base;
   }
 
-  private sendTextDelta(oldText: string, newText: string): void {
-    if (oldText === newText) return;
-
-    const prefix = commonPrefix(oldText, newText);
-    const oldRemaining = oldText.slice(prefix);
-    const newRemaining = newText.slice(prefix);
-    const suffix = commonSuffix(oldRemaining, newRemaining);
-    const deleteLen = oldText.length - prefix - suffix;
-    const insertText = newText.slice(prefix, newText.length - suffix);
-
-    const ops: Array<{ type: string; count?: number; text?: string }> = [];
-    if (prefix > 0) {
-      ops.push({ type: "retain", count: prefix });
-    }
-    if (deleteLen > 0) {
-      ops.push({ type: "delete", count: deleteLen });
-    }
-    if (insertText.length > 0) {
-      ops.push({ type: "insert", text: insertText });
-    }
-    if (suffix > 0) {
-      ops.push({ type: "retain", count: suffix });
-    }
-
-    this.deltaInFlight = true;
-    this.setSaveState("saving");
-    this.sendRequest("work_revise_delta", {
-      work_id: this.workBeId,
-      base_revision: 0,
-      ops,
-    }).then(() => {
-      this.deltaInFlight = false;
-      this.setSaveState("saved");
-      this.saveStateTimer = setTimeout(() => this.setSaveState("idle"), 2000);
-      if (this.pendingServerText !== null) {
-        const serverText = this.pendingServerText;
-        this.pendingServerText = null;
-        const currentText = this.text;
-        if (serverText !== currentText) {
-          this.text = serverText;
-          this.textListeners.forEach((cb) => cb(serverText));
-        }
-      }
-    }).catch((e) => {
-      this.deltaInFlight = false;
-      this.setSaveState("error");
-      const msg = String(e?.message || e || "");
-      if (msg.includes("WebSocket not open") || msg.includes("connection closed") || msg.includes("timed out")) {
-        console.warn("Text delta not sent (will sync on reconnect):", msg);
-      } else {
-        console.error("Failed to send text delta:", e);
-        this.text = oldText;
-        this.textListeners.forEach((cb) => cb(oldText));
-      }
-    });
-  }
-
   async findBacklinks(workId: number): Promise<BacklinkEntry[]> {
     const resp = await this.sendRequest("work_backlinks", { work_id: workId });
     const val = extractValue(resp);
@@ -2279,6 +2483,98 @@ export class CrdtSyncClient {
       hashVerified: val.hash_verified === true,
       cached: val.cached === true,
       originServerId: (val.origin_server_id as number) || 0,
+    };
+  }
+
+  async crossServerFetchWork(serverId: string, workId: string): Promise<{
+    workId: string; title: string; text: string; revision: number;
+    charCount: number; contentHash: string; originServerId: number;
+    originServerName: string; license: string; tumbler: string; cached: boolean;
+  }> {
+    const resp = await this.sendRequest("cross_server_fetch_work", { server_id: serverId, work_id: workId });
+    const val = extractValue(resp) as Record<string, unknown>;
+    return {
+      workId: (val.work_id as string) || workId,
+      title: (val.title as string) || "Untitled",
+      text: (val.text as string) || "",
+      revision: (val.revision as number) || 0,
+      charCount: (val.char_count as number) || 0,
+      contentHash: (val.content_hash as string) || "",
+      originServerId: (val.origin_server_id as number) || 0,
+      originServerName: (val.origin_server_name as string) || "Unknown",
+      license: (val.license as string) || "all-rights-reserved",
+      tumbler: (val.tumbler as string) || "",
+      cached: val.cached === true,
+    };
+  }
+
+  async crossServerListWorks(serverId: string): Promise<{
+    works: Array<{ work_id: string; title: string; revision: number; char_count: number }>;
+    originServerName: string;
+  }> {
+    const resp = await this.sendRequest("cross_server_list_works", { server_id: serverId });
+    const val = extractValue(resp) as Record<string, unknown>;
+    return {
+      works: (val.works as Array<{ work_id: string; title: string; revision: number; char_count: number }>) || [],
+      originServerName: (val.origin_server_name as string) || "Unknown",
+    };
+  }
+
+  async crossServerLinkCreate(
+    localWorkId: number,
+    remoteTumbler: string,
+    remoteTitle: string,
+    remoteServerName: string,
+    remoteServerId: number,
+    linkType: string,
+  ): Promise<void> {
+    await this.sendRequest("cross_server_link_create", {
+      local_work_id: localWorkId,
+      remote_tumbler: remoteTumbler,
+      remote_title: remoteTitle,
+      remote_server_name: remoteServerName,
+      remote_server_id: remoteServerId,
+      link_type: linkType,
+    });
+  }
+
+  async crossServerLinkList(workId: number): Promise<Array<{
+    remote_tumbler: string; remote_title: string; remote_server_name: string;
+    remote_server_id: number; link_type: string; created_at: number;
+  }>> {
+    const resp = await this.sendRequest("cross_server_link_list", { work_id: workId });
+    const val = extractValue(resp) as Record<string, unknown>;
+    return (val.links as Array<{
+      remote_tumbler: string; remote_title: string; remote_server_name: string;
+      remote_server_id: number; link_type: string; created_at: number;
+    }>) || [];
+  }
+
+  async fetchRemoteIdentity(serverId: string, clubName: string): Promise<{
+    display_name: string; verifying_key: string;
+    home_server_name: string; home_server_address: string;
+  }> {
+    const resp = await this.sendRequest("fetch_remote_identity", { server_id: serverId, club_name: clubName });
+    const val = extractValue(resp) as Record<string, unknown>;
+    return {
+      display_name: (val.display_name as string) || clubName,
+      verifying_key: (val.verifying_key as string) || "",
+      home_server_name: (val.home_server_name as string) || "Unknown",
+      home_server_address: (val.home_server_address as string) || "",
+    };
+  }
+
+  async resolveTumbler(tumbler: string): Promise<{
+    work_id: string | null; title: string | null;
+    is_local: boolean; server: string;
+  }> {
+    const resp = await this.sendRequest("tumbler_resolve", { tumbler });
+    const val = extractValue(resp) as Record<string, unknown>;
+    return {
+      work_id: (val.work_id as string) || null,
+      title: (val.title as string) || null,
+      is_local: (val.is_local as boolean) ?? false,
+      server: (val.server as string) || "",
     };
   }
 
@@ -2330,85 +2626,84 @@ export class CrdtSyncClient {
   }
 
   async annotationCreate(workId: number, annotationId: number, kind: string, payload: string, charStart: number, charEnd: number, isPrivate?: boolean): Promise<void> {
-    await this.sendRequest("annotation_create", {
-      work_id: workId,
-      annotation_id: annotationId,
-      kind,
-      payload,
-      char_start: charStart,
-      char_end: charEnd,
-      is_private: isPrivate ?? false,
-    });
+    await this.loadPendingAnnotations(workId);
+    try {
+      await this.sendRequest("annotation_create", {
+        work_id: workId,
+        annotation_id: annotationId,
+        kind,
+        payload,
+        char_start: charStart,
+        char_end: charEnd,
+        is_private: isPrivate ?? false,
+      });
+    } catch (e) {
+      const msg = String((e as Error)?.message || e || "");
+      if (msg.includes("WebSocket not open") || msg.includes("connection closed")) {
+        // Offline: queue for replay (idempotent — client-supplied id)
+        await this.enqueuePendingAnnotation({
+          id: `create:${annotationId}`,
+          work_id: workId,
+          kind: "create",
+          annotation_id: annotationId,
+          ann_kind: kind,
+          payload,
+          char_start: charStart,
+          char_end: charEnd,
+          is_private: isPrivate ?? false,
+          created_at: Date.now(),
+        });
+        return;
+      }
+      throw e;
+    }
   }
 
   async annotationDelete(workId: number, annotationId: number): Promise<void> {
-    await this.sendRequest("annotation_delete", {
-      work_id: workId,
-      annotation_id: annotationId,
-    });
+    await this.loadPendingAnnotations(workId);
+    // Deleting an offline-created annotation never sent to the
+    // server: just drop it from the queue.
+    const pendingCreate = this.pendingAnnotationOps.find(
+      (p) => p.kind === "create" && p.annotation_id === annotationId,
+    );
+    if (pendingCreate) {
+      this.pendingAnnotationOps = this.pendingAnnotationOps.filter((e) => e.id !== pendingCreate.id);
+      await removePendingOp(pendingCreate.id);
+      return;
+    }
+    try {
+      await this.sendRequest("annotation_delete", {
+        work_id: workId,
+        annotation_id: annotationId,
+      });
+    } catch (e) {
+      const msg = String((e as Error)?.message || e || "");
+      if (msg.includes("WebSocket not open") || msg.includes("connection closed")) {
+        await this.enqueuePendingAnnotation({
+          id: `delete:${annotationId}`,
+          work_id: workId,
+          kind: "delete",
+          annotation_id: annotationId,
+          created_at: Date.now(),
+        });
+        return;
+      }
+      throw e;
+    }
   }
 
   async annotationList(workId: number): Promise<AnnotationEntry[]> {
-    const resp = await this.sendRequest("annotation_list", { work_id: workId });
-    const val = extractValue(resp);
-    if (Array.isArray(val)) return val as AnnotationEntry[];
-    return [];
-  }
-}
-
-export function extractValue(resp: unknown): unknown {
-  const r = resp as Record<string, unknown>;
-  if (r && typeof r === "object" && "type" in r && "value" in r) {
-    return r.value;
-  }
-  return resp;
-}
-
-function commonPrefix(a: string, b: string): number {
-  let i = 0;
-  const len = Math.min(a.length, b.length);
-  while (i < len && a.charCodeAt(i) === b.charCodeAt(i)) i++;
-  return i;
-}
-
-function commonSuffix(a: string, b: string): number {
-  let i = 0;
-  const aLen = a.length;
-  const bLen = b.length;
-  while (i < aLen && i < bLen && a.charCodeAt(aLen - 1 - i) === b.charCodeAt(bLen - 1 - i)) i++;
-  return i;
-}
-
-function applyDeltaOps(
-  text: string,
-  ops: Array<{ type: string; count?: number; text?: string }>,
-): string {
-  let result = "";
-  let pos = 0;
-  for (const op of ops) {
-    switch (op.type) {
-      case "retain": {
-        const count = op.count ?? 0;
-        if (pos + count > text.length)
-          throw new Error(`delta retain out of bounds: pos=${pos} count=${count} len=${text.length}`);
-        result += text.slice(pos, pos + count);
-        pos += count;
-        break;
-      }
-      case "delete": {
-        const count = op.count ?? 0;
-        if (pos + count > text.length)
-          throw new Error(`delta delete out of bounds: pos=${pos} count=${count} len=${text.length}`);
-        pos += count;
-        break;
-      }
-      case "insert": {
-        result += op.text ?? "";
-        break;
-      }
+    await this.loadPendingAnnotations(workId);
+    let server: AnnotationEntry[] = [];
+    try {
+      const resp = await this.sendRequest("annotation_list", { work_id: workId });
+      const val = extractValue(resp);
+      if (Array.isArray(val)) server = val as AnnotationEntry[];
+    } catch {
+      // Offline: the pending queue is the whole list.
     }
+    return mergePendingAnnotations(server, this.pendingAnnotationOps);
   }
-  if (pos !== text.length)
-    throw new Error(`delta did not consume full text: pos=${pos} len=${text.length}`);
-  return result;
 }
+
+
