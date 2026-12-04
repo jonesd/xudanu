@@ -58,13 +58,20 @@ test.describe("transclusion identity boxes", () => {
     // The identity layer rides inside the scroller: box coordinates are
     // content-relative, so alignment holds at every scroll offset with
     // no redraw chasing the scroll (the fix for touch-scroll undulation).
+    // The walker skips the in-flow tab labels: they are UI chrome, not
+    // work text, and would otherwise match before the real passage.
     await expect(page.locator("#scroll-a > .tboxes")).toHaveCount(1);
     const align = () =>
       page.evaluate(() => {
         const b = document.querySelector("#pane-a .tbox") as HTMLElement | null;
         const pre = document.querySelector("#scroll-a pre");
         if (!b || !pre) return null;
-        const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+        const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT, {
+          acceptNode: (n) =>
+            n.parentElement?.classList.contains("tbox-tab")
+              ? NodeFilter.FILTER_REJECT
+              : NodeFilter.FILTER_ACCEPT,
+        });
         let node: Text | null = null;
         let at = -1;
         while (walker.nextNode()) {

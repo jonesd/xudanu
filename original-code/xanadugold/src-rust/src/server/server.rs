@@ -8737,7 +8737,8 @@ impl Server {
     pub fn public_work_list_search(&self, query: Option<&str>) -> Vec<serde_json::Value> {
         let pub_club = self.system_clubs.public_club;
         let q = query.map(|s| s.to_lowercase());
-        self.works
+        let mut entries: Vec<(BeId, String, serde_json::Value)> = self
+            .works
             .iter()
             .filter(|(_, ws)| ws.work.read_club() == Some(pub_club))
             .filter(|(_, ws)| {
@@ -8754,15 +8755,25 @@ impl Server {
                 let revision = ws.work.revision_count();
                 let text = ws.work.current_edition().to_text();
                 let char_count = text.chars().count();
-                serde_json::json!({
+                let value = serde_json::json!({
                     "work_id": format!("{:04x}", id),
                     "title": title,
                     "revision": revision,
                     "char_count": char_count,
                     "tumbler": self.work_xan_address(*id).unwrap_or_default(),
-                })
+                });
+                (*id, title, value)
             })
-            .collect()
+            .collect();
+        // `self.works` is a HashMap — its iteration order is arbitrary
+        // and reshuffles on every restart. Sort by title (plain string
+        // order, work id as tiebreak) so every consumer of the listing
+        // — classic sidebar, workspace, federated/signed search — sees
+        // a stable, reader-meaningful order. Plain ordering also puts
+        // "Gallery Annex — …" before "Gallery — …" (a locale collation
+        // in the browser sorts the dash the other way).
+        entries.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+        entries.into_iter().map(|(_, _, v)| v).collect()
     }
 
     /// FR-91a: build this server's search bloom filter — 4096 bits,

@@ -1,4 +1,4 @@
-import { ClassicClient, LINK_TYPE_NAMES, type LinkEntryClassic } from "./client";
+import { ClassicClient, linkTypeFace, linkTypeName, type LinkEntryClassic } from "./client";
 
 function esc(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -8,11 +8,10 @@ function firstLine(text: string): string {
   return text.split("\n")[0].slice(0, 72).trim();
 }
 
-/** Stable hue for unknown link-type ids (custom types are works). */
+/** One face for a link-type id: the built-in table, this server's
+ *  registered kinds, or a stable hue for an id nobody has named. */
 export function typeColor(id: number): string {
-  const known = LINK_TYPE_NAMES[id];
-  if (known) return known.color;
-  return `hsl(${Math.round((id * 137.508) % 360)} 45% 64%)`;
+  return linkTypeFace(id).color;
 }
 
 interface WinData {
@@ -87,8 +86,10 @@ export class WindowsView {
   }
 
   private async typeName(id: number): Promise<string> {
-    const known = LINK_TYPE_NAMES[id];
-    if (known) return known.name;
+    // built-ins and this server's registered kinds are known by name;
+    // only an unnamed id falls back to reading its definition work
+    const known = linkTypeName(id);
+    if (known !== null) return known;
     const hit = this.typeNames.get(id);
     if (hit) return hit;
     let name = `type ${id}`;
@@ -246,7 +247,7 @@ export class WindowsView {
       const shadows = lanes
         .map((m, li) => `inset 0 -${2 + li * 3}px 0 ${typeColor((m.link.link_types ?? [0])[0])}`)
         .join(", ");
-      const tint = `${typeColor((lanes[0].link.link_types ?? [0])[0])}14`;
+      const tint = `color-mix(in srgb, ${typeColor((lanes[0].link.link_types ?? [0])[0])} 8%, transparent)`;
       const names = lanes.map((m) => this.typeNameSync(m.link)).join(", ");
       const pad = (lanes.length - 1) * 3;
       const ids = [...new Set(lanes.map((m) => m.link.link_id))].join(" ");
@@ -308,7 +309,7 @@ export class WindowsView {
 
   private typeNameSync(l: LinkEntryClassic): string {
     const id = (l.link_types ?? [0])[0];
-    return LINK_TYPE_NAMES[id]?.name ?? this.typeNames.get(id) ?? "link";
+    return linkTypeName(id) ?? this.typeNames.get(id) ?? "link";
   }
 
   private wire(): void {

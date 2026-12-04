@@ -21,6 +21,17 @@ body.paper .win { box-shadow: 2px 3px 0 rgba(29, 26, 21, 0.16); }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
+/* A downward pull at the top of a phone page is the browser's
+ * pull-to-refresh — which would reload the app, drop the session,
+ * and dump the reader back at the connect gate mid-walk. The root
+ * refusal is enough: inner columns may still hand their spent
+ * gestures to the page (a column's bottom edge can sit below the
+ * screen, and only the page scroll can reveal it), so they keep
+ * default chaining — only the document never overscrolls to the
+ * browser. The deck's horizontal snap is the one place contain
+ * belongs: horizontal swipes should drive the deck alone. */
+html, body { overscroll-behavior-y: none; }
+.panes { overscroll-behavior-x: contain; }
 body {
   background: var(--paper);
   color: var(--ink);
@@ -29,7 +40,7 @@ body {
   line-height: 1.5;
 }
 
-#app { height: 100%; }
+#app { height: 100%; position: relative; }
 
 .gate {
   max-width: 420px; margin: 18vh auto; text-align: center;
@@ -97,6 +108,17 @@ article h2 { font-weight: 400; font-size: 22px; margin: 0 0 20px; }
   font: inherit; white-space: pre-wrap; font-family: inherit;
   margin: 0; hyphens: auto;
 }
+/* Gathered-passage ordinal: a small chip after each member passage —
+ * "which passage of how many" answers without a hover. Baseline-anchored
+ * with a relative nudge (not vertical-align: super, which raises the
+ * chip into the line above and onto its underline). */
+.ord {
+  font-size: 10px; line-height: 1; vertical-align: baseline;
+  position: relative; top: -3px;
+  margin-left: 1px; padding: 0 3px;
+  color: var(--ink-dim); border: 1px solid var(--rule); border-radius: 3px;
+  white-space: nowrap; user-select: none;
+}
 .stops { padding-left: 20px; }
 .stops li { margin: 10px 0; }
 
@@ -105,7 +127,7 @@ article h2 { font-weight: 400; font-size: 22px; margin: 0 0 20px; }
 
 /* Phase B: panes and beams */
 .panes { position: relative; display: grid; grid-template-columns: 1fr 1fr; gap: 28px; max-width: none; }
-.pane { border: 1px solid var(--rule); border-radius: 4px; background: var(--paper-inset); display: flex; flex-direction: column; min-height: 60vh; max-height: calc(100vh - 180px); }
+.pane { position: relative; border: 1px solid var(--rule); border-radius: 4px; background: var(--paper-inset); display: flex; flex-direction: column; min-width: 0; min-height: 60vh; max-height: calc(100vh - 180px); }
 .pane.ghost { opacity: 0.55; border-style: dashed; }
 .pane-head { display: flex; justify-content: space-between; align-items: baseline; padding: 14px 20px 8px; border-bottom: 1px solid var(--rule); }
 .pane-head h2 { font-size: 16.5px; font-weight: 400; margin: 0; }
@@ -119,7 +141,7 @@ article h2 { font-weight: 400; font-size: 22px; margin: 0 0 20px; }
 a.conn { display: block; padding: 4px 0; margin: 4px 0; text-decoration: none; color: var(--ink); cursor: pointer; font-size: 15px; }
 a.conn:hover { color: var(--accent); }
 #beams { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
-mark { color: inherit; border-radius: 2px; padding: 0 1px; }
+mark { color: inherit; background-color: transparent; border-radius: 2px; padding: 0 1px; }
 
 /* Phase C: transpointing windows */
 .stage { position: relative; height: 100%; overflow: hidden; }
@@ -170,10 +192,10 @@ mark { color: inherit; border-radius: 2px; padding: 0 1px; }
   background: rgba(210, 153, 34, 0.05); pointer-events: none;
 }
 .tbox-tab {
-  position: absolute; top: -16px; left: -1px; font-size: 11px; line-height: 14px;
+  display: block; width: fit-content; font-size: 11px; line-height: 15px;
   color: var(--accent); background: var(--paper-inset); border: 1px solid var(--accent);
-  border-bottom: none; border-radius: 2px 2px 0 0; padding: 0 5px;
-  pointer-events: auto; cursor: pointer; white-space: nowrap; max-width: 240px;
+  border-radius: 2px; padding: 0 5px; margin: 6px 0 2px;
+  cursor: pointer; white-space: nowrap; max-width: 240px;
   overflow: hidden; text-overflow: ellipsis;
 }
 .tbox-tab:hover { background: var(--accent); color: var(--paper-inset); }
@@ -231,6 +253,7 @@ body.paper .win.sat { transform: rotate(var(--tilt, 0.8deg)); }
   text-align: center;
 }
 .type-row { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; max-width: 360px; margin: 10px 0 12px; }
+.type-sep { margin: 6px 0 0; font-size: 10.5px; letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink-dim); }
 .type-pick {
   background: none; border: 1px solid var(--rule); color: var(--ink);
   border-radius: 999px; padding: 3px 12px; font: inherit; font-size: 13px;
@@ -240,15 +263,26 @@ body.paper .win.sat { transform: rotate(var(--tilt, 0.8deg)); }
 
 /* Find-the-term: translucent marker over search hits. */
 .searchhl-layer { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+
+/* The held passage: a dashed box that survives the browser's
+   single-selection limit while a connection is in progress. */
+.heldhl-layer { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.heldhl { position: absolute; border: 1px dashed var(--accent); border-radius: 2px; }
+.heldhl-label {
+  position: absolute; font-size: 10px; color: var(--accent);
+  letter-spacing: 0.4px; background: var(--paper-inset);
+  padding: 0 4px; border-radius: 2px;
+}
 .searchhl {
   position: absolute; background: rgba(210, 200, 80, 0.28);
   border-radius: 2px; pointer-events: none;
 }
 body.paper .searchhl { background: rgba(180, 140, 40, 0.18); }
 
-/* The lens: hover marginalia — "who wrote this?" */
+/* The lens: hover marginalia — "who wrote this?" The note is
+   informational only: it must never sit in a gesture's path. */
 .lens-note {
-  position: absolute; z-index: 6; pointer-events: auto;
+  position: absolute; z-index: 6; pointer-events: none;
   background: var(--paper-inset); border: 1px solid var(--rule);
   border-radius: 3px; padding: 2px 8px; font-size: 12px;
   color: var(--ink-dim); white-space: nowrap;
@@ -316,6 +350,11 @@ body.paper .stack-handle { background: #faf6ec; }
 .stack-work:last-child { border-bottom: none; margin-bottom: 0; }
 .stack-work.dimmed { opacity: 0.55; }
 .stack-work.dimmed:hover { opacity: 0.8; }
+/* Collapsed depth: an earlier work reads as one line until asked */
+.stack-work.collapsed .stack-work-head { cursor: pointer; padding: 4px 12px; }
+.stack-work.collapsed .stack-work-title { color: var(--ink-dim); }
+.stack-work.collapsed .stack-work-head:hover .stack-work-title { color: var(--ink); }
+.stack-cue { color: var(--ink-dim); font-size: 11px; margin-right: 4px; }
 .stack-work-head {
   display: flex; justify-content: space-between; align-items: baseline;
   padding: 8px 12px 4px;
@@ -328,7 +367,27 @@ body.paper .stack-handle { background: #faf6ec; }
 .stack-count {
   position: absolute; top: 4px; right: 8px; font-size: 11px;
   color: var(--ink-dim); z-index: 7;
+  background: none; border: none; cursor: pointer;
+  font-family: inherit; padding: 2px 4px;
 }
+.stack-count:hover { color: var(--ink); }
+
+/* Column contents: the count is a button; the list names every
+   work in the column's stack and jumps to any of them. */
+.stack-list {
+  position: absolute; top: 24px; right: 8px; z-index: 12;
+  display: flex; flex-direction: column; min-width: 180px; max-width: 300px;
+  background: var(--paper-inset); border: 1px solid var(--rule); border-radius: 4px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4); padding: 4px;
+}
+.stack-entry {
+  background: none; border: none; text-align: left; font: inherit;
+  font-size: 12px; color: var(--ink); padding: 5px 8px; border-radius: 3px;
+  cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  max-width: 288px;
+}
+.stack-entry:hover { background: rgba(0, 0, 0, 0.06); }
+.stack-entry.on { color: var(--accent); }
 
 /* Find-similar: "more like this" passage results */
 .similar-list { flex-direction: column; max-height: 300px; overflow-y: auto; }
@@ -405,17 +464,33 @@ body.paper .stack-handle { background: #faf6ec; }
   .navbtns button#nav-toggle { display: inline-block; }
   .head-link { padding: 2px 8px; font-size: 12.5px; }
 
-  #app { height: auto; min-height: 100vh; min-height: 100dvh; }
-  .frame { display: block; height: auto; }
+  /* App shell: the frame is locked to the dynamic viewport — the page
+   * never scrolls. The reading column is the only scroller that
+   * matters, so its fold is always on screen: no scroll chaining for
+   * the phone to get wrong, no pane edge hidden under the browser
+   * toolbar, and pull-to-refresh has nothing to take. Trails still
+   * scroll in main (their article is the tall thing); while reading,
+   * the deck fills main exactly. */
+  #app {
+    height: 100vh; height: 100dvh;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  html, body { overflow: hidden; }
+  .frame { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; height: auto; }
   nav {
+    flex: 0 0 auto;
     border-right: none; border-bottom: 1px solid var(--rule);
     max-height: 30vh; padding: 12px 14px;
   }
   body.nav-collapsed nav { display: none; }
-  main { padding: 12px; overflow: visible; }
+  main {
+    flex: 1 1 auto; min-height: 0;
+    padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+  }
 
   .panes {
-    display: flex; gap: 12px;
+    display: flex; gap: 12px; height: 100%;
     overflow-x: auto; scroll-snap-type: x mandatory;
     justify-content: safe center;
     -webkit-overflow-scrolling: touch;
@@ -426,10 +501,11 @@ body.paper .stack-handle { background: #faf6ec; }
      give the snap range for end cards to center too. */
   .panes::before, .panes::after { content: ""; flex: 0 0 12vw; }
   .navbtns button#mode-toggle { display: none; }
+  /* The pane stretches to fill the deck's height (the shell owns the
+     screen); the column inside it does all the scrolling. */
   .pane {
     flex: 0 0 86vw; scroll-snap-align: center; scroll-snap-stop: always;
-    min-height: 45vh;
-    height: calc(100vh - 320px); height: calc(100dvh - 320px);
+    height: auto; min-height: 0;
     max-height: none;
   }
   .pane.ghost { display: none; }
@@ -437,7 +513,7 @@ body.paper .stack-handle { background: #faf6ec; }
 
   .beam-panel { min-width: 0; width: calc(100vw - 28px); }
   .type-panel { max-width: calc(100vw - 24px); }
-  .tbox-tab { max-width: 150px; }
+  .tbox-tab { max-width: 200px; }
 
   .gate { margin: 12vh auto; }
 }
@@ -446,10 +522,7 @@ body.paper .stack-handle { background: #faf6ec; }
 @media (orientation: landscape) and (max-height: 500px) {
   nav { max-height: 26vh; }
   .panes::before, .panes::after { flex-basis: 20vw; }
-  .pane {
-    flex-basis: 58vw;
-    height: calc(100vh - 170px); height: calc(100dvh - 170px);
-  }
+  .pane { flex-basis: 58vw; }
 }
 
 /* The chip: a followed connection names itself where the beam
@@ -466,3 +539,47 @@ body.paper .stack-handle { background: #faf6ec; }
   display: none;
 }
 .follow-chip.on { display: block; animation: lens-fade-in 0.15s ease-out; }
+
+/* Pre-click preview: what a click will do, said before you
+   commit. Appears only while the pointer rests on a live
+   passage; the resting page stays clean. */
+#hover-preview {
+  position: fixed; z-index: 70; max-width: 340px;
+  background: var(--paper-inset); color: var(--ink);
+  border: 1px solid var(--rule); border-radius: 4px;
+  padding: 8px 12px; font-size: 13px; line-height: 1.45;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  pointer-events: none;
+  animation: lens-fade-in 0.12s ease-out;
+}
+#hover-preview .hp-type { font-weight: 600; }
+#hover-preview .hp-set { margin-top: 6px; padding-top: 5px; border-top: 1px dotted var(--rule); }
+#hover-preview .hp-member { color: var(--ink-dim); margin-top: 2px; }
+
+mark[data-link]:hover { filter: brightness(0.9); }
+
+/* The connect button rides the text selection: the lesson's
+   "select this sentence and click the Link button", kept. The
+   pair variant offers "link these two passages" when an earlier
+   selection waits in another column. */
+#sel-connect,
+#sel-connect-pair {
+  position: fixed; z-index: 65;
+  background: var(--paper-inset); color: var(--ink);
+  border: 1px solid var(--accent); border-radius: 999px;
+  padding: 4px 12px; font-size: 13px; font-family: inherit;
+  cursor: pointer; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  animation: lens-fade-in 0.12s ease-out;
+}
+#sel-connect:hover,
+#sel-connect-pair:hover { background: var(--accent); color: var(--paper-inset); }
+#sel-connect-pair { border-style: dashed; }
+
+/* An idempotent follow answers visibly: the destination column
+   pulses once, so "already open" never reads as "nothing
+   happened". */
+@keyframes dest-flash {
+  0% { box-shadow: 0 0 0 3px var(--accent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+.flash-dest { animation: dest-flash 1.1s ease-out; }

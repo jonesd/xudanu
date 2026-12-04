@@ -1,7 +1,9 @@
 import {
   ClassicClient,
   LINK_TYPE_NAMES,
+  REGISTERED_LINK_TYPES,
   WireError,
+  linkTypeFace,
   type AttributionSpan,
   type InlineTransclusions,
   type LinkEntryClassic,
@@ -48,31 +50,135 @@ let editing: { workId: number; pane: Col } | null = null;
 let statusTimer: number | null = null;
 
 type LinkDraft =
-  | { stage: "origin"; from: Col; start: number; end: number; excerpt: string }
-  | { stage: "far"; from: Col; start: number; end: number; excerpt: string; farWork: number; farTitle: string; farRef?: { start: number; end: number; excerpt: string } };
+  | { stage: "origin"; from: Col; fromWork: number; start: number; end: number; excerpt: string }
+  | { stage: "far"; from: Col; fromWork: number; start: number; end: number; excerpt: string; farWork: number; farTitle: string; farRef?: { start: number; end: number; excerpt: string } };
 let draft: LinkDraft | null = null;
-let lastSel: { pane: Col; start: number; end: number } | null = null;
+
+/** The undo ledger: the last few committed authoring moves, newest
+ *  last. ⌘Z walks it back one move at a time — the way back for a
+ *  hand that slipped after the click (the classic surface's one
+ *  irreversibility, closed). */
+type UndoAction =
+  | { kind: "link"; linkId: number; works: number[] }
+  | { kind: "gather"; linkId: number; endName: string; attachment: { workContext: number; excerpt: string; start: number; end: number }; works: number[] };
+const undoLog: UndoAction[] = [];
+
+let lastSel: { pane: Col; work: number; start: number; end: number } | null = null;
+let lastSelAt = 0;
+/** The selection the current one replaced — "select both
+ *  passages, then link" pairs it with the new one in a click. */
+let prevSel: { pane: Col; work: number; start: number; end: number } | null = null;
+let prevSelAt = 0;
 
 document.addEventListener("selectionchange", () => {
   const sel = window.getSelection();
-  if (!sel || sel.isCollapsed) return;
+  if (!sel || sel.isCollapsed) { hideSelConnect(); return; }
   for (const tag of COLS) {
-    const pane = paneAt(tag);
-    if (!pane) continue;
-    const hit = selectionIn(pane, `scroll-${tag}`);
+    const hit = selectionInStack(tag);
     if (hit) {
-      lastSel = { pane: tag, ...hit };
+      prevSel = lastSel;
+      prevSelAt = lastSelAt;
+      lastSel = { pane: tag, work: hit.pane.workId, start: hit.start, end: hit.end };
+      lastSelAt = Date.now();
+      showSelConnect(tag, hit.pane.workId, sel);
       return;
     }
   }
+  hideSelConnect();
 });
 
-/** Map the current DOM selection inside a pane's <pre> to character
- *  offsets in that pane's work text. */
-function selectionIn(pane: Pane, scrollId: string): { start: number; end: number } | null {
+/** The connect button rides the selection itself: "select this
+ *  sentence and click the Link button" — the lesson's promise,
+ *  finally kept. The quiet ⧉ on the work's header remains for
+ *  experts; this is the door a first-time reader can find. */
+function showSelConnect(tag: Col, work: number, sel: Selection): void {
+  if (!canConnect()) return;
+  // While a connection is held, a selection in ANOTHER WORK — the
+  // next column or a work stacked lower in this one — is the far
+  // end: the ⤳ step the status line promises.
+  const held = draft && draft.stage === "origin" ? draft.fromWork : null;
+  const farEnd = held !== null && work !== held;
+  let rect: DOMRect | null = null;
+  try { rect = sel.getRangeAt(0).getBoundingClientRect(); } catch { rect = null; }
+  hideSelConnect();
+  const b = document.createElement("button");
+  b.id = "sel-connect";
+  b.textContent = farEnd ? "⤳ make this the far end" : "⧉ connect this selection";
+  b.title = farEnd ? "connect the held passage to this one" : "make a connection from this passage";
+  b.onclick = (ev) => {
+    ev.stopPropagation();
+    hideSelConnect();
+    if (farEnd) farFromPaneB();
+    else beginLinkFromSelection(tag);
+  };
+  document.body.appendChild(b);
+  const bw = b.offsetWidth;
+  let x = rect ? rect.left : 8;
+  let y = rect ? rect.bottom + 6 : 8;
+  if (y + 34 > window.innerHeight - 8) y = rect ? Math.max(8, rect.top - 34) : 8;
+  x = Math.min(Math.max(8, x), window.innerWidth - bw - 8);
+  b.style.left = `${Math.round(x)}px`;
+  b.style.top = `${Math.round(y)}px`;
+
+  // "Select both passages, then link" — when no connection is held
+  // but an earlier selection sits in another column, pair them in
+  // one click: the previous selection becomes the origin, this one
+  // the far end, and the type panel opens directly.
+  if (!farEnd && prevSel && prevSel.pane !== tag && prevSel.end > prevSel.start
+      && prevSelAt > Date.now() - 180_000
+      && paneAt(prevSel.pane) && paneAt(tag)) {
+    const other = prevSel.pane.toUpperCase();
+    const p = document.createElement("button");
+    p.id = "sel-connect-pair";
+    p.textContent = "⧉ link these two passages";
+    p.title = `pair this with the passage selected earlier in column ${other}`;
+    p.onclick = (ev) => {
+      ev.stopPropagation();
+      hideSelConnect();
+      const prev = prevSel!;
+      beginLinkFromSelection(prev.pane, prev);
+      farFromPaneB();
+    };
+    document.body.appendChild(p);
+    const pw = p.offsetWidth;
+    let py = y + 38;
+    if (py + 34 > window.innerHeight - 8) py = Math.max(8, y - 38);
+    p.style.left = `${Math.round(Math.min(Math.max(8, x), window.innerWidth - pw - 8))}px`;
+    p.style.top = `${Math.round(py)}px`;
+  }
+}
+
+function hideSelConnect(): void {
+  document.getElementById("sel-connect")?.remove();
+  document.getElementById("sel-connect-pair")?.remove();
+}
+
+/** Map the current DOM selection to character offsets in whichever
+ *  work of the column's stack contains it — the top work or any
+ *  expanded work below it. */
+function selectionInStack(tag: Col): { pane: Pane; start: number; end: number } | null {
+  const stack = stackAt(tag);
+  for (let i = 0; i < stack.length; i++) {
+    const hit = selectionInBody(`scroll-${tag}-${i}`, stack[i]);
+    if (hit) return hit;
+  }
+  // The windows posture shows the stack-a top as the center window —
+  // its body is this column's body in that costume. Without this
+  // lookup, selecting in the center never offered the ⧉ at all.
+  if (tag === "a" && stack.length > 0) {
+    const hit = selectionInBody("body-center", stack[0]);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/** A selection inside one work body (a stacked work's scroll div or
+ *  the windows center), mapped to offsets in that work's text. */
+function selectionInBody(id: string, pane: Pane): { pane: Pane; start: number; end: number } | null {
   const sel = window.getSelection();
-  const pre = document.querySelector(`#${scrollId} pre`);
-  if (!sel || sel.isCollapsed || !pre || !sel.anchorNode || !pre.contains(sel.anchorNode)) return null;
+  if (!sel || sel.isCollapsed || !sel.anchorNode) return null;
+  const pre = document.getElementById(id)?.querySelector("pre") ?? null;
+  if (!pre || !pre.contains(sel.anchorNode)) return null;
   const range = sel.getRangeAt(0);
   if (!pre.contains(range.startContainer) || !pre.contains(range.endContainer)) return null;
   const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
@@ -88,7 +194,7 @@ function selectionIn(pane: Pane, scrollId: string): { start: number; end: number
   if (start < 0 || end < 0) return null;
   if (start > end) [start, end] = [end, start];
   if (start === end || end > pane.text.length) return null;
-  return { start, end };
+  return { pane, start, end };
 }
 
 function setStatus(msg: string): void {
@@ -128,8 +234,80 @@ async function fetchPane(client: ClassicClient, workId: number): Promise<Pane> {
 let stackA: Pane[] = [];
 let stackB: Pane[] = [];
 let stackC: Pane[] = [];
+/** Earlier works render collapsed (one line) by default; these keys
+ *  ("col:workId") are the ones the reader has expanded. Activation to
+ *  the top of a column resets a work to collapsed. */
+let expandedStack = new Set<string>();
+/** The column-contents list: which column's stack list is open. */
+let openStackList: Col | null = null;
 const COLS = ["a", "b", "c"] as const;
 type Col = (typeof COLS)[number];
+
+/** The reading layout, written down: which works stand in which
+ *  columns (index 0 = the top of the stack), and which stacked works
+ *  are expanded. localStorage is per-origin, so each server
+ *  remembers its own session. */
+interface SavedLayout {
+  cols: { a: number[]; b: number[]; c: number[] };
+  expanded: string[];
+}
+const LAYOUT_KEY = "xudanu_classic_layout";
+
+/** The layout only becomes writable after the session's first
+ *  complete render: interim renders (a registry refresh landing
+ *  mid-boot) run with the client live but the stacks not yet
+ *  restored, and would wipe the saved session with an empty one. */
+let layoutLive = false;
+
+function saveLayout(): void {
+  // Only a live session writes its layout down — the boot-time
+  // renders (gate, home) run before any connection exists and would
+  // otherwise wipe the saved session on every page load.
+  if (!client || !layoutLive) return;
+  const layout: SavedLayout = {
+    cols: {
+      a: stackA.map((w) => w.workId),
+      b: stackB.map((w) => w.workId),
+      c: stackC.map((w) => w.workId),
+    },
+    expanded: [...expandedStack],
+  };
+  try {
+    localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
+  } catch {
+    /* private mode or full storage — the session just won't persist */
+  }
+}
+
+/** Rebuild the columns from the saved layout on a cold boot. A work
+ *  the server no longer has is skipped, not fatal. Returns whether
+ *  anything came back. */
+async function restoreSavedLayout(): Promise<boolean> {
+  if (!client) return false;
+  let saved: SavedLayout | null = null;
+  try {
+    saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "null") as SavedLayout | null;
+  } catch {
+    saved = null;
+  }
+  if (!saved || typeof saved.cols !== "object") return false;
+  const expanded = Array.isArray(saved.expanded) ? saved.expanded : [];
+  let any = false;
+  await Promise.all(COLS.map(async (tag) => {
+    const ids = (Array.isArray(saved!.cols[tag]) ? saved!.cols[tag] : []).filter((n) => typeof n === "number");
+    const panes = (await Promise.all(
+      ids.map((id) => fetchPane(client!, id).catch(() => null)),
+    )).filter((p): p is Pane => p !== null);
+    if (tag === "a") stackA = panes;
+    if (tag === "b") stackB = panes;
+    if (tag === "c") stackC = panes;
+    if (panes.length > 0) any = true;
+    for (const p of panes) {
+      if (expanded.includes(`${tag}:${p.workId}`)) expandedStack.add(`${tag}:${p.workId}`);
+    }
+  }));
+  return any;
+}
 
 /** Layout snapshot carried in a history entry: `s` is the nav
  *  sequence, `w` the work this entry opened, `col` the column it
@@ -184,6 +362,14 @@ function paneAt(tag: Col): Pane | null {
   return stack.length > 0 ? stack[0] : null;
 }
 
+/** Refresh one work's entry in a column's stack, wherever it sits —
+ *  the top or an expanded work below it. */
+function updateStackEntry(tag: Col, workId: number, pane: Pane): void {
+  const stack = stackAt(tag);
+  const i = stack.findIndex((w) => w.workId === workId);
+  if (i !== -1) stack[i] = pane;
+}
+
 /** Replace the active work in a column. */
 function setPane(tag: Col, p: Pane | null): void {
   const stack = stackAt(tag);
@@ -205,10 +391,26 @@ function appendToStack(tag: Col, p: Pane): void {
     // already in the stack: move it to the top (re-activate)
     stack.splice(existing, 1);
     stack.unshift(p);
+    expandedStack.delete(`${tag}:${p.workId}`);
     return;
   }
   stack.unshift(p);
   if (stack.length > STACK_CAP) stack.pop();
+}
+
+/** A newly collapsed row can land below the fold, where the reader
+ *  can't see the trail growing — a half-clipped line there reads as a
+ *  bug, not as depth. After a stack grows, nudge the column's scroll
+ *  just enough to peek the lowest line (roughly 28px of it). */
+function peekStack(tag: Col): void {
+  const scroll = document.getElementById(`scroll-${tag}`);
+  if (!scroll) return;
+  const rows = scroll.querySelectorAll(".stack-work");
+  if (rows.length < 2) return;
+  const last = rows[rows.length - 1] as HTMLElement;
+  const hidden = last.getBoundingClientRect().top - scroll.getBoundingClientRect().bottom;
+  const by = Math.round(hidden + 28);
+  if (by > 0) scroll.scrollTo({ top: scroll.scrollTop + by, behavior: "smooth" });
 }
 
 /** Activate a specific work within a stack (by index). */
@@ -290,8 +492,7 @@ function esc(s: string): string {
 }
 
 function typeOf(l: LinkEntryClassic): { name: string; color: string } {
-  const id = (l.link_types ?? [0])[0];
-  return LINK_TYPE_NAMES[id] ?? { name: "link", color: "#8a857b" };
+  return linkTypeFace((l.link_types ?? [0])[0]);
 }
 
 interface Mark {
@@ -330,16 +531,47 @@ function marksFor(pane: Pane): Mark[] {
 
 function renderText(pane: Pane): string {
   const marks = marksFor(pane);
+  // Live windows carry their identity tab in the text flow, on a line of
+  // its own above the window — never as an overlay above the text, where
+  // it would land on the link mark before the window and steal its clicks.
+  const wins = (pane.inline?.spanRanges ?? [])
+    .map((sp) => ({
+      start: Math.max(0, Math.min(sp.flat_start ?? sp.char_start, pane.text.length)),
+      end: Math.max(0, Math.min(sp.flat_end ?? sp.char_end, pane.text.length)),
+      src: sp.source_work_id,
+    }))
+    .filter((w) => w.end > w.start)
+    .sort((a, b) => a.start - b.start);
+  const tabFor = (src: number): string => {
+    const title = pane.inline?.sourceTitles[String(src)] ?? `work ${src.toString(16)}`;
+    // Long corpus titles share a collection prefix ("Gallery Annex — ");
+    // the tab should name its source, not the collection. The tooltip
+    // keeps the full title.
+    const label = title.replace(/^(?:Gallery Annex|Gallery)\s*[—-]\s*/, "").slice(0, 28).replace(/[\s(—-]+$/, "");
+    return `<span class="tbox-tab" data-src="${src}" title="same content — live window onto: ${esc(title)}">↩ ${esc(label.slice(0, 28))}</span>`;
+  };
   let html = "";
   let pos = 0;
+  const flushWins = (upto: number): void => {
+    while (wins.length > 0 && wins[0].start < upto) {
+      const w = wins.shift()!;
+      if (w.start < pos) continue;
+      html += esc(pane.text.slice(pos, w.start)) + tabFor(w.src);
+      pos = w.start;
+    }
+  };
   for (const m of marks) {
-    if (m.start < pos || m.start > pane.text.length) continue;
+    if (m.start > pane.text.length) continue;
+    flushWins(m.start);
+    if (m.start < pos) continue;
     html += esc(pane.text.slice(pos, m.start));
     const t = typeOf(m.link);
-    const ord = m.ordinal ? ` (gathered passage ${m.ordinal.i} of ${m.ordinal.n})` : "";
-    html += `<mark data-link="${m.link.link_id}" style="border-bottom:2px solid ${t.color};background:${t.color}18;cursor:pointer" title="${esc(t.name)}${esc(ord)} → ${esc(farTitle(m.link, pane.workId))}">${esc(pane.text.slice(m.start, Math.min(m.end, pane.text.length)))}</mark>`;
+    const ordAttr = m.ordinal ? ` data-ordinal="${m.ordinal.i}/${m.ordinal.n}"` : "";
+    html += `<mark data-link="${m.link.link_id}"${ordAttr} style="border-bottom:2px solid ${t.color};background:color-mix(in srgb, ${t.color} 9%, transparent);cursor:pointer">${esc(pane.text.slice(m.start, Math.min(m.end, pane.text.length)))}</mark>`;
+    if (m.ordinal) html += `<sup class="ord" title="gathered passage ${m.ordinal.i} of ${m.ordinal.n}">${m.ordinal.i}/${m.ordinal.n}</sup>`;
     pos = Math.min(m.end, pane.text.length);
   }
+  flushWins(pane.text.length + 1);
   html += esc(pane.text.slice(pos));
   return html;
 }
@@ -371,6 +603,7 @@ async function openWork(workId: number, pane: "A" | "B" | "C", push = true): Pro
   if (push) pushHist(workId, col);
   appendToStack(col, p);
   render();
+  peekStack(col);
   deckFocus(col);
 }
 
@@ -398,29 +631,37 @@ function paneHtml(tag: Col): string {
     </section>`;
   }
 
-  // render each work in the stack
+  // render each work in the stack — earlier works collapse to one
+  // line by default: depth stays real, but the column reads as one
+  // page until the reader asks for what sits below it
   const worksHtml = stack.map((wk, i) => {
     const isActive = i === 0;
     const dimClass = isActive ? "" : " dimmed";
+    const key = `${tag}:${wk.workId}`;
+    const collapsed = !isActive && !expandedStack.has(key);
     const wTools: string[] = [];
     if (!isEditingHere) {
-      if (i > 0) wTools.push(`<button class="close-pane" data-reorder-pane="${tag}" data-reorder-idx="${i}" data-reorder-dir="up" title="move up">↑</button>`);
-      if (i < stack.length - 1) wTools.push(`<button class="close-pane" data-reorder-pane="${tag}" data-reorder-idx="${i}" data-reorder-dir="down" title="move down">↓</button>`);
-      wTools.push(`<button class="close-pane" data-similar-pane="${tag}" data-similar-idx="${i}" title="find more like this passage">⇄</button>`);
-      if (canConnect()) wTools.push(`<button class="close-pane" data-link-pane="${tag}" data-work-idx="${i}" title="connect this selection">⧉</button>`);
-      if (canWrite()) wTools.push(`<button class="close-pane" data-revise-pane="${tag}" data-revise-idx="${i}" title="revise this work">✎</button>`);
+      if (!collapsed) {
+        if (!isActive) wTools.push(`<button class="close-pane" data-stack-collapse="${key}" title="collapse to a line">▾</button>`);
+        if (i > 0) wTools.push(`<button class="close-pane" data-reorder-pane="${tag}" data-reorder-idx="${i}" data-reorder-dir="up" title="move up">↑</button>`);
+        if (i < stack.length - 1) wTools.push(`<button class="close-pane" data-reorder-pane="${tag}" data-reorder-idx="${i}" data-reorder-dir="down" title="move down">↓</button>`);
+        wTools.push(`<button class="close-pane" data-similar-pane="${tag}" data-similar-idx="${i}" title="find more like this passage">⇄</button>`);
+        if (canConnect()) wTools.push(`<button class="close-pane" data-link-pane="${tag}" data-work-idx="${i}" title="connect this selection">⧉</button>`);
+        if (canWrite()) wTools.push(`<button class="close-pane" data-revise-pane="${tag}" data-revise-idx="${i}" title="revise this work">✎</button>`);
+      }
       wTools.push(`<button class="close-pane" data-close-pane="${tag}" data-close-idx="${i}" title="remove from stack">×</button>`);
     }
     const body = isEditingHere && isActive
       ? `<textarea id="revise-text" class="revise" spellcheck="false">${esc(wk.text)}</textarea>`
       : `<pre class="prose">${renderText(wk)}</pre>`;
 
-    return `<div class="stack-work${dimClass}" id="work-${tag}-${i}" data-work-id="${wk.workId}">
+    const rowAttr = collapsed ? ` data-stack-expand="${key}"` : "";
+    return `<div class="stack-work${dimClass}${collapsed ? " collapsed" : ""}" id="work-${tag}-${i}" data-work-id="${wk.workId}"${rowAttr}>
       <div class="stack-work-head">
-        <h3 class="stack-work-title">${esc(wk.title)}</h3>
+        <h3 class="stack-work-title">${collapsed ? `<span class="stack-cue">&#9656;</span>` : ""}${esc(wk.title)}</h3>
         <span class="win-tools">${wTools.join("")}</span>
       </div>
-      <div class="stack-work-body" id="scroll-${tag}-${i}">${body}</div>
+      ${collapsed ? "" : `<div class="stack-work-body" id="scroll-${tag}-${i}">${body}</div>`}
     </div>`;
   }).join("");
 
@@ -429,10 +670,12 @@ function paneHtml(tag: Col): string {
     : "";
 
   const focused = !isEditingHere && focusPane === tag ? " focused" : "";
+  const countLabel = `${stack.length} ${stack.length === 1 ? "work" : "works"}`;
   return `<section class="pane${focused}" id="pane-${tag}">
-    <div class="stack-count" id="stack-count-${tag}">${stack.length > 1 ? `${stack.length} works` : ""}</div>
+    <button class="stack-count" id="stack-count-${tag}" data-stack-list="${tag}" title="what's in this column — click to list and jump">${countLabel} ⌄</button>${openStackList === tag ? stackListHtml(tag, stack) : ""}
     <div class="pane-scroll" id="scroll-${tag}">
       <div class="searchhl-layer" id="searchhl-${tag}"></div>
+      <div class="heldhl-layer" id="heldhl-${tag}"></div>
       <div class="tboxes" id="tboxes-${tag}"></div>
       ${worksHtml}
     </div>
@@ -440,14 +683,38 @@ function paneHtml(tag: Col): string {
   </section>`;
 }
 
+/** Column contents: one entry per work in the column's stack —
+ *  the reader can see everything piled in a column and jump to
+ *  any of it, instead of discovering depth by scrolling. */
+function stackListHtml(tag: Col, stack: Pane[]): string {
+  const entries = stack.map((wk, i) => {
+    const label = wk.title.length > 60 ? wk.title.slice(0, 60) + "…" : wk.title;
+    return `<button class="stack-entry${i === 0 ? " on" : ""}" data-stack-jump="${tag}" data-jump-idx="${i}" title="${esc(wk.title)}">${i === 0 ? "▸ " : ""}${esc(label)}</button>`;
+  }).join("");
+  return `<div class="stack-list" id="stack-list-${tag}">${entries}</div>`;
+}
+
 function typePanelHtml(): string {
   const d = draft as Extract<LinkDraft, { stage: "far" }>;
   const btns = Object.entries(LINK_TYPE_NAMES)
     .map(([id, t]) => `<button class="type-pick" data-type="${id}" style="border-color:${t.color};color:${t.color}">${esc(t.name)}</button>`)
     .join("");
+  // This server's own kinds, registered on the wire (the work IS the
+  // type — its id is the definition work's). Offered in their own
+  // group, apart from the universal built-ins.
+  const regBtns = [...REGISTERED_LINK_TYPES.entries()]
+    .map(([id, t]) => {
+      const face = linkTypeFace(id);
+      return `<button class="type-pick" data-type="${id}" style="border-color:${face.color};color:${face.color}" title="registered kind — the work IS the type (0x${id.toString(16)})">${esc(t.name)}</button>`;
+    })
+    .join("");
+  const regGroup = regBtns
+    ? `<div class="type-sep">registered on this server</div><div class="type-row">${regBtns}</div>`
+    : "";
   return `<div class="type-panel" id="type-panel">
     <h3>connect · ${esc(d.farTitle.slice(0, 44))}</h3>
     <div class="type-row">${btns}</div>
+    ${regGroup}
     <button id="link-cancel" class="revise-btn ghosted">cancel</button>
   </div>`;
 }
@@ -463,7 +730,10 @@ interface GatherableEnd {
 /** Ends of existing links on the left work that this work's side
  *  can absorb another passage into (any end with members). */
 function gatherableEnds(): GatherableEnd[] {
-  const originPane = draft && draft.stage === "origin" ? paneAt(draft.from) : paneAt("a");
+  const originDraft = draft && draft.stage === "origin" ? draft : null;
+  const originPane = originDraft
+    ? stackAt(originDraft.from).find((w) => w.workId === originDraft.fromWork) ?? null
+    : paneAt("a");
   if (!originPane) return [];
   const origin = originPane;
   const out: GatherableEnd[] = [];
@@ -506,114 +776,101 @@ function gatherPanelHtml(): string {
 async function gatherDraftSelection(linkId: number, endName: string): Promise<void> {
   if (!client || !draft || draft.stage !== "origin") return;
   const d = draft;
-  const originPane = paneAt(d.from);
-  if (!originPane) return;
+  const originPane = stackAt(d.from).find((w) => w.workId === d.fromWork) ?? null;
+  if (!originPane) { draft = null; render(); return; }
   draft = null;
+  const attachment = { workContext: originPane.workId, excerpt: d.excerpt, start: d.start, end: d.end };
   try {
-    await client.gatherInto(linkId, endName, {
-      workContext: originPane.workId,
-      excerpt: d.excerpt,
-      start: d.start,
-      end: d.end,
-    });
+    await client.gatherInto(linkId, endName, attachment);
   } catch (e) {
     setStatus((e as Error).message);
     render();
     return;
   }
-  setPane(d.from, { ...originPane, links: await client.linksFor(originPane.workId) });
+  undoLog.push({ kind: "gather", linkId, endName, attachment, works: [originPane.workId] });
+  if (undoLog.length > 10) undoLog.shift();
+  updateStackEntry(d.from, originPane.workId, { ...originPane, links: await client.linksFor(originPane.workId) });
   render();
-  setStatus("gathered — the passage joined the end");
+  setStatus("gathered — the passage joined the end (⌘Z takes it back)");
 }
 
-function beginLinkFromSelection(from: Col = "a"): void {
+function beginLinkFromSelection(from: Col = "a", hit?: { work: number; start: number; end: number }): void {
   if (!canConnect()) {
     setStatus("this server is read-only");
     return;
   }
   const stack = stackAt(from);
   if (stack.length === 0) return;
+  const paneFor = (workId: number): Pane | null => stack.find((w) => w.workId === workId) ?? null;
 
-  // Find which work in the stack contains the selection
-  const sel = window.getSelection();
-  let targetPane: Pane | null = null;
-  let start = 0;
-  let end = 0;
-
-  if (sel && !sel.isCollapsed && sel.anchorNode) {
-    for (let i = 0; i < stack.length; i++) {
-      const bodyEl = document.getElementById(`scroll-${from}-${i}`);
-      if (bodyEl && bodyEl.contains(sel.anchorNode)) {
-        targetPane = stack[i];
-        // compute offsets within this work's text
-        const pre = bodyEl.querySelector("pre");
-        if (pre) {
-          const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
-          let pos = 0;
-          while (walker.nextNode()) {
-            const node = walker.currentNode as Text;
-            if (node === sel.anchorNode) {
-              start = pos + sel.anchorOffset;
-              break;
-            }
-            pos += node.length;
-          }
-          const endNode = sel.focusNode;
-          if (endNode && pre.contains(endNode) && endNode.nodeType === Node.TEXT_NODE) {
-            const walker2 = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
-            pos = 0;
-            while (walker2.nextNode()) {
-              const node = walker2.currentNode as Text;
-              if (node === endNode) {
-                end = pos + sel.focusOffset;
-                break;
-              }
-              pos += node.length;
-            }
-          }
-          if (start > end) [start, end] = [end, start];
-        }
-        break;
-      }
+  // An explicit hit (the pairing pill's earlier selection) skips
+  // the live-DOM scan: the browser has since moved the selection.
+  if (hit) {
+    const pane = paneFor(hit.work);
+    if (pane && hit.end > hit.start && hit.end <= pane.text.length) {
+      draft = { stage: "origin", from, fromWork: pane.workId, start: hit.start, end: hit.end, excerpt: pane.text.slice(hit.start, hit.end) };
+      render();
+      setStatus("origin held — select a passage in another column or another work and click ⤳, or click any work");
+      return;
     }
   }
 
+  // Find which work in the stack contains the selection — the same
+  // lookup the selectionchange handler uses, windows costume included
+  const live = selectionInStack(from);
+  const targetPane = live?.pane ?? null;
+  const start = live?.start ?? 0;
+  const end = live?.end ?? 0;
+
   if (!targetPane || end <= start || start < 0) {
+    // The live selection can vanish when a button takes focus; the
+    // recorded one (selectionchange) still holds the passage.
+    if (lastSel && lastSel.pane === from) {
+      const p = paneFor(lastSel.work);
+      if (p && lastSel.end > lastSel.start) {
+        draft = { stage: "origin", from, fromWork: lastSel.work, start: lastSel.start, end: lastSel.end, excerpt: p.text.slice(lastSel.start, lastSel.end) };
+        render();
+        setStatus("origin held — select a passage in another column or another work and click ⤳, or click any work");
+        return;
+      }
+    }
     setStatus("select a passage in this column first");
     return;
   }
 
-  draft = { stage: "origin", from, start, end, excerpt: targetPane.text.slice(start, end) };
+  draft = { stage: "origin", from, fromWork: targetPane.workId, start, end, excerpt: targetPane.text.slice(start, end) };
   render();
-  setStatus("origin held — select a passage in another column and press ⤳, or click any work");
+  setStatus("origin held — select a passage in another column or another work and click ⤳, or click any work");
 }
 
 function farFromPaneB(): void {
   if (!draft || draft.stage !== "origin") return;
-  const tags: Col[] = ["b", "c"];
-  let s: { start: number; end: number } | null = null;
-  let farPane: Pane | null = null;
-  for (const tag of tags) {
-    const pane = paneAt(tag);
-    if (!pane) continue;
-    const live = selectionIn(pane, `scroll-${tag}`);
-    const hit = live ?? (lastSel?.pane === tag ? { start: lastSel.start, end: lastSel.end } : null);
-    if (hit) {
-      s = hit;
-      farPane = pane;
-      break;
-    }
+  // The far end can sit in any column's stack — beside the origin,
+  // or lower in the same column — in any expanded work.
+  let farHit: { pane: Pane; start: number; end: number } | null = null;
+  for (const tag of COLS) {
+    const live = selectionInStack(tag);
+    if (live && live.pane.workId !== draft.fromWork) { farHit = live; break; }
   }
-  if (!farPane || !s) return;
-  const farP = farPane;  draft = {
+  // The live selection can vanish when the button takes focus; the
+  // recorded one (selectionchange) still holds the passage.
+  const ls = lastSel;
+  if (!farHit && ls && ls.end > ls.start && ls.work !== draft.fromWork) {
+    const pane = stackAt(ls.pane).find((w) => w.workId === ls.work) ?? null;
+    if (pane) farHit = { pane, start: ls.start, end: ls.end };
+  }
+  if (!farHit) return;
+  const farP = farHit.pane;
+  draft = {
     stage: "far",
     from: draft.from,
+    fromWork: draft.fromWork,
     start: draft.start,
     end: draft.end,
     excerpt: draft.excerpt,
     farWork: farP.workId,
     farTitle: farP.title,
-    farRef: { start: s.start, end: s.end, excerpt: farP.text.slice(s.start, s.end) },
+    farRef: { start: farHit.start, end: farHit.end, excerpt: farP.text.slice(farHit.start, farHit.end) },
   };
   render();
   setStatus("choose the kind of connection");
@@ -621,19 +878,32 @@ function farFromPaneB(): void {
 
 function chooseFarWork(workId: number, title: string): void {
   if (!draft || draft.stage !== "origin") return;
-  draft = { stage: "far", from: draft.from, start: draft.start, end: draft.end, excerpt: draft.excerpt, farWork: workId, farTitle: title };
+  draft = { stage: "far", from: draft.from, fromWork: draft.fromWork, start: draft.start, end: draft.end, excerpt: draft.excerpt, farWork: workId, farTitle: title };
   render();
   setStatus("choose the kind of connection");
+  // A kind registered moments ago (in the workspace, another tab)
+  // should be offerable without a reconnect: refresh the registry,
+  // then show the panel again — the draft survives renders. Status
+  // after the render: the header rebuilds the line empty.
+  void client?.loadLinkTypes()
+    .then(() => {
+      if (draft && draft.stage === "far") {
+        render();
+        setStatus("choose the kind of connection");
+      }
+    })
+    .catch(() => { /* op unknown on this server */ });
 }
 
 async function commitDraft(type: number): Promise<void> {
   if (!client || !draft || draft.stage !== "far") return;
   const d = draft;
-  const originPane = paneAt(d.from);
-  if (!originPane) return;
+  const originPane = stackAt(d.from).find((w) => w.workId === d.fromWork) ?? null;
+  if (!originPane) { draft = null; render(); setStatus("the origin work is no longer open"); return; }
   draft = null;
+  let linkId = 0;
   try {
-    await client.createLink({
+    linkId = await client.createLink({
       origin: originPane.workId,
       destination: d.farWork,
       originRef: { excerpt: d.excerpt, start: d.start, end: d.end },
@@ -645,24 +915,61 @@ async function commitDraft(type: number): Promise<void> {
     render();
     return;
   }
-  setPane(d.from, { ...originPane, links: await client.linksFor(originPane.workId) });
-  const farStackP = stackAt("b").find((w) => w.workId === d.farWork) ?? stackAt("c").find((w) => w.workId === d.farWork);
-  if (d.farRef && farStackP) {
-    const updated = { ...farStackP, links: await client.linksFor(d.farWork) };
-    const sb = stackAt("b"); const bi = sb.findIndex((w) => w.workId === d.farWork);
-    if (bi !== -1) sb[bi] = updated;
-    else { const sc = stackAt("c"); const ci = sc.findIndex((w) => w.workId === d.farWork); if (ci !== -1) sc[ci] = updated; }
+  undoLog.push({ kind: "link", linkId, works: [originPane.workId, d.farWork] });
+  if (undoLog.length > 10) undoLog.shift();
+  updateStackEntry(d.from, originPane.workId, { ...originPane, links: await client.linksFor(originPane.workId) });
+  const farCol = COLS.find((tag) => stackAt(tag).some((w) => w.workId === d.farWork));
+  if (d.farRef && farCol) {
+    const farStackP = stackAt(farCol).find((w) => w.workId === d.farWork);
+    if (farStackP) updateStackEntry(farCol, d.farWork, { ...farStackP, links: await client.linksFor(d.farWork) });
+    render();
+  } else if (mode === "windows") {
+    // the windows posture keeps its center; the new connection
+    // arrives as a chip on it, not as a column beside it
     render();
   } else {
     await openWork(d.farWork, "B");
   }
-  setStatus("connection made");
+  setStatus("connection made — ⌘Z takes it back");
 }
 
 function cancelDraft(): void {
   draft = null;
   render();
   setStatus("");
+}
+
+/** ⌘Z: take back the last committed connection or gather. The
+ *  moves are independent server ops, so walking back through
+ *  several is safe — each pop removes exactly what its commit
+ *  added, nothing more. */
+async function undoLast(): Promise<void> {
+  if (!client) return;
+  const a = undoLog.pop();
+  if (!a) { setStatus("nothing to undo"); return; }
+  let msg = "";
+  try {
+    if (a.kind === "link") {
+      await client.deleteLink(a.linkId);
+      msg = "connection taken back";
+    } else {
+      await client.removeFromEnd(a.linkId, a.endName, a.attachment);
+      msg = "gather taken back — the passage left the end";
+    }
+  } catch (e) {
+    render();
+    setStatus((e as Error).message);
+    return;
+  }
+  for (const wid of a.works) {
+    for (const tag of COLS) {
+      const p = stackAt(tag).find((w) => w.workId === wid);
+      if (p) updateStackEntry(tag, wid, { ...p, links: await client.linksFor(wid) });
+    }
+  }
+  render();
+  // after the render — the header's status line is rebuilt empty
+  setStatus(msg);
 }
 
 function gateSubtitle(): string {
@@ -673,6 +980,10 @@ function gateSubtitle(): string {
 }
 
 function render(): void {
+  // Write the reading layout down on every render: which works stand
+  // in which columns, in order. The stacks are already final when
+  // render runs — this is the moment the session is worth keeping.
+  saveLayout();
   document.body.classList.toggle("paper", skin === "paper");
   if (!client) {
     app.innerHTML = `<div class="gate">
@@ -698,15 +1009,30 @@ function render(): void {
         <svg id="beams"></svg>
         ${similarResults !== null ? similarPanelHtml() : ""}
         ${inspectLink !== null ? beamPanelHtml() : ""}
-        ${draft && draft.stage === "origin" ? gatherPanelHtml() : ""}
-        ${draft && draft.stage === "far" ? typePanelHtml() : ""}
       </div>`
     : openTrail
       ? trailArticle(openTrail)
       : `<article><p class="quiet">Search, or follow a trail. Underlines are live connections —
         click one to open the far end beside this work, joined by a beam.</p></article>`;
 
+  // The draft panels are modals over the whole surface, not parts of
+  // the panes grid: they render in BOTH postures. In the windows
+  // posture the grid never exists — without this, a held connection
+  // reached its "choose the kind" step and the choices simply never
+  // appeared.
+  const draftPanels =
+    (draft && draft.stage === "origin" ? gatherPanelHtml() : "") +
+    (draft && draft.stage === "far" ? typePanelHtml() : "");
+
   const keepDeck = document.getElementById("panes")?.scrollLeft ?? 0;
+  // Each column keeps its own reading position: render rebuilds the
+  // tree, and without this a reconnect-driven re-render would snap
+  // every column back to the top mid-read.
+  const keepScroll: Record<string, number> = {};
+  for (const tag of COLS) {
+    const sc = document.getElementById(`scroll-${tag}`);
+    if (sc) keepScroll[tag] = sc.scrollTop;
+  }
   app.innerHTML = `
     <header>
       <span class="mark">Xudanu <span>classic</span></span>
@@ -733,10 +1059,17 @@ function render(): void {
         <div id="library"></div>
       </nav>
       <main>${main}</main>
-    </div>`;
+    </div>
+    ${draftPanels}`;
   // The deck keeps its place across a re-render (render rebuilds the
   // whole tree; without this every state change would snap back to A).
   if (keepDeck > 0) document.getElementById("panes")?.scrollTo({ left: keepDeck });
+  for (const tag of COLS) {
+    if (keepScroll[tag] !== undefined) {
+      const sc = document.getElementById(`scroll-${tag}`);
+      sc?.scrollTo({ top: keepScroll[tag] });
+    }
+  }
 
   ensureTrails();
   ensureWorks();
@@ -789,10 +1122,12 @@ function render(): void {
   wireSimilar();
   wireReorder();
   wireStacks();
+  wireStackList();
   wireAllLenses();
   observeBeams();
   drawAllTBoxes();
   drawAllSearchHl();
+  drawAllHeldHl();
 }
 }
 
@@ -833,6 +1168,11 @@ async function createAndEdit(): Promise<void> {
     setStatus((e as Error).message);
     return;
   }
+  // The docuverse just grew: refetch the listing so the sidebar shows
+  // the new work immediately — as "work 04xx" until its first save
+  // titles it. Without this, the sidebar is frozen at connect time
+  // and only a full page reload would ever show the new work.
+  await ensureWorks(true);
   // Born editing: the new work opens straight into the revise surface —
   // type, ⌘↵, and it exists in the shared docuverse with its title
   // derived from the first line.
@@ -888,6 +1228,10 @@ async function commitEditing(): Promise<void> {
   const { workId, pane } = editing;
   editor = null;
   editing = null;
+  // A save can change the work's title (titles derive from the first
+  // line), which re-sorts the docuverse listing: refetch before the
+  // re-render so the sidebar reflects the new title and order.
+  await ensureWorks(true);
   if (mode === "windows" && winView) {
     await winView.refreshCenter();
     winView.setEditing(null);
@@ -1004,11 +1348,15 @@ function similarPanelHtml(): string {
 let worksList: Array<{ work_id: string; title: string; char_count?: number; revision?: number }> = [];
 let worksLoaded = false;
 
-async function ensureWorks(): Promise<void> {
-  if (worksLoaded || !client) return;
+async function ensureWorks(force = false): Promise<void> {
+  if ((worksLoaded && !force) || !client) return;
   worksLoaded = true;
   try {
     worksList = await client.listWorks();
+    // The server lists works sorted by title (work id as tiebreak) —
+    // the sidebar renders that order directly. Do NOT re-sort here:
+    // localeCompare treats punctuation (the "—" in "Gallery — …")
+    // as sorting before letters, which scrambles reader expectation.
     renderLibraryPanel();
   } catch {
     worksList = [];
@@ -1035,6 +1383,7 @@ async function openBeside(workId: number): Promise<void> {
   pushHist(workId, target);
   appendToStack(target, p);
   render();
+  peekStack(target);
   deckFocus(target);
 }
 
@@ -1047,7 +1396,6 @@ function renderLibraryPanel(): void {
   }
   el.innerHTML = `<h3>docuverse</h3>` +
     worksList
-      .slice(0, 40)
       .map((w) => `<a href="#" data-work="${parseInt(w.work_id, 16)}">${esc(w.title || `work ${w.work_id}`)}</a>`)
       .join("");
   el.querySelectorAll<HTMLAnchorElement>("a[data-work]").forEach((a) => {
@@ -1097,11 +1445,22 @@ async function connect(): Promise<void> {
     return;
   }
   client = c;
+  // Learn this server's registered link kinds — names and hues for
+  // every place a type renders, and the connect panel's second
+  // group. An older server answers nothing: the timeout lands in
+  // the catch and the six built-ins carry us.
+  void c.loadLinkTypes()
+    .then(() => { if (client === c) render(); })
+    .catch(() => { /* op unknown on this server */ });
   if (editing) {
     editor = null;
     editing = null;
   }
-  draft = null;
+  // A reconnect must not eat the reader's half-built connection:
+  // the draft is client-side state (the held passage, the far end)
+  // and the panes it refers to survive in memory. Editing is
+  // different — its grab died with the socket, the server released it.
+  if (booting) draft = null;
   // Learn the edit policy before the first render so closed affordances
   // never flash. Anonymous sessions can never write under owner-only.
   try {
@@ -1110,32 +1469,55 @@ async function connect(): Promise<void> {
   } catch {
     editPolicy = null;
   }
+  // A cold boot brings back the reading session: the columns as they
+  // stood, works and order. The layout used to live only in memory —
+  // every reload cost the whole arrangement.
+  if (booting) await restoreSavedLayout().catch(() => false);
   render();
+  // The session is now standing: stacks restored (or empty by intent),
+  // first render done. From here on, every render writes the layout
+  // down — including reconnect renders, which keep the in-memory
+  // stacks and should re-persist them.
+  layoutLive = true;
   if (!canWrite()) {
     setStatus(canConnect()
       ? "reading room — connecting is open; writing is signed-in (workspace ↗)"
       : "reading room — this server is read-only");
   }
   const wm = /^#w(\d+)$/.exec(location.hash);
-  if (wm && booting) {
-    // A cold deep link: enrich the browser's own entry with the
-    // layout snapshot, so back from the first opened work behaves
-    // like any other open. Reconnects skip this — after a follow the
-    // hash names a far-end work opened in B, not the anchor.
-    const w = Number(wm[1]);
-    const st: HistState = { s: ++navSeq, w, col: "a", d: [0, 0, 0], l: null };
-    history.replaceState(st, "", `#w${w}`);
+  if (booting) {
+    // A deep link names a work. When that work already stands in the
+    // restored layout (the usual case after a reload — the hash holds
+    // the last-opened work), the layout stands and nothing re-opens;
+    // otherwise the link's work opens like any other. Either way the
+    // browser's own entry is enriched with a layout snapshot, so back
+    // from a later open behaves like any other. Reconnects skip this
+    // — after a follow the hash names a far-end work opened in B.
+    const w = wm ? Number(wm[1]) : stackA[0]?.workId;
+    const inLayout = w !== undefined && [stackA, stackB, stackC].some((st) => st.some((p) => p.workId === w));
+    if (w !== undefined) {
+      const top = stackA[0]?.workId ?? w;
+      const st: HistState = { s: ++navSeq, w: top, col: "a", d: [0, 0, 0], l: null };
+      history.replaceState(st, "", `#w${top}`);
+      if (wm && !inLayout) void openWork(w, "A", false);
+    }
   }
   lastNavKey = histKey();
-  if (wm && booting) void openWork(Number(wm[1]), "A", false);
 }
 
 function wireSearch(): void {
   document.getElementById("search")!.onsubmit = async (ev) => {
     ev.preventDefault();
     const q = (document.getElementById("q") as HTMLInputElement).value.trim();
-    if (!q || !client) return;
+    // the highlight layer must track the submitted query, not whatever
+    // was live at the last render — a search between opens would
+    // otherwise leave the page showing the previous term's rectangles
     searchQuery = q;
+    drawAllSearchHl();
+    if (!q || !client) {
+      document.getElementById("results")!.innerHTML = "";
+      return;
+    }
     try {
       const entries = await client.search(q);
       document.getElementById("results")!.innerHTML =
@@ -1264,10 +1646,30 @@ function colOf(el: Element | null): Col {
   return (host ? host.id.replace("pane-", "") : "a") as Col;
 }
 
+/** The pane whose text an element lives in. Marks render inside every
+ *  expanded work of a column's stack, not only the top one — the
+ *  reading stream buries the origin work two hops in. A click (or a
+ *  hover) must resolve the work that owns the mark, or the link gets
+ *  looked up in the wrong work's list and reported as missing. */
+function paneOf(el: Element | null): Pane | null {
+  const stack = stackAt(colOf(el));
+  const host = el?.closest<HTMLElement>(".stack-work");
+  const owner = host ? Number(host.dataset.workId) : NaN;
+  return (Number.isFinite(owner) ? stack.find((p) => p.workId === owner) : undefined) ?? stack[0] ?? null;
+}
+
+/** Every link visible anywhere on the stage — all works in all column
+ *  stacks, top or buried. Beams and note-chips are stage-level
+ *  objects; they must not miss links living below a column's top. */
+function allStackedLinks(): LinkEntryClassic[] {
+  return (["a", "b", "c"] as Col[]).flatMap((c) => stackAt(c).flatMap((p) => p.links));
+}
+
 function wireMarks(): void {
   document.querySelectorAll<HTMLElement>("mark[data-link]").forEach((m) => {
     m.onclick = () => {
-      void follow(Number(m.dataset.link), colOf(m));
+      const src = paneOf(m);
+      void follow(Number(m.dataset.link), colOf(m), src ? src.workId : undefined);
     };
   });
 }
@@ -1281,9 +1683,78 @@ function wireConns(): void {
   });
 }
 
-async function follow(linkId: number, from: Col = "a"): Promise<void> {
+/** Pre-click predictability: resting the pointer on a live
+ *  passage says, in action language, what the click will do —
+ *  where it lands, whether it is already open, and, for a
+ *  gathered end, the whole set. The preview appears only while
+ *  the pointer rests on a live thing; the resting page stays
+ *  clean, so an expert's screen is unchanged. */
+let hoverPreviewEl: HTMLElement | null = null;
+
+function hideHoverPreview(): void {
+  document.getElementById("hover-preview")?.remove();
+  hoverPreviewEl = null;
+}
+
+function gatheredExcerptsOf(l: LinkEntryClassic, pane: Pane): string[] {
+  const localEnd = l.origin === pane.workId ? "LeftEnd" : "RightEnd";
+  const members = (l.end_sets ?? []).find(([name, refs]) => name === localEnd && refs.length > 1)?.[1];
+  return (members ?? [])
+    .filter((m) => m.work_context === pane.workId)
+    .map((m) => {
+      // The excerpt field often holds a seed label, not the
+      // passage; the span positions carry the real content.
+      if (m.start_position !== undefined && m.end_position !== undefined) {
+        return pane.text.slice(m.start_position, Math.min(m.end_position, pane.text.length));
+      }
+      return m.excerpt ?? "";
+    })
+    .filter((s) => s.trim().length > 0);
+}
+
+function showHoverPreview(el: HTMLElement): void {
+  const linkId = Number(el.dataset.link);
+  const col = colOf(el);
+  const pane = paneOf(el);
+  if (!pane) return;
+  const l = pane.links.find((x) => x.link_id === linkId);
+  if (!l) return;
+  const t = typeOf(l);
+  const far = farId(l, pane.workId);
+  const farName = farTitle(l, pane.workId);
+  const target: Col = col === "a" ? "b" : col === "b" ? "c" : "a";
+  const already = far !== null && stackAt(target).some((w) => w.workId === far);
+  let html = `<span class="hp-type" style="color:${t.color}">● ${esc(t.name)}</span> opens “${esc(farName)}” in column ${target.toUpperCase()}${already ? " — already open there" : ""}`;
+  const set = gatheredExcerptsOf(l, pane);
+  if (set.length > 1) {
+    const mo = (el.dataset.ordinal ?? "").match(/^(\d+)\/(\d+)$/);
+    html += `<div class="hp-set">${mo ? `gathered passage ${mo[1]} of ${mo[2]} — the set:` : "one gathered end:"}`;
+    html += set.map((s) => `<div class="hp-member">“${esc(s.slice(0, 80))}${s.length > 80 ? "…" : ""}”</div>`).join("");
+    html += `</div>`;
+  }
+  hideHoverPreview();
+  const box = document.createElement("div");
+  box.id = "hover-preview";
+  box.innerHTML = html;
+  document.body.appendChild(box);
+  const r = el.getBoundingClientRect();
+  const bw = box.offsetWidth;
+  const bh = box.offsetHeight;
+  let x = Math.min(Math.max(8, r.left), window.innerWidth - bw - 8);
+  let y = r.bottom + 8;
+  if (y + bh > window.innerHeight - 8) y = r.top - bh - 8;
+  if (y < 8) y = 8;
+  box.style.left = `${Math.round(x)}px`;
+  box.style.top = `${Math.round(y)}px`;
+  hoverPreviewEl = el;
+}
+
+async function follow(linkId: number, from: Col = "a", owner?: number): Promise<void> {
   if (!client) return;
-  const src = paneAt(from);
+  // The link belongs to the work the mark sits in (owner), which may
+  // be any stacked work of the column — not necessarily its top.
+  const stack = stackAt(from);
+  const src = (owner !== undefined ? stack.find((p) => p.workId === owner) : undefined) ?? stack[0] ?? null;
   if (!src) { setStatus("no work in this column"); return; }
   const l = src.links.find((x) => x.link_id === linkId);
   if (!l) { setStatus("connection not found in this work"); return; }
@@ -1308,7 +1779,18 @@ async function follow(linkId: number, from: Col = "a"): Promise<void> {
   if (stackAt(target)[0]?.workId !== far) pushHist(far, target, l.link_id);
   appendToStack(target, p);
   render();
+  peekStack(target);
   deckFocus(target);
+  // An idempotent follow answers visibly: "already open" must
+  // never read as "nothing happened", so the destination pulses.
+  if (already) {
+    const dest = document.getElementById(`pane-${target}`);
+    if (dest) {
+      dest.classList.remove("flash-dest");
+      void dest.offsetWidth;
+      dest.classList.add("flash-dest");
+    }
+  }
   setStatus(firstLine(p.text, far) + (already
     ? " — already open in column " + target.toUpperCase()
     : " — column " + target.toUpperCase()));
@@ -1335,7 +1817,33 @@ function showFollowChip(text: string): void {
 
 function deckFocus(tag: Col): void {
   if (!deckMode()) return;
-  document.getElementById(`pane-${tag}`)?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+  const panes = document.getElementById("panes");
+  const pane = document.getElementById(`pane-${tag}`);
+  if (!panes || !pane) return;
+  // scrollIntoView with inline options is unreliable on iOS WebKit (the
+  // pane is already "in view" vertically, so the horizontal scroll never
+  // runs). Compute the centering scroll on the deck itself. Even a
+  // direct smooth scrollTo can be dropped — WebKit cancels programmatic
+  // smooth scrolls inside snap containers when the DOM was just
+  // re-rendered — so defer one frame past the render, then watch: if
+  // the deck never started moving, complete the slide directly. A deck
+  // already in motion (the reader's own swipe) is never fought.
+  const centerLeft = () => {
+    const pr = pane.getBoundingClientRect();
+    const cr = panes.getBoundingClientRect();
+    return panes.scrollLeft + (pr.left - cr.left) - (cr.width - pr.width) / 2;
+  };
+  requestAnimationFrame(() => {
+    const target = centerLeft();
+    const start = panes.scrollLeft;
+    panes.scrollTo({ left: target, behavior: "smooth" });
+    window.setTimeout(() => {
+      const now = panes.scrollLeft;
+      if (Math.abs(now - start) < 3 && Math.abs(now - target) > 3) {
+        panes.scrollTo({ left: target });
+      }
+    }, 350);
+  });
 }
 
 function wireBeams(): void {
@@ -1344,7 +1852,7 @@ function wireBeams(): void {
     const hit = (ev.target as SVGElement).closest?.("path[data-link]") as SVGPathElement | null;
     if (!hit) return;
     const id = Number(hit.dataset.link);
-    const l = [paneAt('a'), paneAt('b'), paneAt('c')].flatMap((p) => (p ? p.links : [])).find((x) => x.link_id === id) ?? null;
+    const l = allStackedLinks().find((x) => x.link_id === id) ?? null;
     inspectLink = l ? id : null;
     activeLink = l;
     render();
@@ -1356,7 +1864,7 @@ function wireBeams(): void {
   document.querySelectorAll<HTMLButtonElement>(".bp-end[data-note-link]").forEach((b) => {
     b.addEventListener("click", () => {
       const noteId = Number(b.dataset.noteLink);
-      const note = [paneAt('a'), paneAt('b'), paneAt('c')].flatMap((p) => (p ? p.links : [])).find((l) => l.link_id === noteId);
+      const note = allStackedLinks().find((l) => l.link_id === noteId);
       inspectLink = null;
       if (note) {
         openWork(note.origin, "B").catch((e) => setStatus((e as Error).message));
@@ -1436,6 +1944,38 @@ function wireClose(): void {
       activeLink = null;
       render();
     });
+  });
+}
+
+function wireStackList(): void {
+  document.querySelectorAll<HTMLButtonElement>("[data-stack-list]").forEach((b) => {
+    b.onclick = (ev) => {
+      ev.stopPropagation();
+      const tag = (b.dataset.stackList ?? "a") as Col;
+      openStackList = openStackList === tag ? null : tag;
+      render();
+    };
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-stack-jump]").forEach((b) => {
+    b.onclick = (ev) => {
+      ev.stopPropagation();
+      const tag = (b.dataset.stackJump ?? "a") as Col;
+      const idx = Number(b.dataset.jumpIdx ?? "0");
+      const stack = stackAt(tag);
+      if (idx < 0 || idx >= stack.length) return;
+      const p = stack.splice(idx, 1)[0];
+      stack.unshift(p);
+      expandedStack.delete(`${tag}:${p.workId}`);
+      openStackList = null;
+      render();
+      // feedback: same grammar as the reorder arrows
+      const el = document.getElementById(`work-${tag}-0`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.classList.add("flash");
+        setTimeout(() => el.classList.remove("flash"), 900);
+      }
+    };
   });
 }
 
@@ -1590,6 +2130,18 @@ function drawBeams(): void {
     const lines = el.getClientRects();
     return lines.length > 0 ? lines[0] : el.getBoundingClientRect();
   };
+  // A document-level end (the whole work is the far end — no passage,
+  // no mark) still deserves a beam that visibly connects to the far
+  // work. Land it at the top of that work's text — its first line —
+  // rather than the pane's title bar: a line that arcs up and out of
+  // the column to the chrome above the text reads as broken, not as
+  // a connection.
+  const textTop = (col: Col): DOMRect | null => {
+    const pre = document.querySelector<HTMLElement>(`#scroll-${col} .stack-work-body pre`);
+    if (!pre) return null;
+    const r = pre.getBoundingClientRect();
+    return { left: r.left, right: r.right, bottom: Math.min(r.top + 24, r.bottom) } as DOMRect;
+  };
 
   let paths = "";
   // Every pair of open pages: connections drawn across all of them —
@@ -1602,8 +2154,8 @@ function drawBeams(): void {
       const headX = document.querySelector<HTMLElement>(`#pane-${x} .stack-work-head`);
       const headY = document.querySelector<HTMLElement>(`#pane-${y} .stack-work-head`);
       if (!headX || !headY) continue;
-      const rx = markX ? lastLine(markX) : headX.getBoundingClientRect();
-      const ry = markY ? firstLine(markY) : headY.getBoundingClientRect();
+      const rx = markX ? lastLine(markX) : (textTop(x) ?? headX.getBoundingClientRect());
+      const ry = markY ? firstLine(markY) : (textTop(y) ?? headY.getBoundingClientRect());
       const x1 = rx.right - svgR.left;
       const y1 = rx.bottom - 1 - svgR.top;
       const x2 = ry.left - svgR.left;
@@ -1635,6 +2187,22 @@ function drawBeams(): void {
 
 let beamObserver: ResizeObserver | null = null;
 
+/** Text nodes of a pane body, excluding in-flow UI chrome — the window
+ *  tabs and the gathered-passage chips: their labels are interface, not
+ *  work text — counting them would skew every offset that comes after
+ *  either. */
+function textNodesOf(pre: HTMLElement): Text[] {
+  const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) =>
+      n.parentElement?.closest(".tbox-tab, .ord")
+        ? NodeFilter.FILTER_REJECT
+        : NodeFilter.FILTER_ACCEPT,
+  });
+  const nodes: Text[] = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+  return nodes;
+}
+
 /** Transclusion identity boxes — the Nelson mark: a passage that is
  *  the same content as a passage elsewhere gets a box (not an
  *  underline: underlines are links; boxes are identity). Drawn as an
@@ -1650,9 +2218,7 @@ function drawTBoxes(tag: Col): void {
   }
   const layerR = layer.getBoundingClientRect();
   const scrollR = scroll.getBoundingClientRect();
-  const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
-  const nodes: Text[] = [];
-  while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+  const nodes = textNodesOf(pre);
   let html = "";
   for (const sp of pane.inline.spanRanges) {
     const start = Math.max(0, Math.min(sp.flat_start ?? sp.char_start, pane.text.length));
@@ -1677,7 +2243,7 @@ function drawTBoxes(tag: Col): void {
       for (const rect of range.getClientRects()) {
         const x = rect.left - layerR.left;
         const y = rect.top - layerR.top;
-        html += `<div class="tbox" style="left:${x.toFixed(1)}px;top:${y.toFixed(1)}px;width:${rect.width.toFixed(1)}px;height:${rect.height.toFixed(1)}px" title="same content — live window onto: ${esc(title)}"><span class="tbox-tab" data-src="${sp.source_work_id}">↩ ${esc(title.slice(0, 24))}</span></div>`;
+        html += `<div class="tbox" style="left:${x.toFixed(1)}px;top:${y.toFixed(1)}px;width:${rect.width.toFixed(1)}px;height:${rect.height.toFixed(1)}px" title="same content — live window onto: ${esc(title)}"></div>`;
       }
     }
   }
@@ -1727,6 +2293,20 @@ function annotationsOf(targetLinkId: number): LinkEntryClassic[] {
 }
 
 function wireStacks(): void {
+  // collapsed depth: clicking the one-line row expands that work
+  document.querySelectorAll<HTMLElement>(".stack-work[data-stack-expand]").forEach((w) => {
+    w.addEventListener("click", (ev) => {
+      if ((ev.target as HTMLElement).closest(".win-tools")) return;
+      expandedStack.add(w.dataset.stackExpand!);
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-stack-collapse]").forEach((b) => {
+    b.addEventListener("click", () => {
+      expandedStack.delete(b.dataset.stackCollapse!);
+      render();
+    });
+  });
   document.querySelectorAll<HTMLButtonElement>("[data-stack-pane]").forEach((b) => {
     const action = b.dataset.stackPane;
     if (b.classList.contains("stack-handle")) {
@@ -1741,6 +2321,17 @@ function wireLens(tag: Col): void {
   const scroll = document.getElementById(`scroll-${tag}`);
   const pane = paneAt(tag);
   if (!scroll || !pane?.attribution || pane.attribution.length === 0) return;
+  // The lens exists to tell authors APART. When no span carries a
+  // name — a single anonymous author over the whole work, the usual
+  // case for seeded and self-made docs — every hover would say the
+  // same thing and mean nothing. Better no lens than a nag.
+  const anyNamed = pane.attribution.some((sp) => (sp.author_display_name ?? "").trim() !== "");
+  if (!anyNamed) return;
+  // The lens is a hover tool. On a touch screen a tap synthesizes
+  // mousemove, which would spawn the note under the finger — and its
+  // box then eats the very next swipe (the "first scroll is dead"
+  // freeze). Coarse pointers get no lens at all.
+  if (!window.matchMedia("(pointer: fine)").matches) return;
 
   let note: HTMLDivElement | null = null;
   let hideTimer: number | null = null;
@@ -1794,7 +2385,7 @@ function wireLens(tag: Col): void {
       return;
     }
 
-    const author = best.author_display_name ?? "unknown";
+    const author = (best.author_display_name ?? "").trim() || "unnamed author";
     const state = best.verification_state ?? (best.signature_valid ? "verified" : "unsigned");
     const mark = state === "verified" ? "✓" : state === "author_maintained" ? "◐" : "?";
 
@@ -1843,9 +2434,7 @@ function drawSearchHl(tag: Col): void {
     layer.innerHTML = "";
     return;
   }
-  const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
-  const nodes: Text[] = [];
-  while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+  const nodes = textNodesOf(pre);
   let html = "";
   for (const h of hits) {
     const range = document.createRange();
@@ -1877,6 +2466,71 @@ function drawAllSearchHl(): void {
   drawSearchHl("c");
 }
 
+/** The held passage stays visibly held. The browser allows one
+ *  selection, but the reader is joining TWO passages — so while
+ *  a connection is in progress, a dashed box marks the origin
+ *  (and the far end, once chosen) independently of selections. */
+function drawHeldHl(tag: Col): void {
+  const pane = paneAt(tag);
+  const layer = document.getElementById(`heldhl-${tag}`);
+  if (!layer) return;
+  let held: { start: number; end: number; label: string; excerpt: string } | null = null;
+  if (draft && pane) {
+    if (draft.stage === "origin" && draft.from === tag) {
+      held = { start: draft.start, end: draft.end, label: "held", excerpt: draft.excerpt };
+    } else if (draft.stage === "far") {
+      if (draft.from === tag) held = { start: draft.start, end: draft.end, label: "held", excerpt: draft.excerpt };
+      else if (pane.workId === draft.farWork && draft.farRef && draft.farRef.end > draft.farRef.start) {
+        held = { start: draft.farRef.start, end: draft.farRef.end, label: "far end", excerpt: draft.farRef.excerpt };
+      }
+    }
+  }
+  const pre = document.querySelector<HTMLElement>(`#scroll-${tag} pre`);
+  if (!held || !pane || !pre || held.end <= held.start || pane.text.slice(held.start, held.end) !== held.excerpt) {
+    layer.innerHTML = "";
+    return;
+  }
+  const layerR = layer.getBoundingClientRect();
+  const nodes = textNodesOf(pre);
+  const range = document.createRange();
+  let pos = 0;
+  let anchored = false;
+  for (const node of nodes) {
+    if (!anchored && pos + node.length > held.start) {
+      range.setStart(node, held.start - pos);
+      anchored = true;
+    }
+    if (anchored && pos + node.length >= held.end) {
+      range.setEnd(node, held.end - pos);
+      break;
+    }
+    pos += node.length;
+  }
+  if (range.collapsed) {
+    layer.innerHTML = "";
+    return;
+  }
+  const rects = range.getClientRects();
+  let html = "";
+  let first = true;
+  for (const rect of rects) {
+    const left = (rect.left - layerR.left).toFixed(1);
+    const top = (rect.top - layerR.top).toFixed(1);
+    html += `<div class="heldhl" style="left:${left}px;top:${top}px;width:${rect.width.toFixed(1)}px;height:${rect.height.toFixed(1)}px"></div>`;
+    if (first) {
+      html += `<div class="heldhl-label" style="left:${left}px;top:${Math.max(0, rect.top - layerR.top - 14).toFixed(1)}px">${held.label}</div>`;
+      first = false;
+    }
+  }
+  layer.innerHTML = html;
+}
+
+function drawAllHeldHl(): void {
+  drawHeldHl("a");
+  drawHeldHl("b");
+  drawHeldHl("c");
+}
+
 function observeBeams(): void {
   beamObserver?.disconnect();
   const sa = document.getElementById("scroll-a");
@@ -1887,6 +2541,7 @@ function observeBeams(): void {
     drawBeams();
     drawAllTBoxes();
     drawAllSearchHl();
+    drawAllHeldHl();
   };
   // Identity boxes and search highlights ride inside the scroller —
   // they move with the text, so only the beams (drawn between columns
@@ -1903,6 +2558,14 @@ function observeBeams(): void {
 
 window.addEventListener("keydown", (e) => {
   const inField = (document.activeElement as HTMLElement | null)?.closest?.("input, textarea");
+  // ⌘Z/ctrl+Z takes back the last committed connection or gather.
+  // While writing, the editor's own text undo keeps the key.
+  if ((e.metaKey || e.ctrlKey) && (e.key === "z" || e.key === "Z")) {
+    if (inField || editing) return;
+    e.preventDefault();
+    void undoLast();
+    return;
+  }
   if (e.key === "Escape" && draft && !editing) {
     cancelDraft();
     return;
@@ -1932,6 +2595,36 @@ document.addEventListener("click", (e) => {
   if (!(tab instanceof HTMLElement) || !client) return;
   const src = Number(tab.dataset.src);
   if (Number.isFinite(src)) openBeside(src).catch((e) => setStatus((e as Error).message));
+});
+
+// Pre-click preview: delegated at the document so re-renders
+// never unwire it. Hovering shows what the click will do; any
+// click, scroll, or departure hides it again.
+document.addEventListener("mouseover", (ev) => {
+  const el = (ev.target as HTMLElement | null)?.closest?.("mark[data-link], a.conn") as HTMLElement | null;
+  if (!el || el === hoverPreviewEl || !el.isConnected) return;
+  showHoverPreview(el);
+});
+document.addEventListener("mouseout", (ev) => {
+  if (!hoverPreviewEl) return;
+  const to = ev.relatedTarget as Node | null;
+  if (to && hoverPreviewEl.contains(to)) return;
+  hideHoverPreview();
+});
+document.addEventListener("click", hideHoverPreview, true);
+window.addEventListener("scroll", () => { hideHoverPreview(); hideSelConnect(); }, true);
+document.addEventListener("mousedown", (ev) => {
+  if ((ev.target as HTMLElement | null)?.closest?.("#sel-connect, #sel-connect-pair")) return;
+  hideSelConnect();
+}, true);
+
+// The column-contents list closes on any click outside it.
+document.addEventListener("click", (ev) => {
+  if (openStackList === null) return;
+  const t = ev.target as HTMLElement | null;
+  if (t?.closest?.(".stack-list, [data-stack-list]")) return;
+  openStackList = null;
+  render();
 });
 
 render();

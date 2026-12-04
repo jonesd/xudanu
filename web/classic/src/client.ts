@@ -64,6 +64,7 @@ export class ClassicClient {
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private wellKnown: WellKnown | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   /** Fires when the socket drops after a successful connect; the app
    *  uses it to reconnect instead of timing out every request. */
   onDrop: (() => void) | null = null;
@@ -116,6 +117,10 @@ export class ClassicClient {
     ws.onclose = () => {
       if (this.ws === ws) {
         this.ws = null;
+        if (this.heartbeatTimer !== null) {
+          clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = null;
+        }
         for (const [, p] of this.pending) p.reject(new Error("connection dropped"));
         this.pending.clear();
         this.onDrop?.();
@@ -123,11 +128,28 @@ export class ClassicClient {
     };
     this.ws = ws;
 
+    // Idle keep-alive: the server drops a quiet socket after 90s
+    // (WS_READ_TIMEOUT) and classic used to let it happen — the
+    // silent reconnect re-rendered the whole deck, destroying the
+    // reader's text selection and column scroll. A selection sends
+    // no traffic, so reading never reset the clock. Same 20s
+    // heartbeat frame the modern app sends; the server answers it
+    // and refreshes last_activity.
+    this.heartbeatTimer = setInterval(() => {
+      if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ v: 2, id: 0, type: "heartbeat" }));
+      }
+    }, 20000);
+
     await this.request("session_connect");
     await this.request("session_login_public");
   }
 
   close(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     this.ws?.close();
     this.ws = null;
   }
@@ -177,6 +199,25 @@ export class ClassicClient {
       await this.request("link_list_for_work", { work_id: workId }),
     );
     return Array.isArray(r) ? r : (r.entries ?? []);
+  }
+
+  /** Learn this server's registered link kinds into the shared
+   *  registry (names and hues for chips, marks, beams, and the
+   *  connect panel's second group). Older servers do not know the
+   *  op — the request times out and the miss is swallowed: never
+   *  worth failing a boot over. */
+  async loadLinkTypes(): Promise<void> {
+    const r = val<unknown>(await this.request("link_type_list", {}));
+    const list = Array.isArray(r) ? r : ((r as { link_types?: unknown[] })?.link_types ?? []);
+    REGISTERED_LINK_TYPES.clear();
+    for (const t of list as Array<{ type_id?: number; name?: string; definition_work?: number | null }>) {
+      if (t && typeof t.type_id === "number" && !LINK_TYPE_NAMES[t.type_id]) {
+        REGISTERED_LINK_TYPES.set(t.type_id, {
+          name: String(t.name ?? `type ${t.type_id}`).slice(0, 24),
+          definitionWork: typeof t.definition_work === "number" ? t.definition_work : null,
+        });
+      }
+    }
   }
 
   async trails(): Promise<TrailEntry[]> {
@@ -328,6 +369,32 @@ export class ClassicClient {
       },
     });
   }
+
+  /** Undo a connection: delete the link with all its ends. */
+  async deleteLink(linkId: number): Promise<void> {
+    await this.request("link_delete", { link_id: linkId });
+  }
+
+  /** Undo a gather: lift one passage back out of an end-set. */
+  async removeFromEnd(
+    linkId: number,
+    endName: string,
+    attachment: { workContext: number; excerpt: string; start: number; end: number },
+  ): Promise<void> {
+    await this.request("link_end_remove_attachment", {
+      link_id: linkId,
+      end_name: endName,
+      attachment: {
+        kind: "single",
+        work_context: attachment.workContext,
+        original_context: null,
+        path_context: null,
+        excerpt: attachment.excerpt,
+        start_position: attachment.start,
+        end_position: attachment.end,
+      },
+    });
+  }
 }
 
 export interface LinkRef {
@@ -395,3 +462,32 @@ export const LINK_TYPE_NAMES: Record<number, { name: string; color: string }> = 
   5: { name: "see also", color: "#bb9af7" },
   6: { name: "web", color: "#7dcfff" },
 };
+
+/** Link types registered on THIS server, learned from link_type_list
+ *  (link_type_register on the wire: the work IS the type — a type's
+ *  id is its definition work's id). The built-ins never appear in
+ *  the list, so this map is purely the server's own kinds. */
+export const REGISTERED_LINK_TYPES = new Map<number, { name: string; definitionWork: number | null }>();
+
+/** Stable hue for a registered or unknown type id — one face for the
+ *  same id in every posture. */
+function typeHue(id: number): string {
+  return `hsl(${Math.round((id * 137.508) % 360)} 45% 64%)`;
+}
+
+/** Name for a link-type id from the built-in table or the learned
+ *  registry; null when neither knows it. */
+export function linkTypeName(id: number): string | null {
+  return LINK_TYPE_NAMES[id]?.name ?? REGISTERED_LINK_TYPES.get(id)?.name ?? null;
+}
+
+/** One face for a link-type id wherever the client renders one: the
+ *  built-in table, this server's registered kinds, or a stable hue
+ *  with a plain name for an id nobody has named. */
+export function linkTypeFace(id: number): { name: string; color: string } {
+  const n = linkTypeName(id);
+  if (n === null) {
+    return id ? { name: `type ${id}`, color: typeHue(id) } : { name: "link", color: "#8a857b" };
+  }
+  return { name: n, color: LINK_TYPE_NAMES[id]?.color ?? typeHue(id) };
+}

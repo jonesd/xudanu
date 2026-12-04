@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { openHash, connect, makeWorks } from "./helpers";
+import { openHash, connect, makeWorks, activeTitle } from "./helpers";
 
 test.describe("Pyxi panes — every shared connection drawn at once", () => {
   test("all links between the two open works draw beams, passage to passage", async ({ page }) => {
@@ -49,5 +49,40 @@ test.describe("Pyxi panes — every shared connection drawn at once", () => {
     await page.locator("#skin-toggle").click();
     const first = await page.locator("#beams path:not(.beam-hit)").first().getAttribute("d");
     expect(first).toMatch(/^M [\d.]+ [\d.]+ L /);
+  });
+
+  test("a beam to a document-level far end lands in the far work's text, not the pane chrome", async ({ page }) => {
+    await connect(page);
+    // the seeded Links Lesson 5 links a passage ("single-click an
+    // underline…") to the Lesson Companion as a whole document — a
+    // document-level far end, so the companion renders no mark for it
+    await openHash(page, 1011);
+    await expect(activeTitle(page, "a")).toContainText("Links Lesson 5");
+    await page.locator("#scroll-a mark[data-link]", { hasText: "single-click an underline" }).click();
+    await expect(page.locator("#pane-b:not(.ghost) .stack-work-title").first()).toContainText("Lesson Companion");
+
+    // the beam's far endpoint must sit inside the companion's text —
+    // below its title bar — not arcing up into the pane chrome
+    const check = await page.evaluate(() => {
+      const path = document.querySelector("#beams path:not(.beam-hit)");
+      const pre = document.querySelector("#scroll-b .stack-work-body pre");
+      const head = document.querySelector("#pane-b .stack-work-head");
+      if (!path || !pre || !head) return { ok: false, why: "missing elements" };
+      const nums = (path.getAttribute("d") ?? "").match(/-?[\d.]+/g)?.map(Number) ?? [];
+      if (nums.length < 2) return { ok: false, why: "no path coords" };
+      const panes = document.getElementById("panes")!.getBoundingClientRect();
+      const x2 = nums[nums.length - 2] + panes.left;
+      const y2 = nums[nums.length - 1] + panes.top;
+      const r = pre.getBoundingClientRect();
+      const h = head.getBoundingClientRect();
+      return {
+        ok: y2 > h.bottom && y2 <= r.top + 60 && x2 >= r.left && x2 <= r.right,
+        x2: Math.round(x2),
+        y2: Math.round(y2),
+        headBottom: Math.round(h.bottom),
+        preTop: Math.round(r.top),
+      };
+    });
+    expect(check.ok, JSON.stringify(check)).toBe(true);
   });
 });
