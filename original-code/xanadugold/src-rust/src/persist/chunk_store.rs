@@ -43,7 +43,7 @@ impl std::fmt::Display for ChunkError {
 
 impl std::error::Error for ChunkError {}
 
-fn hash_to_hex(hash: &[u8; 32]) -> String {
+pub fn hash_to_hex(hash: &[u8; 32]) -> String {
     hash.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
@@ -252,6 +252,18 @@ impl ChunkStore {
     }
 
     fn cleanup_tmp_files(chunks_dir: &Path) {
+        // Only remove .tmp files older than the grace window. A concurrent
+        // writer (checkpoint, background verification opening its own
+        // handle) may be between File::create and rename right now; a
+        // fresh mtime means in-flight, not stale.
+        const TMP_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(TMP_GRACE)
+            .unwrap_or(std::time::UNIX_EPOCH);
+        Self::cleanup_tmp_files_with_cutoff(chunks_dir, cutoff);
+    }
+
+    pub(crate) fn cleanup_tmp_files_with_cutoff(chunks_dir: &Path, cutoff: std::time::SystemTime) {
         let mut cleaned = 0u64;
         if let Ok(entries) = std::fs::read_dir(chunks_dir) {
             for entry in entries.flatten() {
@@ -262,6 +274,14 @@ impl ChunkStore {
                     for sub in sub_entries.flatten() {
                         let name = sub.file_name();
                         if name.to_string_lossy().ends_with(".tmp") {
+                            let stale = sub
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .map(|mt| mt < cutoff)
+                                .unwrap_or(false);
+                            if !stale {
+                                continue;
+                            }
                             if std::fs::remove_file(sub.path()).is_ok() {
                                 cleaned += 1;
                             }
@@ -349,6 +369,163 @@ impl ChunkStore {
     pub fn chunk_exists(&self, hash: &[u8; 32]) -> bool {
         chunk_path(&self.base_dir, hash).exists()
             || legacy_chunk_path(&self.base_dir, hash).exists()
+    }
+
+    /// #142 archive-first GC: move a chunk to the archive tier
+    /// instead of deleting it. Content-preserving; recovery via
+    /// `restore_archived_chunk`. Returns false if no live chunk existed.
+    pub fn move_chunk_to_archive(
+        &self,
+        hash: &[u8; 32],
+        generation: u64,
+    ) -> Result<bool, ChunkError> {
+        let src = match resolve_chunk_path(&self.base_dir, hash) {
+            Some(p) => p,
+            None => return Ok(false),
+        };
+        let archive_dir = self.base_dir.join("archive");
+        std::fs::create_dir_all(&archive_dir).map_err(|e| ChunkError::Io(e.to_string()))?;
+        let dst = archive_dir.join(hash_to_hex(hash));
+        let stamp = archive_dir.join(format!("{}.gen", hash_to_hex(hash)));
+        if dst.exists() {
+            // Already archived (e.g. re-orphaned after restore) — just
+            // remove the live copy; the stamp refreshes below.
+            let _ = std::fs::remove_file(&src);
+        } else {
+            // Stamp BEFORE rename: a crash after stamp but before
+            // rename leaves the live chunk intact and the stale stamp
+            // harmless (re-run re-stamps). A crash AFTER rename but
+            // before the stamp would strand an archive entry with no
+            // stamp — reap treats stamp-less entries as never-expiring
+            // (safety default), so no premature deletion either way.
+            //
+            // C3 FIX: write the ACTUAL generation, not "0". The old
+            // code stamped every archive entry with generation 0, so
+            // reap_expired_archive(current_gen, grace=50) saw every
+            // entry as 50+ generations old and hard-deleted them
+            // within minutes of uptime. The 50-generation undo
+            // horizon didn't exist.
+            let gen_bytes = generation.to_string().into_bytes();
+            std::fs::write(&stamp, &gen_bytes).map_err(|e| ChunkError::Io(e.to_string()))?;
+            std::fs::rename(&src, &dst).map_err(|e| ChunkError::Io(e.to_string()))?;
+        }
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.entries.remove(hash);
+            cache.order.retain(|h| h != hash);
+        }
+        Ok(true)
+    }
+
+    /// #142: restore an archived chunk back to live storage.
+    pub fn restore_archived_chunk(&self, hash: &[u8; 32]) -> Result<bool, ChunkError> {
+        let archive_dir = self.base_dir.join("archive");
+        let src = archive_dir.join(hash_to_hex(hash));
+        if !src.exists() {
+            return Ok(false);
+        }
+        let dst = chunk_path(&self.base_dir, hash);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| ChunkError::Io(e.to_string()))?;
+        }
+        std::fs::copy(&src, &dst).map_err(|e| ChunkError::Io(e.to_string()))?;
+        // Copy preserves the archive original for idempotent restore.
+        Ok(true)
+    }
+
+    /// #142/recover: count chunks currently sitting in the archive tier.
+    pub fn archived_chunk_count(&self) -> usize {
+        let archive_dir = self.base_dir.join("archive");
+        let entries = match std::fs::read_dir(&archive_dir) {
+            Ok(e) => e,
+            Err(_) => return 0,
+        };
+        entries
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.len() == 64 && !n.ends_with(".gen"))
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    /// recover --unarchive: restore every archived chunk to live storage.
+    /// Returns the number restored. Idempotent.
+    pub fn restore_all_archived(&self) -> Result<usize, ChunkError> {
+        let archive_dir = self.base_dir.join("archive");
+        if !archive_dir.exists() {
+            return Ok(0);
+        }
+        let entries = std::fs::read_dir(&archive_dir).map_err(|e| ChunkError::Io(e.to_string()))?;
+        let mut restored = 0usize;
+        for entry in entries.flatten() {
+            let name = match entry.file_name().into_string() {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            if name.len() != 64 || name.ends_with(".gen") {
+                continue;
+            }
+            let hash = match hex::decode(&name) {
+                Ok(bytes) if bytes.len() == 32 => {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    arr
+                }
+                _ => continue,
+            };
+            if self.restore_archived_chunk(&hash)? {
+                restored += 1;
+            }
+        }
+        Ok(restored)
+    }
+
+    /// #142: hard-delete archived chunks whose grace horizon
+    /// (checkpoint generations) has elapsed. Returns count deleted.
+    /// `current_gen` is the server's checkpoint sequence number.
+    pub fn reap_expired_archive(
+        &self,
+        current_gen: u64,
+        grace_generations: u64,
+    ) -> Result<u64, ChunkError> {
+        let archive_dir = self.base_dir.join("archive");
+        if !archive_dir.exists() {
+            return Ok(0);
+        }
+        let mut reaped = 0u64;
+        let entries = std::fs::read_dir(&archive_dir).map_err(|e| ChunkError::Io(e.to_string()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(hex) = name.strip_suffix(".gen") {
+                let Ok(stamp_str) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(archived_gen) = stamp_str.trim().parse::<u64>() else {
+                    continue;
+                };
+                // Stale-clock guard: if the current generation is
+                // behind the stamp (restore-from-backup, replay
+                // skew), the horizon is meaningless — never reap.
+                if current_gen < archived_gen {
+                    continue;
+                }
+                if current_gen.saturating_sub(archived_gen) >= grace_generations {
+                    let data_path = archive_dir.join(hex);
+                    let _ = std::fs::remove_file(&data_path);
+                    let _ = std::fs::remove_file(&path);
+                    reaped += 1;
+                }
+            }
+        }
+        Ok(reaped)
     }
 
     pub fn delete_chunk(&self, hash: &[u8; 32]) -> Result<(), ChunkError> {
@@ -502,6 +679,32 @@ mod tests {
 
         let read = store.read_chunk(&hash).unwrap();
         assert_eq!(read, data);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_tmp_files_survive_concurrent_open() {
+        // Regression: background verification (lazy restore) opens its
+        // own ChunkStore while a checkpoint may sit between File::create
+        // and rename. cleanup_tmp_files must never reap a fresh .tmp.
+        let dir = temp_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChunkStore::open(&dir).unwrap();
+        store.write_chunk(b"seed").unwrap();
+
+        let chunks_dir = dir.join("chunks");
+        let sub_dir = chunks_dir.join("zz");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let in_flight = sub_dir.join("deadbeef.tmp");
+        std::fs::write(&in_flight, b"in flight").unwrap();
+
+        let _second = ChunkStore::open(&dir).unwrap();
+
+        assert!(
+            in_flight.exists(),
+            "fresh .tmp chunk file was deleted by a concurrent open"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1061,7 +1264,7 @@ mod tests {
 
         store.reset_stats();
         let read_b = store.read_chunk(&h_b);
-        let (hits_after_b, misses_after_b, _, _) = store.cache_stats();
+        let (_, misses_after_b, _, _) = store.cache_stats();
         assert!(read_b.is_ok());
         assert!(
             misses_after_b >= 1,

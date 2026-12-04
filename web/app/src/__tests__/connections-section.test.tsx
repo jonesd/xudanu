@@ -171,3 +171,144 @@ describe("ConnectionsSection", () => {
     expect(screen.getByText("\u2605")).toBeTruthy();
   });
 });
+
+// ---- FR-40 S6/S7: end-set and link-attachment rendering ----
+
+describe("ConnectionsSection end-sets (FR-40 S6/S7)", () => {
+  it("shows passage counts for gathered ends in the link row meta", () => {
+    renderSection({
+      transclusionLinks: [
+        mkLink({
+          link_types: [3],
+          end_sets: [
+            [
+              "LeftEnd",
+              [
+                { kind: "single", work_context: 0x10, original_context: null, excerpt: "claim one" },
+                { kind: "single", work_context: 0x10, original_context: null, excerpt: "claim two" },
+                { kind: "single", work_context: 0x11, original_context: null, excerpt: "claim three" },
+              ],
+            ],
+          ],
+        }),
+      ],
+    });
+    expect(screen.getByText(/3 passages/)).toBeInTheDocument();
+  });
+
+  it("shows connection chips for link attachments (S7)", () => {
+    renderSection({
+      transclusionLinks: [
+        mkLink({
+          named_ends: [
+            [
+              "Commentary",
+              {
+                kind: "link_attachment",
+                work_context: null,
+                original_context: null,
+                excerpt: null,
+                link_attachment: 55,
+              },
+            ],
+          ],
+        }),
+      ],
+    });
+    expect(screen.getByText(/→ connection/)).toBeInTheDocument();
+  });
+
+  it("pluralizes multiple link attachments on one end", () => {
+    renderSection({
+      transclusionLinks: [
+        mkLink({
+          named_ends: [
+            [
+              "Commentary",
+              {
+                kind: "link_attachment",
+                work_context: null,
+                original_context: null,
+                excerpt: null,
+                link_attachment: 55,
+              },
+            ],
+          ],
+          end_sets: [
+            [
+              "Commentary",
+              [
+                {
+                  kind: "link_attachment",
+                  work_context: null,
+                  original_context: null,
+                  excerpt: null,
+                  link_attachment: 55,
+                },
+                {
+                  kind: "link_attachment",
+                  work_context: null,
+                  original_context: null,
+                  excerpt: null,
+                  link_attachment: 56,
+                },
+              ],
+            ],
+          ],
+        }),
+      ],
+    });
+    expect(screen.getByText(/→ 2 connections/)).toBeInTheDocument();
+  });
+
+  it("plain two-ended links keep the bare type meta", () => {
+    renderSection({ transclusionLinks: [mkLink()] });
+    expect(screen.queryByText(/passages/)).toBeNull();
+    expect(screen.queryByText(/connection/)).toBeNull();
+  });
+});
+
+describe("FR-71 open-ended links", () => {
+  it("renders open links in the invitation section, never as normal links", () => {
+    renderSection({
+      transclusionLinks: [
+        mkLink({ link_id: 900, is_open: true, destination: null, destination_ref: null }),
+      ],
+    });
+    expect(screen.getByText(/Open ends — complete when ready/i)).toBeTruthy();
+    expect(screen.getByText(/open — not yet connected/i)).toBeTruthy();
+    // The distinct glyph, not the two-ended arrow
+    expect(screen.getByText(/\u25cb source passage/i)).toBeTruthy();
+  });
+
+  it("offers the complete affordance and fires onCompleteOpenLink", () => {
+    const onCompleteOpenLink = vi.fn();
+    render(
+      <ConnectionsSection
+        transclusionLinks={[mkLink({ link_id: 901, is_open: true, destination: null, destination_ref: null })]}
+        backlinks={[]}
+        compoundSpanRanges={[]}
+        compoundSourceTitles={{}}
+        currentWorkId={0x10}
+        onNavigateToWork={() => {}}
+        pinnedKeys={new Set()}
+        onTogglePin={() => {}}
+        onCompleteOpenLink={onCompleteOpenLink}
+      />,
+    );
+    const btn = screen.getByText(/\u2795 complete/i);
+    fireEvent.click(btn);
+    expect(onCompleteOpenLink).toHaveBeenCalledWith(901);
+  });
+
+  it("normal links keep their ordinary rendering when open links are present", () => {
+    renderSection({
+      transclusionLinks: [
+        mkLink({}),
+        mkLink({ link_id: 902, is_open: true, destination: null, destination_ref: null }),
+      ],
+    });
+    expect(screen.getByText(/Open ends — complete when ready/i)).toBeTruthy();
+    expect(screen.getByText(/Reviewer Notes/)).toBeTruthy();
+  });
+});

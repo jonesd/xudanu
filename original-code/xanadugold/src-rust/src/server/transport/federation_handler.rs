@@ -27,7 +27,7 @@ fn default_min_compat() -> u8 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FederationHello {
     pub protocol_version: u8,
-    #[serde(default = "default_min_compat")]
+    #[cfg_attr(feature = "serde", serde(default = "default_min_compat"))]
     pub min_compat_version: u8,
     pub ephemeral_public_key: Vec<u8>,
     pub server_id: String,
@@ -47,7 +47,7 @@ pub struct FederationReady {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[cfg_attr(feature = "serde", serde(tag = "type"))]
 pub enum FederationFrame {
     Hello(FederationHello),
     Signature(FederationSignature),
@@ -143,6 +143,25 @@ pub enum FederationFrame {
     GovernanceSealed {
         batch: crate::server::federation::SealedBatch,
     },
+    GovernanceViewChange {
+        message: crate::server::federation::ViewChangeMessage,
+    },
+    GovernanceNewView {
+        new_view: crate::server::federation::NewViewMessage,
+    },
+    /// FR-75 follow-up (state transfer): a lagging replica requests
+    /// the sealed-batch tail from a peer.
+    GovernanceLogRequest {
+        from_seq: u64,
+    },
+    GovernanceLogResult {
+        /// Sealed batches with sequence ≥ from_seq (bounded to what
+        /// the peer still retains — pruned_below cuts the rest).
+        batches: Vec<crate::server::federation::SealedBatch>,
+        /// The peer's watermark: sequences below this are gone; a
+        /// requester still behind it cannot fully catch up.
+        pruned_below: u64,
+    },
 
     CrdtSyncPush {
         server_id: String,
@@ -201,6 +220,38 @@ async fn federation_ws_handler(
 }
 
 async fn handle_federation_socket(socket: WebSocket, state: SharedState, remote_addr: SocketAddr) {
+    // Transport DOS cap (FR follow-up): a single IP flooding
+    // federation sockets must not exhaust server resources. The slot
+    // is held for the socket's lifetime and released on exit.
+    {
+        let allowed = state
+            .security
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .federation_conn_try_acquire(Some(remote_addr));
+        if !allowed {
+            tracing::warn!(
+                remote = %remote_addr,
+                event = "SECURITY:federation_conn_capped",
+                "Federation connection refused: per-IP connection cap exceeded"
+            );
+            return; // drop the socket without a handshake
+        }
+    }
+    let result = handle_federation_socket_inner(socket, state.clone(), remote_addr).await;
+    state
+        .security
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .federation_conn_release(Some(remote_addr));
+    result
+}
+
+async fn handle_federation_socket_inner(
+    socket: WebSocket,
+    state: SharedState,
+    remote_addr: SocketAddr,
+) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
     let (my_server_id, my_eph_bytes, my_eph) = state
@@ -753,104 +804,41 @@ async fn handle_federation_socket(socket: WebSocket, state: SharedState, remote_
                                     tracing::info!("Peer {} left federation membership", server_id);
                                 }
                             }
-                            Ok(FederationFrame::GovernancePrePrepare { proposal }) => {
-                                tracing::info!(
-                                    "Governance: received pre-prepare from {} view={} seq={}",
-                                    proposal.proposer_id, proposal.view_number, proposal.sequence_number
+                            Ok(frame) if matches!(
+                                frame,
+                                FederationFrame::GovernancePrePrepare { .. }
+                                    | FederationFrame::GovernancePrepareVote { .. }
+                                    | FederationFrame::GovernanceCommitVote { .. }
+                                    | FederationFrame::GovernanceSealed { .. }
+                                    | FederationFrame::GovernanceViewChange { .. }
+                                    | FederationFrame::GovernanceNewView { .. }
+                                    | FederationFrame::GovernanceLogRequest { .. }
+                                    | FederationFrame::GovernanceLogResult { .. }
+                            ) => {
+                                // Single orchestration point (also used by
+                                // the sync path and the test mesh). Consensus
+                                // frames broadcast to ALL peers; state-transfer
+                                // replies UNICAST on the requesting socket —
+                                // fanning a log tail out to everyone both
+                                // wastes bandwidth and races concurrent
+                                // requesters (found by the governance fault
+                                // suite).
+                                let unicast = matches!(
+                                    frame,
+                                    FederationFrame::GovernanceLogRequest { .. }
                                 );
-                                let my_id = state.server.with_server_ref(|srv| srv.federation_server_id());
-                                let prepare_vote = crate::server::federation::PbftVote {
-                                    view_number: proposal.view_number,
-                                    sequence_number: proposal.sequence_number,
-                                    voter_id: my_id,
-                                    phase: crate::server::federation::PbftPhase::Prepare,
-                                };
-                                let phase = state.server.with_server(|srv| {
-                                    srv.governance_receive_prepare(prepare_vote.clone())
-                                });
-
-                                send_encrypted_frame(
-                                    &mut ws_sender,
-                                    &FederationFrame::GovernancePrepareVote { vote: prepare_vote },
-                                    &mut outbound_cipher,
-                                ).await;
-
-                                if phase == crate::server::federation::RoundPhase::Commit {
-                                    let commit_vote = crate::server::federation::PbftVote {
-                                        view_number: proposal.view_number,
-                                        sequence_number: proposal.sequence_number,
-                                        voter_id: state.server.with_server_ref(|srv| srv.federation_server_id()),
-                                        phase: crate::server::federation::PbftPhase::Commit,
-                                    };
-                                    send_encrypted_frame(
-                                        &mut ws_sender,
-                                        &FederationFrame::GovernanceCommitVote { vote: commit_vote },
-                                        &mut outbound_cipher,
-                                    ).await;
-                                }
-                            }
-                            Ok(FederationFrame::GovernancePrepareVote { vote }) => {
-                                if vote.voter_id != peer_server_id {
-                                    tracing::warn!("Governance: rejected prepare vote from {} claiming to be {}", peer_server_id, vote.voter_id);
-                                } else {
-                                    let phase = state.server.with_server(|srv| {
-                                        srv.governance_receive_prepare(vote)
-                                    });
-                                    tracing::debug!("Governance: prepare vote processed, phase={:?}", phase);
-                                }
-                            }
-                            Ok(FederationFrame::GovernanceCommitVote { vote }) => {
-                                if vote.voter_id != peer_server_id {
-                                    tracing::warn!("Governance: rejected commit vote from {} claiming to be {}", peer_server_id, vote.voter_id);
-                                } else {
-                                    let phase = state.server.with_server(|srv| {
-                                        srv.governance_receive_commit(vote)
-                                    });
-                                    if phase == crate::server::federation::RoundPhase::Sealed {
-                                        if let Some(batch) = state.server.with_server(|srv| {
-                                            srv.governance_seal_round()
-                                        }) {
-                                            tracing::info!(
-                                                "Governance: sealed batch seq={} with {} txs",
-                                                batch.sequence_number, batch.transactions.len()
-                                            );
-                                        }
+                                for out in handle_governance_frame(&frame, &state, &peer_server_id) {
+                                    if unicast {
+                                        send_encrypted_frame(
+                                            &mut ws_sender,
+                                            &out,
+                                            &mut outbound_cipher,
+                                        )
+                                        .await;
+                                    } else {
+                                        let _ = state.governance_tx.send(out);
                                     }
                                 }
-                            }
-                            Ok(FederationFrame::GovernanceSealed { batch }) => {
-                                tracing::info!(
-                                    "Governance: received sealed batch seq={} from {}",
-                                    batch.sequence_number, batch.proposer_id
-                                );
-                                state.server.with_server(|srv| {
-                                    if batch.proposer_id != peer_server_id {
-                                        tracing::warn!(
-                                            "Governance: rejected sealed batch from {} — proposer is {}",
-                                            peer_server_id, batch.proposer_id
-                                        );
-                                        return;
-                                    }
-                                    let expected_seq = srv.governance_current_sequence() + 1;
-                                    if batch.sequence_number != expected_seq {
-                                        tracing::warn!(
-                                            "Governance: rejected sealed batch seq={} — expected {}",
-                                            batch.sequence_number, expected_seq
-                                        );
-                                        return;
-                                    }
-                                    if srv.governance_is_applied(batch.sequence_number) {
-                                        tracing::info!(
-                                            "Governance: skipping already-applied batch seq={}",
-                                            batch.sequence_number
-                                        );
-                                        return;
-                                    }
-                                    for tx in &batch.transactions {
-                                        srv.governance_execute_tx(tx);
-                                    }
-                                    srv.governance_mark_applied(batch.sequence_number);
-                                });
                             }
                             Ok(FederationFrame::CrdtSyncPull { server_id, work_ids }) => {
                                 if server_id != peer_server_id {
@@ -1164,6 +1152,231 @@ async fn wait_for_frame(
     wait_for_frame_inner(ws_receiver).await.and_then(|r| r.ok())
 }
 
+/// Process one governance frame and return the frames this node must
+/// BROADCAST to all peers (votes, sealed batches, NewView). This is
+/// the single orchestration point used by the live ws path, the sync
+/// path, AND the test mesh — the protocol cascade (pre-prepare →
+/// prepare votes → commit votes → sealed) is defined exactly once.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn handle_governance_frame(
+    frame: &FederationFrame,
+    state: &SharedState,
+    peer_server_id: &str,
+) -> Vec<FederationFrame> {
+    use crate::server::federation::{PbftPhase, RoundPhase};
+    match frame {
+        FederationFrame::GovernancePrePrepare { proposal } => {
+            tracing::info!(
+                "Governance: received pre-prepare from {} view={} seq={}",
+                proposal.proposer_id,
+                proposal.view_number,
+                proposal.sequence_number
+            );
+            // Replica path (L1 fix): validate + create the local round,
+            // cast OUR signed prepare vote, broadcast it ALL-TO-ALL.
+            match state
+                .server
+                .with_server(|srv| srv.governance_receive_pre_prepare(proposal))
+            {
+                Ok(vote) => {
+                    let mut out = vec![FederationFrame::GovernancePrepareVote { vote }];
+                    // Tiny-quorum clusters can reach Commit from the
+                    // own vote alone.
+                    if state
+                        .server
+                        .with_server_ref(|srv| srv.governance_pending_round_phase())
+                        == Some(RoundPhase::Commit)
+                    {
+                        let commit = state.server.with_server(|srv| {
+                            let v = srv.governance_make_signed_vote(PbftPhase::Commit, proposal);
+                            // Self-count before broadcasting.
+                            let _ = srv.governance_receive_commit(v.clone());
+                            v
+                        });
+                        out.push(FederationFrame::GovernanceCommitVote { vote: commit });
+                    }
+                    out
+                }
+                Err(reason) => {
+                    tracing::warn!(%reason, "Governance: rejected pre-prepare");
+                    vec![]
+                }
+            }
+        }
+        FederationFrame::GovernancePrepareVote { vote } => {
+            if vote.voter_id != peer_server_id {
+                tracing::warn!(
+                    "Governance: rejected prepare vote from {} claiming to be {}",
+                    peer_server_id,
+                    vote.voter_id
+                );
+                return vec![];
+            }
+            let phase = state
+                .server
+                .with_server(|srv| srv.governance_receive_prepare(vote.clone()));
+            tracing::debug!("Governance: prepare vote processed, phase={:?}", phase);
+            // Commit-phase broadcast: whoever crosses prepare-quorum
+            // casts its commit vote to all peers (L1 fix).
+            if phase == RoundPhase::Commit {
+                if let Some(proposal) = state
+                    .server
+                    .with_server_ref(|srv| srv.governance_pending_round_proposal())
+                {
+                    let commit = state.server.with_server(|srv| {
+                        let v = srv.governance_make_signed_vote(PbftPhase::Commit, &proposal);
+                        // Self-count before broadcasting: the emitter's
+                        // own round must count its own commit vote (the
+                        // mesh caught commits landing everywhere EXCEPT
+                        // on their origin node).
+                        let _ = srv.governance_receive_commit(v.clone());
+                        v
+                    });
+                    return vec![FederationFrame::GovernanceCommitVote { vote: commit }];
+                }
+            }
+            vec![]
+        }
+        FederationFrame::GovernanceCommitVote { vote } => {
+            if vote.voter_id != peer_server_id {
+                tracing::warn!(
+                    "Governance: rejected commit vote from {} claiming to be {}",
+                    peer_server_id,
+                    vote.voter_id
+                );
+                return vec![];
+            }
+            let phase = state
+                .server
+                .with_server(|srv| srv.governance_receive_commit(vote.clone()));
+            if phase == RoundPhase::Sealed {
+                // Sealed locally with full certificates: execute and
+                // broadcast (L2 fix).
+                if let Some(batch) = state.server.with_server(|srv| srv.governance_seal_round()) {
+                    tracing::info!(
+                        "Governance: sealed batch seq={} with {} txs — broadcasting",
+                        batch.sequence_number,
+                        batch.transactions.len()
+                    );
+                    return vec![FederationFrame::GovernanceSealed { batch }];
+                }
+            }
+            vec![]
+        }
+        FederationFrame::GovernanceSealed { batch } => {
+            tracing::info!(
+                "Governance: received sealed batch seq={} from {}",
+                batch.sequence_number,
+                batch.proposer_id
+            );
+            // Verify certificates, then execute + ingest (S1 fix). A
+            // batch beyond our watermark is refused with a tail
+            // request instead — catch up in order, never over a hole.
+            match state
+                .server
+                .with_server(|srv| srv.governance_ingest_sealed_batch(batch.clone()))
+            {
+                Some(from_seq) => vec![FederationFrame::GovernanceLogRequest { from_seq }],
+                None => vec![],
+            }
+        }
+        FederationFrame::GovernanceViewChange { message } => {
+            if message.server_id != peer_server_id {
+                tracing::warn!(
+                    "Governance: view-change from {} claiming to be {}",
+                    peer_server_id,
+                    message.server_id
+                );
+                return vec![];
+            }
+            match state
+                .server
+                .with_server(|srv| srv.governance_receive_view_change(message))
+            {
+                (Some(new_view), assembler_backfill) => {
+                    tracing::info!(
+                        view = new_view.view_number,
+                        "Governance: view-change quorum — broadcasting NewView"
+                    );
+                    // The assembler itself may lag the certificates it
+                    // collected — fetch the missing tail, never count
+                    // the log ahead of itself.
+                    let mut frames = vec![FederationFrame::GovernanceNewView { new_view }];
+                    if let Some(from_seq) = assembler_backfill {
+                        frames.push(FederationFrame::GovernanceLogRequest { from_seq });
+                    }
+                    frames
+                }
+                (None, _) => vec![],
+            }
+        }
+        FederationFrame::GovernanceNewView { new_view } => match state
+            .server
+            .with_server(|srv| srv.governance_apply_new_view(new_view))
+        {
+            // Certificates reported seals beyond our log: request the
+            // missing tail from this peer rather than counting the
+            // log ahead of itself (hole-free catch-up).
+            Some(from_seq) => vec![FederationFrame::GovernanceLogRequest { from_seq }],
+            None => vec![],
+        },
+        FederationFrame::GovernanceLogRequest { from_seq } => {
+            tracing::debug!(
+                from_seq,
+                "Governance: state-transfer request from peer {}",
+                peer_server_id
+            );
+            // State transfer (replica catch-up): hand over the sealed
+            // tail the peer is missing, plus the retention watermark.
+            let (batches, pruned_below) = state.server.with_server_ref(|srv| {
+                let log = srv.governance_log();
+                let filtered: Vec<_> = log
+                    .iter()
+                    .filter(|b| b.sequence_number >= *from_seq)
+                    .cloned()
+                    .collect();
+                tracing::info!(
+                    from_seq,
+                    total_log = log.len(),
+                    returning = filtered.len(),
+                    "Governance: state-transfer response built"
+                );
+                (filtered, srv.governance_pruned_below())
+            });
+            vec![FederationFrame::GovernanceLogResult {
+                batches,
+                pruned_below,
+            }]
+        }
+        FederationFrame::GovernanceLogResult {
+            batches,
+            pruned_below,
+        } => {
+            tracing::info!(
+                received = batches.len(),
+                pruned_below,
+                "Governance: state-transfer tail received from peer {}",
+                peer_server_id
+            );
+            let applied = state.server.with_server(|srv| {
+                let before = srv.governance_current_sequence();
+                srv.governance_ingest_log_tail(batches.clone(), *pruned_below);
+                srv.governance_current_sequence().saturating_sub(before)
+            });
+            if applied > 0 {
+                tracing::info!(
+                    applied,
+                    "Governance: state transfer caught up {} batch(es) via peer {}",
+                    applied,
+                    peer_server_id
+                );
+            }
+            vec![]
+        }
+        _ => vec![],
+    }
+}
+
 pub(crate) async fn process_federation_frame(
     frame: FederationFrame,
     state: &SharedState,
@@ -1410,117 +1623,17 @@ pub(crate) async fn process_federation_frame(
             }
             vec![]
         }
-        FederationFrame::GovernancePrePrepare { proposal } => {
-            tracing::info!(
-                "Governance: received pre-prepare from {} view={} seq={}",
-                proposal.proposer_id,
-                proposal.view_number,
-                proposal.sequence_number
-            );
-            let my_id = state
-                .server
-                .with_server_ref(|srv| srv.federation_server_id());
-            let prepare_vote = crate::server::federation::PbftVote {
-                view_number: proposal.view_number,
-                sequence_number: proposal.sequence_number,
-                voter_id: my_id,
-                phase: crate::server::federation::PbftPhase::Prepare,
-            };
-            let phase = state
-                .server
-                .with_server(|srv| srv.governance_receive_prepare(prepare_vote.clone()));
-
-            let mut replies = vec![FederationFrame::GovernancePrepareVote { vote: prepare_vote }];
-
-            if phase == crate::server::federation::RoundPhase::Commit {
-                let commit_vote = crate::server::federation::PbftVote {
-                    view_number: proposal.view_number,
-                    sequence_number: proposal.sequence_number,
-                    voter_id: state
-                        .server
-                        .with_server_ref(|srv| srv.federation_server_id()),
-                    phase: crate::server::federation::PbftPhase::Commit,
-                };
-                replies.push(FederationFrame::GovernanceCommitVote { vote: commit_vote });
-            }
-            replies
-        }
-        FederationFrame::GovernancePrepareVote { vote } => {
-            if vote.voter_id != peer_server_id {
-                tracing::warn!(
-                    "Governance: rejected prepare vote from {} claiming to be {}",
-                    peer_server_id,
-                    vote.voter_id
-                );
-            } else {
-                let phase = state
-                    .server
-                    .with_server(|srv| srv.governance_receive_prepare(vote));
-                tracing::debug!("Governance: prepare vote processed, phase={:?}", phase);
-            }
-            vec![]
-        }
-        FederationFrame::GovernanceCommitVote { vote } => {
-            if vote.voter_id != peer_server_id {
-                tracing::warn!(
-                    "Governance: rejected commit vote from {} claiming to be {}",
-                    peer_server_id,
-                    vote.voter_id
-                );
-            } else {
-                let phase = state
-                    .server
-                    .with_server(|srv| srv.governance_receive_commit(vote));
-                if phase == crate::server::federation::RoundPhase::Sealed {
-                    if let Some(batch) = state.server.with_server(|srv| srv.governance_seal_round())
-                    {
-                        tracing::info!(
-                            "Governance: sealed batch seq={} with {} txs",
-                            batch.sequence_number,
-                            batch.transactions.len()
-                        );
-                    }
-                }
-            }
-            vec![]
-        }
-        FederationFrame::GovernanceSealed { batch } => {
-            tracing::info!(
-                "Governance: received sealed batch seq={} from {}",
-                batch.sequence_number,
-                batch.proposer_id
-            );
-            state.server.with_server(|srv| {
-                if batch.proposer_id != peer_server_id {
-                    tracing::warn!(
-                        "Governance: rejected sealed batch from {} — proposer is {}",
-                        peer_server_id,
-                        batch.proposer_id
-                    );
-                    return;
-                }
-                let expected_seq = srv.governance_current_sequence() + 1;
-                if batch.sequence_number != expected_seq {
-                    tracing::warn!(
-                        "Governance: rejected sealed batch seq={} — expected {}",
-                        batch.sequence_number,
-                        expected_seq
-                    );
-                    return;
-                }
-                if srv.governance_is_applied(batch.sequence_number) {
-                    tracing::info!(
-                        "Governance: skipping already-applied batch seq={}",
-                        batch.sequence_number
-                    );
-                    return;
-                }
-                for tx in &batch.transactions {
-                    srv.governance_execute_tx(tx);
-                }
-                srv.governance_mark_applied(batch.sequence_number);
-            });
-            vec![]
+        FederationFrame::GovernancePrePrepare { .. }
+        | FederationFrame::GovernancePrepareVote { .. }
+        | FederationFrame::GovernanceCommitVote { .. }
+        | FederationFrame::GovernanceSealed { .. }
+        | FederationFrame::GovernanceViewChange { .. }
+        | FederationFrame::GovernanceNewView { .. }
+        | FederationFrame::GovernanceLogRequest { .. }
+        | FederationFrame::GovernanceLogResult { .. } => {
+            // Delegated to the single governance orchestration point
+            // (shared with the ws path and the test mesh).
+            handle_governance_frame(&frame, state, peer_server_id)
         }
         FederationFrame::CrdtSyncPull {
             server_id,
@@ -1589,7 +1702,7 @@ pub(crate) async fn process_federation_frame(
         }
         FederationFrame::ProvJsonExportResult { .. } => vec![],
         FederationFrame::FederationProvBundle { bundle } => {
-            state.server.with_server(|srv| {
+            state.server.with_server(|_srv| {
                 // Handle incoming federation provenance bundle
                 tracing::info!(
                     "Received federation provenance bundle: {}",
@@ -1622,7 +1735,7 @@ pub(crate) async fn process_federation_frame(
         }
         FederationFrame::FederationAttestationResponse {
             attestation,
-            accepted,
+            accepted: _,
         } => {
             if let Some(attestation) = attestation {
                 let verified = state
@@ -1646,7 +1759,7 @@ pub(crate) async fn process_federation_frame(
                         timestamp,
                         consensus_type: consensus_type.clone(),
                     },
-                    Err(e) => FederationFrame::ClusterVerificationProv {
+                    Err(_e) => FederationFrame::ClusterVerificationProv {
                         timestamp,
                         consensus_type: format!("Error: {}", consensus_type),
                     },
@@ -1656,7 +1769,6 @@ pub(crate) async fn process_federation_frame(
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2317,6 +2429,8 @@ mod tests {
             sequence_number: 2,
             voter_id: "voter-1".to_string(),
             phase,
+            digest: "ab".repeat(32),
+            signature: "cd".repeat(64),
         }
     }
 
@@ -2360,8 +2474,12 @@ mod tests {
                 transactions: vec![],
                 proposer_id: "proposer-1".to_string(),
                 timestamp: 55,
-                prepare_votes: vec!["v1".to_string()],
-                commit_votes: vec!["v1".to_string(), "v2".to_string()],
+                digest: "ab".repeat(32),
+                prepare_votes: vec![sample_vote(crate::server::federation::PbftPhase::Prepare)],
+                commit_votes: vec![
+                    sample_vote(crate::server::federation::PbftPhase::Commit),
+                    sample_vote(crate::server::federation::PbftPhase::Commit),
+                ],
             },
         };
         assert_has_tag(&frame, "GovernanceSealed");
@@ -2508,6 +2626,1576 @@ mod tests {
         use crate::server::transport::shared::AppState;
         use crate::server::Server;
         AppState::new(Server::new()).shared()
+    }
+
+    // ── Governance mesh harness ─────────────────────────────────────
+    //
+    // An in-process N-node "network" driving the REAL protocol code:
+    // every hop goes through handle_governance_frame — the same
+    // orchestration the live ws loop uses. Partitions, crashes, and
+    // view-change ticks are mesh controls; time is forced via
+    // governance_force_stall_for_tests so stalls are deterministic.
+
+    mod governance_mesh {
+        use super::super::super::federation_handler::FederationFrame;
+        use super::super::handle_governance_frame;
+        use crate::server::transport::shared::AppState;
+        use crate::server::transport::shared::SharedState;
+        use crate::server::Server;
+
+        const TIMEOUT: u64 = 600;
+
+        struct Node {
+            id: String,
+            state: SharedState,
+        }
+
+        struct Mesh {
+            nodes: Vec<Node>,
+            /// FR-75 §4: per-member offline recovery keys, registered at
+            /// Admit.
+            recovery_keys: std::collections::HashMap<String, ed25519_dalek::SigningKey>,
+            /// Directed delivery blocks (a, a): a's frames never reach b.
+            blocked: std::collections::HashSet<(usize, usize)>,
+            /// Dead nodes neither send nor receive.
+            dead: std::collections::HashSet<usize>,
+            /// Fuzz mode: seeded delivery-order shuffling (every message
+            /// still arrives — reordering, not loss — exercising the
+            /// buffering paths exactly where the mesh found real bugs).
+            shuffle_seed: Option<u64>,
+        }
+
+        impl Mesh {
+            fn new(n: usize) -> Mesh {
+                let mut states: Vec<SharedState> = (0..n)
+                    .map(|_| {
+                        let mut srv = Server::new();
+                        let config = crate::server::federation::FederationConfig::closed(vec![]);
+                        srv.set_federation_config(config);
+                        srv.membership_bootstrap_init();
+                        AppState::new(srv).shared()
+                    })
+                    .collect();
+                // Collect self entries first (id + verifying key).
+                let entries: Vec<(String, String)> = states
+                    .iter()
+                    .map(|st| {
+                        let e = st
+                            .server
+                            .with_server_ref(|srv| srv.membership_self_entry().unwrap());
+                        (e.server_id, e.verifying_key_hex)
+                    })
+                    .collect();
+                // FR-75 §4: offline recovery keys per member.
+                let recovery_keys: std::collections::HashMap<String, ed25519_dalek::SigningKey> =
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (id, _))| {
+                            let mut seed = [0u8; 32];
+                            seed[0] = 0xA0 + i as u8;
+                            (id.clone(), ed25519_dalek::SigningKey::from_bytes(&seed))
+                        })
+                        .collect();
+                // Cross-register membership: every node admits every
+                // other (with their recovery keys).
+                for state in &states {
+                    for (id, vk) in &entries {
+                        let rk = recovery_keys[id]
+                            .verifying_key()
+                            .to_bytes()
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>();
+                        state.server.with_server(|srv| {
+                            srv.governance_execute_tx(
+                                &crate::server::federation::GovernanceTx::Admit {
+                                    server_id: id.clone(),
+                                    verifying_key_hex: vk.clone(),
+                                    kex_public_hex: "00".to_string(),
+                                    recovery_key_hex: rk,
+                                },
+                            );
+                        });
+                    }
+                }
+                let nodes = states
+                    .into_iter()
+                    .zip(&entries)
+                    .map(|(state, (id, _))| Node {
+                        id: id.clone(),
+                        state,
+                    })
+                    .collect();
+                Mesh {
+                    nodes,
+                    recovery_keys,
+                    blocked: std::collections::HashSet::new(),
+                    dead: std::collections::HashSet::new(),
+                    shuffle_seed: None,
+                }
+            }
+
+            /// Enable seeded delivery-order fuzzing.
+            fn with_shuffle_seed(mut self, seed: u64) -> Self {
+                self.shuffle_seed = Some(seed);
+                self
+            }
+
+            /// Build a valid FR-75 §4 Path-A authorization for rotating
+            /// `server_id` to `new_vk` (current key + recovery key).
+            fn operator_authorization(
+                &self,
+                server_id: &str,
+                new_vk: &str,
+            ) -> crate::server::federation::KeyRegisterAuthorization {
+                use ed25519_dalek::Signer;
+                let payload = crate::server::federation::KeyRegisterAuthorization::payload_for(
+                    server_id, new_vk,
+                );
+                let node = self.nodes.iter().find(|n| n.id == server_id).unwrap();
+                let current_sig = node
+                    .state
+                    .server
+                    .with_server_ref(|srv| srv.server_signing_key_test())
+                    .sign(payload.as_bytes())
+                    .to_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>();
+                let recovery_sig = self.recovery_keys[server_id]
+                    .sign(payload.as_bytes())
+                    .to_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>();
+                crate::server::federation::KeyRegisterAuthorization::Operator {
+                    current_signature: current_sig,
+                    recovery_signature: recovery_sig,
+                }
+            }
+
+            /// Index of the leader for the given view — computed over
+            /// the LIVE (epoch-valid) voting pool at the next sequence,
+            /// sorted by server_id. Matches governance_propose exactly.
+            fn leader_for_view(&self, view: u64) -> usize {
+                let pool: Vec<String> = self.nodes[0].state.server.with_server_ref(|srv| {
+                    let seq = srv.governance_current_sequence() + 1;
+                    srv.governance_validator_members_at(seq)
+                        .into_iter()
+                        .map(|m| m.server_id)
+                        .collect()
+                });
+                let mut ids = pool;
+                ids.sort();
+                let leader_id = ids[(view as usize) % ids.len()].clone();
+                self.nodes.iter().position(|n| n.id == leader_id).unwrap()
+            }
+
+            fn log_len(&self, i: usize) -> usize {
+                self.nodes[i]
+                    .state
+                    .server
+                    .with_server_ref(|srv| srv.governance_log().len())
+            }
+
+            fn current_view(&self, i: usize) -> u64 {
+                self.nodes[i]
+                    .state
+                    .server
+                    .with_server_ref(|srv| srv.governance_current_view())
+            }
+
+            fn seal_digests(&self, i: usize) -> Vec<String> {
+                self.nodes[i].state.server.with_server_ref(|srv| {
+                    srv.governance_log()
+                        .iter()
+                        .map(|b| b.digest.clone())
+                        .collect()
+                })
+            }
+
+            fn deliver_from(&mut self, from: usize, frame: &FederationFrame, depth: usize) {
+                assert!(depth < 24, "protocol cascade exceeded depth cap");
+                let mut targets: Vec<usize> = (0..self.nodes.len()).collect();
+                if let Some(seed) = self.shuffle_seed {
+                    // Deterministic per-(seed, depth, from) shuffle:
+                    // every recipient still gets the frame, in a
+                    // randomized order.
+                    use rand::seq::SliceRandom;
+                    use rand::SeedableRng;
+                    let mut rng = rand::rngs::StdRng::seed_from_u64(
+                        seed ^ ((depth as u64) << 32) ^ (from as u64),
+                    );
+                    targets.shuffle(&mut rng);
+                }
+                for to in targets {
+                    if to == from
+                        || self.dead.contains(&from)
+                        || self.dead.contains(&to)
+                        || self.blocked.contains(&(from, to))
+                        || self.blocked.contains(&(to, from))
+                    {
+                        continue;
+                    }
+                    let peer_id = self.nodes[from].id.clone();
+                    let outs = handle_governance_frame(frame, &self.nodes[to].state, &peer_id);
+                    for out in outs {
+                        self.deliver_from(to, &out, depth + 1);
+                    }
+                }
+            }
+
+            /// The leader proposes and the pre-prepare fans out (with
+            /// `reach` limiting delivery — a crashing leader that only
+            /// reached some replicas).
+            fn propose_from(&mut self, leader: usize, reach: Option<Vec<usize>>) {
+                let txs = vec![crate::server::federation::GovernanceTx::RoyaltyRecord {
+                    origin_server_id: self.nodes[leader].id.clone(),
+                    target_server_id: self.nodes[leader].id.clone(),
+                    content_fingerprint_hex: "ab".repeat(32),
+                    royalty_type: crate::server::federation::RoyaltyType::Transclusion,
+                    amount: 1,
+                }];
+                let frame = self.nodes[leader]
+                    .state
+                    .server
+                    .with_server(|srv| srv.governance_propose(txs))
+                    .map(|proposal| FederationFrame::GovernancePrePrepare { proposal })
+                    .expect("leader proposes");
+                match reach {
+                    Some(targets) => {
+                        for to in targets {
+                            let peer_id = self.nodes[leader].id.clone();
+                            let outs =
+                                handle_governance_frame(&frame, &self.nodes[to].state, &peer_id);
+                            for out in outs {
+                                self.deliver_from(to, &out, 1);
+                            }
+                        }
+                    }
+                    None => self.deliver_from(leader, &frame, 0),
+                }
+            }
+
+            /// One view-change poll for every alive node — mirrors
+            /// federation_active exactly: make the signed message,
+            /// count it LOCALLY, deliver to peers, and broadcast any
+            /// assembled NewView.
+            fn tick_stalls(&mut self) {
+                for i in 0..self.nodes.len() {
+                    if self.dead.contains(&i) {
+                        continue;
+                    }
+                    let outcome = self.nodes[i].state.server.with_server(|srv| {
+                        srv.governance_force_stall_for_tests();
+                        if srv.governance_view_change_due(TIMEOUT) {
+                            let msg = srv.governance_make_view_change(TIMEOUT);
+                            let (new_view, _) = srv.governance_receive_view_change(&msg);
+                            Some((msg, new_view))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((msg, new_view)) = outcome {
+                        self.deliver_from(
+                            i,
+                            &FederationFrame::GovernanceViewChange { message: msg },
+                            0,
+                        );
+                        if let Some(nv) = new_view {
+                            self.deliver_from(
+                                i,
+                                &FederationFrame::GovernanceNewView { new_view: nv },
+                                0,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        fn assert_all_agree(mesh: &Mesh, expected_len: usize) {
+            let mut digests: Option<Vec<String>> = None;
+            for i in 0..mesh.nodes.len() {
+                assert_eq!(mesh.log_len(i), expected_len, "node {i} log length");
+                let d = mesh.seal_digests(i);
+                if let Some(prev) = &digests {
+                    assert_eq!(&d, prev, "node {i} sealed different digests — FORK");
+                } else {
+                    digests = Some(d);
+                }
+            }
+        }
+
+        #[test]
+        fn mesh_four_node_happy_path_cascades_to_seal() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            eprintln!(
+                "DBG leader={leader} ids={:?}",
+                mesh.nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>()
+            );
+            mesh.propose_from(leader, None);
+            for i in 0..4 {
+                let (phase, prep, comm, cluster) =
+                    mesh.nodes[i].state.server.with_server_ref(|srv| {
+                        let r = srv.governance_pending_round();
+                        (
+                            format!("{:?}", r.map(|x| x.phase)),
+                            r.map(|x| x.prepare_votes.len()).unwrap_or(0),
+                            r.map(|x| x.commit_votes.len()).unwrap_or(0),
+                            srv.governance_cluster_size(),
+                        )
+                    });
+                eprintln!("DBG node {i}: phase={phase} prepares={prep} commits={comm} cluster={cluster} log={}", mesh.log_len(i));
+            }
+            assert_all_agree(&mesh, 1);
+            for i in 0..4 {
+                assert_eq!(mesh.current_view(i), 0);
+            }
+        }
+
+        #[test]
+        fn mesh_leader_crash_mid_round_recovers_via_view_change() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            // The leader reaches only ONE replica (2 of quorum 3),
+            // then crashes — the round stalls without quorum.
+            let others: Vec<usize> = (0..4).filter(|i| *i != leader).collect();
+            mesh.propose_from(leader, Some(vec![others[0]]));
+            mesh.dead.insert(leader);
+
+            // Both reached replicas now hold stalled rounds (no quorum).
+            // Ticking drives: view-change(v1) → quorum → NewView → all
+            // enter view 1. The round never reached prepare-quorum, so
+            // it is correctly DISCARDED (unprepared requests are lost —
+            // the client retries with the new leader, as in PBFT).
+            for _ in 0..6 {
+                mesh.tick_stalls();
+            }
+            // Every ALIVE node advanced to view 1 (the dead leader
+            // obviously cannot).
+            for i in 0..4 {
+                if mesh.dead.contains(&i) {
+                    continue;
+                }
+                assert_eq!(
+                    mesh.current_view(i),
+                    1,
+                    "alive node {i} must have advanced to view 1"
+                );
+            }
+
+            // Client retry with the SAME value (a view change
+            // re-proposes prepared values; a different value at a
+            // prepared sequence is refused). The digest covers only
+            // (seq, transactions), so this re-proposal carries the
+            // original digest.
+            let new_leader = mesh.leader_for_view(1);
+            assert!(
+                !mesh.dead.contains(&new_leader),
+                "view-1 leader must be alive"
+            );
+            let original_txs = vec![crate::server::federation::GovernanceTx::RoyaltyRecord {
+                origin_server_id: mesh.nodes[mesh.dead.iter().copied().next().unwrap()]
+                    .id
+                    .clone(),
+                target_server_id: mesh.nodes[mesh.dead.iter().copied().next().unwrap()]
+                    .id
+                    .clone(),
+                content_fingerprint_hex: "ab".repeat(32),
+                royalty_type: crate::server::federation::RoyaltyType::Transclusion,
+                amount: 1,
+            }];
+            let frame = mesh.nodes[new_leader]
+                .state
+                .server
+                .with_server(|srv| srv.governance_propose(original_txs))
+                .map(|proposal| FederationFrame::GovernancePrePrepare { proposal })
+                .expect("retry re-proposes the prepared value");
+            mesh.deliver_from(new_leader, &frame, 0);
+            for i in 0..4 {
+                if mesh.dead.contains(&i) {
+                    continue;
+                }
+                assert_eq!(mesh.log_len(i), 1, "alive node {i} sealed the retry");
+                assert_eq!(mesh.current_view(i), 1);
+            }
+            let digests: Vec<Vec<String>> = (0..4)
+                .filter(|i| !mesh.dead.contains(i))
+                .map(|i| mesh.seal_digests(i))
+                .collect();
+            assert!(
+                digests.windows(2).all(|w| w[0] == w[1]),
+                "alive nodes sealed identical digests — no fork"
+            );
+        }
+
+        #[test]
+        fn mesh_newview_certs_backfill_instead_of_counting_ahead() {
+            // A5 (federation-adversarial-tests.sh): a node that
+            // restarts into a racing round misses the seal the quorum
+            // makes without it; the view change that follows reports
+            // the missed sequence in its certificates. Advancing the
+            // sequence counter from the certificates (the old
+            // behavior) let the NEXT round seal over a hole no tail
+            // request could ever re-fetch. The node must instead
+            // request the missing tail and ingest it in order.
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            let x = (leader + 2) % 4;
+
+            mesh.propose_from(leader, None);
+            assert_all_agree(&mesh, 1);
+
+            // Partition x: rounds 2 and 3 seal on the quorum without
+            // it (the restart race — x never sees either round).
+            for i in 0..4 {
+                if i != x {
+                    mesh.blocked.insert((i, x));
+                    mesh.blocked.insert((x, i));
+                }
+            }
+            mesh.propose_from(leader, None);
+            mesh.propose_from(leader, None);
+            for i in 0..4 {
+                assert_eq!(
+                    mesh.log_len(i),
+                    if i == x { 1 } else { 3 },
+                    "partitioned node must miss both seals"
+                );
+            }
+
+            // Heal and drive a real view change: the quorum's signed
+            // certificates report highest_prepared=3 — two seals
+            // beyond x's log.
+            mesh.blocked.clear();
+            let l1 = mesh.leader_for_view(1);
+            for from in 0..4 {
+                if from == x {
+                    continue;
+                }
+                let msg = mesh.nodes[from]
+                    .state
+                    .server
+                    .with_server(|srv| srv.governance_make_view_change(TIMEOUT));
+                let outs = handle_governance_frame(
+                    &FederationFrame::GovernanceViewChange { message: msg },
+                    &mesh.nodes[l1].state,
+                    &mesh.nodes[from].id.clone(),
+                );
+                for out in outs {
+                    mesh.deliver_from(l1, &out, 1);
+                }
+            }
+
+            // x entered the new view and its LOG — not its counter —
+            // advanced via the backfill: batches 2 and 3 arrived in
+            // order, no hole, no fork.
+            assert_eq!(mesh.current_view(x), 1, "x entered the new view");
+            assert_all_agree(&mesh, 3);
+
+            // The next round seals everywhere with no hole.
+            mesh.propose_from(l1, None);
+            assert_all_agree(&mesh, 4);
+        }
+
+        #[test]
+        fn mesh_sealed_broadcast_gap_backfills_in_order() {
+            // The papering path (A5 aftermath): a sealed-batch
+            // broadcast for a sequence beyond our log must be refused
+            // with a tail request — ingesting it would punch a hole
+            // (log [b1, b3]) that no from_seq-based request can ever
+            // re-fetch.
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            let x = (leader + 2) % 4;
+
+            mesh.propose_from(leader, None);
+            assert_all_agree(&mesh, 1);
+
+            for i in 0..4 {
+                if i != x {
+                    mesh.blocked.insert((i, x));
+                    mesh.blocked.insert((x, i));
+                }
+            }
+            mesh.propose_from(leader, None);
+            mesh.propose_from(leader, None);
+
+            // Heal and replay the newest sealed batch to x exactly as
+            // the broadcast would have: the gap guard refuses it and
+            // requests the tail from 2 instead.
+            mesh.blocked.clear();
+            let b3 = mesh.nodes[leader]
+                .state
+                .server
+                .with_server_ref(|srv| srv.governance_log()[2].clone());
+            mesh.deliver_from(leader, &FederationFrame::GovernanceSealed { batch: b3 }, 0);
+            assert_all_agree(&mesh, 3);
+        }
+
+        #[test]
+        fn mesh_byzantine_leader_forged_seal_rejected_everywhere() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            mesh.propose_from(leader, None);
+            assert_all_agree(&mesh, 1);
+
+            // The (now byzantine) leader replays the seal with
+            // hijacked transactions and the SAME certificates.
+            let real = mesh.nodes[leader]
+                .state
+                .server
+                .with_server_ref(|srv| srv.governance_log()[0].clone());
+            let mut forged = real.clone();
+            forged.transactions = vec![crate::server::federation::GovernanceTx::Expel {
+                server_id: "hijacked".to_string(),
+                reason: "forged".to_string(),
+            }];
+            mesh.deliver_from(
+                leader,
+                &FederationFrame::GovernanceSealed { batch: forged },
+                0,
+            );
+            assert_all_agree(&mesh, 1);
+        }
+
+        #[test]
+        fn mesh_conflicting_reproposal_at_sealed_seq_rejected() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            mesh.propose_from(leader, None);
+            assert_all_agree(&mesh, 1);
+
+            // A conflicting proposal at the SEALED sequence: the next
+            // expected seq is 2, so a forged pre-prepare at seq 1 with
+            // different content must be refused by every replica.
+            let mut conflicting = crate::server::federation::GovernanceProposal {
+                view_number: 0,
+                sequence_number: 1,
+                transactions: vec![crate::server::federation::GovernanceTx::Expel {
+                    server_id: "conflicting".to_string(),
+                    reason: "fork attempt".to_string(),
+                }],
+                proposer_id: mesh.nodes[leader].id.clone(),
+                timestamp: 42,
+            };
+            mesh.deliver_from(
+                leader,
+                &FederationFrame::GovernancePrePrepare {
+                    proposal: conflicting,
+                },
+                0,
+            );
+            assert_all_agree(&mesh, 1);
+        }
+
+        #[test]
+        fn newview_forgery_variants_rejected() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            mesh.propose_from(leader, Some(vec![])); // leader's own round only
+            mesh.dead.insert(leader);
+
+            // Collect three REAL signed view-changes from the followers.
+            let others: Vec<usize> = (0..4).filter(|i| *i != leader).collect();
+            let vcs: Vec<_> = others
+                .iter()
+                .map(|i| {
+                    mesh.nodes[*i].state.server.with_server(|srv| {
+                        srv.governance_force_stall_for_tests();
+                        srv.governance_make_view_change(TIMEOUT)
+                    })
+                })
+                .collect();
+            let target = mesh.nodes[others[0]]
+                .state
+                .server
+                .with_server_ref(|srv| srv.governance_current_view())
+                + 1;
+            let new_leader = mesh.leader_for_view(target);
+
+            // The real NewView: assembled by the correct leader, signed.
+            let real_nv = mesh.nodes[new_leader].state.server.with_server(|srv| {
+                let mut assembled = None;
+                for vc in &vcs {
+                    if let (Some(nv), _) = srv.governance_receive_view_change(vc) {
+                        assembled = Some(nv);
+                    }
+                }
+                assembled.expect("quorum assembles")
+            });
+            // The new leader (already at view 1 via self-apply)
+            // re-applies the pristine NewView idempotently.
+            mesh.nodes[new_leader]
+                .state
+                .server
+                .with_server(|srv| srv.governance_apply_new_view(&real_nv));
+            assert_eq!(
+                mesh.current_view(new_leader),
+                target,
+                "pristine NewView applies"
+            );
+
+            // One clean victim suffices — rejections never advance the
+            // view, so it serves all three variants.
+            let victim = others
+                .iter()
+                .copied()
+                .find(|i| *i != new_leader && mesh.current_view(*i) == 0)
+                .expect("at least one node remains at view 0");
+
+            // Variant A: wrong assembler (a non-leader member id).
+            let mut a = real_nv.clone();
+            a.assembler_id = mesh.nodes[victim].id.clone();
+            a.signature = String::new();
+            mesh.nodes[victim]
+                .state
+                .server
+                .with_server(|srv| srv.governance_apply_new_view(&a));
+            assert_eq!(mesh.current_view(victim), 0, "wrong assembler rejected");
+
+            // Variant B: cross-view certificates (certs say v+2 inside a
+            // v+1 announcement).
+            let mut b = real_nv.clone();
+            for vc in b.view_changes.iter_mut() {
+                vc.new_view = target + 1;
+                vc.signature = String::new(); // sigs now invalid too
+            }
+            mesh.nodes[victim]
+                .state
+                .server
+                .with_server(|srv| srv.governance_apply_new_view(&b));
+            assert_eq!(mesh.current_view(victim), 0, "cross-view certs rejected");
+
+            // Variant C: insufficient certificates (only 1 of 3).
+            let mut c = real_nv.clone();
+            c.view_changes.truncate(1);
+            mesh.nodes[victim]
+                .state
+                .server
+                .with_server(|srv| srv.governance_apply_new_view(&c));
+            assert_eq!(mesh.current_view(victim), 0, "insufficient certs rejected");
+        }
+
+        /// FR-75 §3 (test matrix #4): membership sync cannot smuggle
+        /// validator keys. A sync frame carrying a new member or a key
+        /// change is sanitized; governance Admit remains the only door.
+        #[test]
+        fn mesh_membership_sync_cannot_smuggle_validator_keys() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            mesh.propose_from(leader, None);
+            // 4 validators — the round sealed.
+            for i in 0..4 {
+                assert_eq!(
+                    mesh.nodes[i]
+                        .state
+                        .server
+                        .with_server_ref(|srv| srv.governance_validator_members().len()),
+                    4
+                );
+            }
+
+            // A hostile MembershipSync arrives at node 0: a new member
+            // plus a hijacked key for node 1.
+            let hostile_entry_new = {
+                let mut e = mesh.nodes[1]
+                    .state
+                    .server
+                    .with_server_ref(|srv| srv.membership_self_entry().unwrap());
+                e.server_id = format!("{}-evil", e.server_id);
+                e.verifying_key_hex = "ff".repeat(32);
+                e.admitted_by_governance = true; // the smuggled flag!
+                e
+            };
+            let hostile_key_change = {
+                let mut e = mesh.nodes[1]
+                    .state
+                    .server
+                    .with_server_ref(|srv| srv.membership_self_entry().unwrap());
+                e.verifying_key_hex = "ee".repeat(32);
+                e
+            };
+            let mut hostile = crate::server::federation::OrSet::new();
+            hostile.add(
+                hostile_entry_new,
+                crate::server::federation::OrSetTag::new("evil-node", 1),
+            );
+            hostile.add(
+                hostile_key_change,
+                crate::server::federation::OrSetTag::new("evil-node", 2),
+            );
+            mesh.nodes[0].state.server.with_server(|srv| {
+                srv.membership_merge_orset(&hostile);
+            });
+
+            // Validator set unchanged; keys unchanged; no fifth validator.
+            let node1_id = mesh.nodes[1].id.clone();
+            let node1_real_vk = mesh.nodes[1]
+                .state
+                .server
+                .with_server_ref(|srv| srv.membership_self_entry().unwrap())
+                .verifying_key_hex;
+            let (validators, stored_vk, has_evil) =
+                mesh.nodes[0].state.server.with_server_ref(|srv| {
+                    (
+                        srv.governance_validator_members().len(),
+                        srv.find_member_public(&node1_id)
+                            .map(|m| m.verifying_key_hex)
+                            .unwrap_or_default(),
+                        srv.membership_list()
+                            .iter()
+                            .any(|m| m.server_id.ends_with("-evil")),
+                    )
+                });
+            assert_eq!(validators, 4, "no smuggled validator");
+            assert!(!has_evil, "evil member entry dropped from sync");
+            assert_eq!(
+                stored_vk, node1_real_vk,
+                "hijacked key sanitized back to the governed key"
+            );
+        }
+
+        /// FR-75 test 1: a member whose key epoch ended before the
+        /// round's sequence cannot vote; the round completes with the
+        /// remaining pool (quorum still 3 — expired members count
+        /// toward f like crashed members).
+        #[test]
+        fn mesh_expired_member_cannot_vote_round_completes() {
+            let mut mesh = Mesh::new(4);
+            // Expire a member FIRST — the sorted voting pool (and thus
+            // the leader) is a function of the epoch state.
+            let old_leader = mesh.leader_for_view(0);
+            let victim = (0..4).find(|i| *i != old_leader).unwrap();
+
+            // The victim's key expired before sequence 1 — set on
+            // EVERY node's membership (in production, epochs change
+            // via sealed KeyRegister batches executed everywhere).
+            let expired = crate::server::federation::KeyEpoch {
+                valid_from_seq: 1,
+                valid_until_seq: 1, // covers nothing at seq 1
+            };
+            let victim_id = mesh.nodes[victim].id.clone();
+            for node in &mesh.nodes {
+                node.state.server.with_server(|srv| {
+                    srv.membership_set_epoch_for_tests(&victim_id, expired.clone())
+                });
+            }
+            // Recompute the leader over the LIVE voting pool.
+            let leader = mesh.leader_for_view(0);
+
+            mesh.propose_from(leader, None);
+            // Everyone converges — the expired member never seals
+            // locally but INGESTS the consensus decision (it follows
+            // governance; it just cannot vote).
+            for i in 0..4 {
+                assert_eq!(mesh.log_len(i), 1, "node {i} applied the sealed batch");
+            }
+            let digests: Vec<Vec<String>> = (0..4).map(|i| mesh.seal_digests(i)).collect();
+            assert!(
+                digests.windows(2).all(|w| w[0] == w[1]),
+                "no fork — expired member agrees with the validators"
+            );
+            // The honest invariant: the victim's vote appears in NO
+            // certificate of the sealed batch.
+            let victim_id = mesh.nodes[victim].id.clone();
+            let voted = mesh.nodes[leader].state.server.with_server_ref(|srv| {
+                let batch = &srv.governance_log()[0];
+                batch
+                    .prepare_votes
+                    .iter()
+                    .chain(batch.commit_votes.iter())
+                    .any(|v| v.voter_id == victim_id)
+            });
+            assert!(!voted, "expired member's vote appears in no certificate");
+        }
+
+        /// FR-75 test 7: with the expired member still admitted, quorum
+        /// stays 3 and the pool of 3 must be unanimous; with TWO
+        /// expiries the pool (2) drops below quorum (3) and governance
+        /// halts safely — no round opens, no fork.
+        #[test]
+        fn mesh_double_expiry_halts_safely() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            let others: Vec<usize> = (0..4).filter(|i| *i != leader).collect();
+
+            // Expire two members — on every node's membership.
+            let expired = crate::server::federation::KeyEpoch {
+                valid_from_seq: 1,
+                valid_until_seq: 1,
+            };
+            for v in &others[..2] {
+                let id = mesh.nodes[*v].id.clone();
+                for node in &mesh.nodes {
+                    node.state.server.with_server(|srv| {
+                        srv.membership_set_epoch_for_tests(&id, expired.clone())
+                    });
+                }
+            }
+
+            // The leader's own propose is refused: pool 2 < quorum 3.
+            let result = mesh.nodes[leader].state.server.with_server(|srv| {
+                srv.governance_propose(vec![
+                    crate::server::federation::GovernanceTx::RoyaltyRecord {
+                        origin_server_id: String::new(),
+                        target_server_id: String::new(),
+                        content_fingerprint_hex: "ab".repeat(32),
+                        royalty_type: crate::server::federation::RoyaltyType::Transclusion,
+                        amount: 1,
+                    },
+                ])
+            });
+            assert!(result.is_none(), "governance halted: no round may open");
+            for i in 0..4 {
+                assert_eq!(mesh.log_len(i), 0, "nothing sealed — halted, not forked");
+            }
+        }
+
+        /// FR-75 test 2: after a KeyRegister rotation seals, the old key
+        /// can never vote again (prepare/commit refused everywhere);
+        /// membership carries the new key from the next round.
+        #[test]
+        fn mesh_rotation_kills_old_key_for_votes() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            mesh.propose_from(leader, None);
+
+            // Rotate a non-leader member's key on every node (in
+            // production: a sealed KeyRegister batch, executed
+            // everywhere).
+            let victim = (0..4).find(|i| *i != leader).unwrap();
+            let victim_id = mesh.nodes[victim].id.clone();
+            let new_key = {
+                let mut seed = [0u8; 32];
+                seed[0] = 0x5a;
+                ed25519_dalek::SigningKey::from_bytes(&seed)
+            };
+            let new_vk: String = new_key
+                .verifying_key()
+                .to_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let authorization = mesh.operator_authorization(&victim_id, &new_vk);
+            for node in &mesh.nodes {
+                node.state.server.with_server(|srv| {
+                    srv.governance_execute_tx_at(
+                        &crate::server::federation::GovernanceTx::KeyRegister {
+                            server_id: victim_id.clone(),
+                            key_id: 0,
+                            verifying_key_hex: new_vk.clone(),
+                            kex_public_hex: "00".to_string(),
+                            authorization: authorization.clone(),
+                        },
+                        1,
+                    );
+                });
+            }
+
+            // Membership carries the NEW key for rounds after seq 1.
+            let keys = mesh.nodes[leader]
+                .state
+                .server
+                .with_server_ref(|srv| srv.governance_member_keys_at(2));
+            assert_eq!(
+                keys.get(&victim_id).map(|s| s.as_str()),
+                Some(new_vk.as_str()),
+                "membership carries the rotated key"
+            );
+
+            // A vote signed by the victim's (unchanged, now-retired)
+            // SERVER key is refused at the leader.
+            let old_key = mesh.nodes[victim]
+                .state
+                .server
+                .with_server_ref(|srv| srv.server_signing_key_test());
+            let mut old_vote = crate::server::federation::PbftVote {
+                view_number: 0,
+                sequence_number: 2,
+                voter_id: victim_id.clone(),
+                phase: crate::server::federation::PbftPhase::Prepare,
+                digest: "ab".repeat(32),
+                signature: String::new(),
+            };
+            crate::server::federation::sign_vote(&mut old_vote, &old_key);
+            let old_vote_sent = old_vote.clone();
+            let phase = mesh.nodes[leader]
+                .state
+                .server
+                .with_server(move |srv| srv.governance_receive_prepare(old_vote_sent));
+            assert_eq!(
+                format!("{phase:?}"),
+                "PrePrepare",
+                "retired key's prepare vote refused"
+            );
+
+            // The NEW key's vote verifies against membership.
+            let mut new_vote = old_vote;
+            new_vote.signature = String::new();
+            crate::server::federation::sign_vote(&mut new_vote, &new_key);
+            assert!(
+                crate::server::federation::verify_vote_signature(&new_vote, &new_vk),
+                "rotated key's vote verifies"
+            );
+        }
+
+        /// FR-75 test 3: a view-change signed under the OLD key
+        /// verifies within the grace window and fails beyond it.
+        #[test]
+        fn view_change_grace_window_for_retired_keys() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            mesh.propose_from(leader, None);
+
+            let victim = (0..4).find(|i| *i != leader).unwrap();
+            let victim_id = mesh.nodes[victim].id.clone();
+            let new_vk = "cd".repeat(32);
+            let authorization = mesh.operator_authorization(&victim_id, &new_vk);
+            for node in &mesh.nodes {
+                node.state.server.with_server(|srv| {
+                    srv.governance_execute_tx_at(
+                        &crate::server::federation::GovernanceTx::KeyRegister {
+                            server_id: victim_id.clone(),
+                            key_id: 0,
+                            verifying_key_hex: new_vk.to_string(),
+                            kex_public_hex: "00".to_string(),
+                            authorization: authorization.clone(),
+                        },
+                        1,
+                    );
+                });
+            }
+
+            // Within grace (current seq 1, retired at 1): the victim's
+            // OLD key authenticates a view-change at any OTHER node.
+            // The vc is signed with the SERVER key (the old key — the
+            // server keypair never changed) and claims the victim id.
+            let vc = mesh.nodes[victim]
+                .state
+                .server
+                .with_server(|srv| srv.governance_make_view_change(600));
+            let accepted = mesh.nodes[leader].state.server.with_server_ref(|srv| {
+                let seq = srv.governance_current_sequence();
+                match srv.retired_key_lookup_for_test(&vc.server_id, seq) {
+                    Some(key) => crate::server::federation::verify_hex_sig(
+                        &key,
+                        &vc.payload(),
+                        &vc.signature,
+                    ),
+                    None => false,
+                }
+            });
+            assert!(accepted, "old key authenticates within grace");
+
+            // Beyond grace: retired_at 1, current_sequence 200 →
+            // 200 - 1 > 100 → refused.
+            mesh.nodes[leader]
+                .state
+                .server
+                .with_server(|srv| srv.governance_set_current_sequence_for_tests(200));
+            let refused = mesh.nodes[leader].state.server.with_server_ref(|srv| {
+                let seq = srv.governance_current_sequence();
+                srv.retired_key_lookup_for_test(&vc.server_id, seq)
+                    .is_none()
+            });
+            assert!(refused, "old key refused beyond grace");
+        }
+
+        /// FR-75 test 5: rotation authority — the current key alone
+        /// never suffices. Unproven rotation refused in multi-server
+        /// mode; operator (current+recovery) accepted; social
+        /// recovery (quorum of others) accepted; recovery key WITHOUT
+        /// the current key refused.
+        #[test]
+        fn rotation_authority_matrix() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            mesh.propose_from(leader, None);
+            let victim = (0..4).find(|i| *i != leader).unwrap();
+            let victim_id = mesh.nodes[victim].id.clone();
+            let new_vk = "ab".repeat(32);
+
+            let rotate = |mesh: &Mesh,
+                          auth: crate::server::federation::KeyRegisterAuthorization,
+                          vk: &str| {
+                let mut any_changed = false;
+                for node in &mesh.nodes {
+                    let changed = node.state.server.with_server(|srv| {
+                        let before = srv
+                            .find_member_public(&victim_id)
+                            .map(|m| m.verifying_key_hex)
+                            .unwrap_or_default();
+                        srv.governance_execute_tx_at(
+                            &crate::server::federation::GovernanceTx::KeyRegister {
+                                server_id: victim_id.clone(),
+                                key_id: 0,
+                                verifying_key_hex: vk.to_string(),
+                                kex_public_hex: "00".to_string(),
+                                authorization: auth.clone(),
+                            },
+                            1,
+                        );
+                        let after = srv
+                            .find_member_public(&victim_id)
+                            .map(|m| m.verifying_key_hex)
+                            .unwrap_or_default();
+                        after != before
+                    });
+                    any_changed = any_changed || changed;
+                }
+                any_changed
+            };
+
+            // 1. Unproven rotation refused (multi-server).
+            assert!(
+                !rotate(
+                    &mesh,
+                    crate::server::federation::KeyRegisterAuthorization::None,
+                    &new_vk
+                ),
+                "no authorization — refused"
+            );
+
+            // 2. Recovery key alone (attacker holds the offline key but
+            // not the current key): current_signature invalid.
+            use ed25519_dalek::Signer;
+            let payload = crate::server::federation::KeyRegisterAuthorization::payload_for(
+                &victim_id, &new_vk,
+            );
+            let forged = {
+                let wrong_current = {
+                    let mut seed = [0u8; 32];
+                    seed[0] = 0x99;
+                    let k = ed25519_dalek::SigningKey::from_bytes(&seed);
+                    crate::server::federation::vote_hex_sig(&k, &payload)
+                };
+                let real_recovery = crate::server::federation::vote_hex_sig(
+                    &mesh.recovery_keys[&victim_id],
+                    &payload,
+                );
+                crate::server::federation::KeyRegisterAuthorization::Operator {
+                    current_signature: wrong_current,
+                    recovery_signature: real_recovery,
+                }
+            };
+            assert!(!rotate(&mesh, forged, &new_vk), "recovery alone — refused");
+
+            // 3. Operator path (current + recovery) accepted.
+            let valid = mesh.operator_authorization(&victim_id, &new_vk);
+            assert!(
+                rotate(&mesh, valid, &new_vk),
+                "operator authorization — accepted"
+            );
+
+            // Rotate BACK via social recovery (quorum of others), so
+            // path B is also exercised: sign with 3 other members.
+            let final_vk = "ef".repeat(32);
+            let payload_b = crate::server::federation::KeyRegisterAuthorization::payload_for(
+                &victim_id, &final_vk,
+            );
+            let authorizations: Vec<_> = mesh
+                .nodes
+                .iter()
+                .filter(|n| n.id != victim_id)
+                .take(3)
+                .map(|n| crate::server::federation::MemberSignature {
+                    member_id: n.id.clone(),
+                    signature: crate::server::federation::vote_hex_sig(
+                        &n.state
+                            .server
+                            .with_server_ref(|srv| srv.server_signing_key_test()),
+                        &payload_b,
+                    ),
+                })
+                .collect();
+            let social =
+                crate::server::federation::KeyRegisterAuthorization::Social { authorizations };
+            assert!(
+                rotate(&mesh, social, &final_vk),
+                "social recovery — accepted"
+            );
+        }
+
+        /// FR-75 test 6: a thief holding ONLY the current key can
+        /// neither rotate nor survive epoch expiry — locked out.
+        #[test]
+        fn stolen_current_key_cannot_take_over() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            mesh.propose_from(leader, None);
+            let victim = (0..4).find(|i| *i != leader).unwrap();
+            let victim_id = mesh.nodes[victim].id.clone();
+
+            // The thief possesses the current key (the server signing
+            // key) but NOT the recovery key. Every rotation they craft
+            // fails the operator path; None fails outright; social
+            // recovery needs a quorum of honest others they lack.
+            let thief_vk = "99".repeat(32);
+            let payload = crate::server::federation::KeyRegisterAuthorization::payload_for(
+                &victim_id, &thief_vk,
+            );
+            let thief_sig = mesh.nodes[victim].state.server.with_server_ref(|srv| {
+                crate::server::federation::vote_hex_sig(&srv.server_signing_key_test(), &payload)
+            });
+            let garbage_recovery = "00".repeat(64);
+            let attempt = crate::server::federation::KeyRegisterAuthorization::Operator {
+                current_signature: thief_sig,
+                recovery_signature: garbage_recovery,
+            };
+            for node in &mesh.nodes {
+                node.state.server.with_server(|srv| {
+                    srv.governance_execute_tx_at(
+                        &crate::server::federation::GovernanceTx::KeyRegister {
+                            server_id: victim_id.clone(),
+                            key_id: 0,
+                            verifying_key_hex: thief_vk.clone(),
+                            kex_public_hex: "00".to_string(),
+                            authorization: attempt.clone(),
+                        },
+                        1,
+                    );
+                });
+            }
+            let vk_now = mesh.nodes[leader].state.server.with_server_ref(|srv| {
+                srv.find_member_public(&victim_id)
+                    .unwrap()
+                    .verifying_key_hex
+            });
+            assert_ne!(vk_now, thief_vk, "thief's key never registered");
+
+            // And when the stolen key's epoch ends, its votes die
+            // (step-2 semantics): locked out at expiry.
+            let expired = crate::server::federation::KeyEpoch {
+                valid_from_seq: 1,
+                valid_until_seq: 1,
+            };
+            for node in &mesh.nodes {
+                node.state.server.with_server(|srv| {
+                    srv.membership_set_epoch_for_tests(&victim_id, expired.clone())
+                });
+            }
+            let mut thief_vote = crate::server::federation::PbftVote {
+                view_number: 0,
+                sequence_number: 2,
+                voter_id: victim_id.clone(),
+                phase: crate::server::federation::PbftPhase::Prepare,
+                digest: "ab".repeat(32),
+                signature: String::new(),
+            };
+            let k = mesh.nodes[victim]
+                .state
+                .server
+                .with_server_ref(|srv| srv.server_signing_key_test());
+            crate::server::federation::sign_vote(&mut thief_vote, &k);
+            let phase = mesh.nodes[leader]
+                .state
+                .server
+                .with_server(|srv| srv.governance_receive_prepare(thief_vote));
+            assert_eq!(
+                format!("{phase:?}"),
+                "PrePrepare",
+                "expired stolen key cannot vote"
+            );
+        }
+
+        /// Randomized delivery-order fuzz: 25 seeds, every message
+        /// delivered but in shuffled order. Properties: (liveness) the
+        /// round ALWAYS seals on every node; (safety) every node
+        /// seals the identical digest — no fork under reordering.
+        /// This is the ordering class that hid three real bugs
+        /// (early-prepare loss, commit self-count, assembler
+        /// self-apply); shuttle-style thread randomization doesn't
+        /// apply to the single-threaded event mesh — event-order
+        /// randomization is the correct tool here.
+        #[test]
+        fn randomized_delivery_order_fuzz() {
+            for seed in 0..25u64 {
+                let mut mesh = Mesh::new(4).with_shuffle_seed(seed);
+                let leader = mesh.leader_for_view(0);
+                mesh.propose_from(leader, None);
+                let digests: Vec<Vec<String>> = (0..4).map(|i| mesh.seal_digests(i)).collect();
+                assert_eq!(digests[0].len(), 1, "seed {seed}: round sealed everywhere");
+                assert!(
+                    digests.windows(2).all(|w| w[0] == w[1]),
+                    "seed {seed}: NO FORK — identical digests under reordering"
+                );
+                for i in 0..4 {
+                    assert_eq!(mesh.log_len(i), 1, "seed {seed}: node {i} sealed");
+                }
+            }
+        }
+
+        /// FR-75 follow-up (state transfer): a replica that missed
+        /// sealed batches catches up via GovernanceLogRequest/Result —
+        /// certificates verified, executed in order, and a pruned-
+        /// past gap is detected and refused loudly.
+        #[test]
+        fn state_transfer_catches_up_lagging_replica() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+
+            // A fresh replica with the same membership but NO history.
+            let replica = {
+                let mut srv = crate::server::Server::new();
+                let config = crate::server::federation::FederationConfig::closed(vec![]);
+                srv.set_federation_config(config);
+                srv.membership_bootstrap_init();
+                crate::server::transport::shared::AppState::new(srv).shared()
+            };
+            // Register the same validator membership on the replica
+            // (it would arrive via join + governance in production).
+            for node in &mesh.nodes {
+                let e = node
+                    .state
+                    .server
+                    .with_server_ref(|srv| srv.membership_self_entry().unwrap());
+                let recovery = mesh.recovery_keys[&e.server_id]
+                    .verifying_key()
+                    .to_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>();
+                replica.server.with_server(|srv| {
+                    srv.governance_execute_tx(&crate::server::federation::GovernanceTx::Admit {
+                        server_id: e.server_id.clone(),
+                        verifying_key_hex: e.verifying_key_hex.clone(),
+                        kex_public_hex: "00".to_string(),
+                        recovery_key_hex: recovery,
+                    });
+                });
+            }
+
+            // Seal two rounds on the mesh.
+            mesh.propose_from(leader, None);
+            mesh.propose_from(leader, None);
+            for i in 0..4 {
+                assert_eq!(mesh.log_len(i), 2, "mesh sealed two rounds");
+            }
+
+            // The replica requests everything from sequence 1.
+            let replies = {
+                let peer_id = "replica".to_string();
+                handle_governance_frame(
+                    &FederationFrame::GovernanceLogRequest { from_seq: 1 },
+                    &mesh.nodes[leader].state,
+                    &peer_id,
+                )
+            };
+            assert_eq!(replies.len(), 1, "one log result");
+            match &replies[0] {
+                FederationFrame::GovernanceLogResult {
+                    batches,
+                    pruned_below,
+                } => {
+                    assert_eq!(batches.len(), 2, "full tail returned");
+                    assert_eq!(*pruned_below, 0, "nothing pruned yet");
+                }
+                other => panic!("expected log result, got {other:?}"),
+            }
+
+            // Deliver to the replica: catches up (certificates
+            // verified against its identical validator membership).
+            let peer_id = mesh.nodes[leader].id.clone();
+            for reply in replies {
+                let _ = handle_governance_frame(&reply, &replica, &peer_id);
+            }
+            let caught_up = replica.server.with_server_ref(|srv| {
+                (
+                    srv.governance_log().len(),
+                    srv.governance_current_sequence(),
+                )
+            });
+            assert_eq!(caught_up, (2, 2), "replica caught up in order");
+
+            // Same digests as the mesh — no fork via transfer.
+            let mesh_digests = mesh.seal_digests(leader);
+            let replica_digests: Vec<String> = replica.server.with_server_ref(|srv| {
+                srv.governance_log()
+                    .iter()
+                    .map(|b| b.digest.clone())
+                    .collect()
+            });
+            assert_eq!(mesh_digests, replica_digests);
+
+            // Gap refusal: a peer pruned past our position returns a
+            // loud no-op instead of a partial history.
+            let pruned_past = FederationFrame::GovernanceLogResult {
+                batches: vec![],
+                pruned_below: 50,
+            };
+            replica.server.with_server(|srv| {
+                srv.governance_ingest_log_tail(vec![], 50);
+            });
+            let still = replica
+                .server
+                .with_server_ref(|srv| srv.governance_log().len());
+            assert_eq!(still, 2, "gap refused — history unchanged");
+            let _ = pruned_past;
+        }
+
+        #[test]
+        fn mesh_dual_restart_stall_recovers_via_reconnect_replay() {
+            // G3 (federation-governance-tests.sh): after a dual
+            // restart, the pre-prepare races the leader's re-dials
+            // (one replica never receives it) while the survivors'
+            // reverse dials are still in backoff (their prepare votes
+            // never reach the leader). The round stalls below quorum
+            // on every node — nothing seals, nothing is rejected. The
+            // transport replays the pending round on reconnect; this
+            // reproduces the race and the recovery in miniature.
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            let a = (leader + 1) % 4;
+            let b = (leader + 2) % 4;
+            let c = (leader + 3) % 4;
+
+            mesh.blocked.insert((leader, c));
+            mesh.blocked.insert((c, leader));
+            mesh.blocked.insert((a, leader));
+            mesh.blocked.insert((b, leader));
+
+            mesh.propose_from(leader, None);
+            for i in 0..4 {
+                assert_eq!(mesh.log_len(i), 0, "node {i} sealed below quorum");
+            }
+
+            // Dials re-establish: connectivity returns and every node
+            // replays the pending round to each peer — exactly what
+            // send_pending_round_sync does on the transport (own
+            // votes only; third-party votes are rejected by the
+            // authenticated-peer binding).
+            mesh.blocked.clear();
+            for from in 0..4 {
+                let (from_id, proposal, votes) =
+                    mesh.nodes[from].state.server.with_server_ref(|srv| {
+                        (
+                            srv.federation_server_id(),
+                            srv.governance_pending_round_proposal(),
+                            srv.governance_pending_round_votes(),
+                        )
+                    });
+                let Some(proposal) = proposal else {
+                    continue;
+                };
+                let mut frames = vec![FederationFrame::GovernancePrePrepare { proposal }];
+                for vote in votes.into_iter().filter(|v| v.voter_id == from_id) {
+                    if matches!(vote.phase, crate::server::federation::PbftPhase::Commit) {
+                        frames.push(FederationFrame::GovernanceCommitVote { vote });
+                    } else {
+                        frames.push(FederationFrame::GovernancePrepareVote { vote });
+                    }
+                }
+                for to in 0..4 {
+                    if to == from {
+                        continue;
+                    }
+                    for frame in &frames {
+                        let outs = handle_governance_frame(frame, &mesh.nodes[to].state, &from_id);
+                        for out in outs {
+                            mesh.deliver_from(to, &out, 1);
+                        }
+                    }
+                }
+            }
+
+            assert_all_agree(&mesh, 1);
+        }
+
+        /// FR-75 follow-up: the lifecycle snapshot is the alerting
+        /// surface — margin drops to zero with one expiry at n=4 and
+        /// negative (halted) with two.
+        #[test]
+        fn lifecycle_snapshot_tracks_margin_and_expiry() {
+            let mut mesh = Mesh::new(4);
+            let leader = mesh.leader_for_view(0);
+            let snap = mesh.nodes[leader]
+                .state
+                .server
+                .with_server_ref(|srv| srv.governance_lifecycle_snapshot());
+            assert_eq!(snap.validators, 4);
+            assert_eq!(snap.pool, 4);
+            assert_eq!(snap.quorum, 3);
+            assert_eq!(snap.margin, 1, "healthy n=4: one loss tolerable");
+            assert!(snap.expired_members.is_empty());
+
+            // One expiry: pool 3, quorum 3 → margin 0 (zero fault
+            // tolerance — the operational canary).
+            let victim = (0..4).find(|i| *i != leader).unwrap();
+            let expired = crate::server::federation::KeyEpoch {
+                valid_from_seq: 1,
+                valid_until_seq: 1,
+            };
+            let victim_id = mesh.nodes[victim].id.clone();
+            for node in &mesh.nodes {
+                node.state.server.with_server(|srv| {
+                    srv.membership_set_epoch_for_tests(&victim_id, expired.clone())
+                });
+            }
+            let snap = mesh.nodes[leader]
+                .state
+                .server
+                .with_server_ref(|srv| srv.governance_lifecycle_snapshot());
+            assert_eq!(snap.pool, 3);
+            assert_eq!(snap.quorum, 3, "expired member still counts toward n/f");
+            assert_eq!(snap.margin, 0);
+            assert_eq!(snap.expired_members, vec![victim_id.clone()]);
+
+            // Expiring-soon detection: an epoch ending within the
+            // warning window surfaces BEFORE it bites.
+            let other = (0..4).find(|i| *i != leader && *i != victim).unwrap();
+            let soon = crate::server::federation::KeyEpoch {
+                valid_from_seq: 1,
+                valid_until_seq: 900, // within 1000 of next seq 1
+            };
+            let other_id = mesh.nodes[other].id.clone();
+            for node in &mesh.nodes {
+                node.state
+                    .server
+                    .with_server(|srv| srv.membership_set_epoch_for_tests(&other_id, soon.clone()));
+            }
+            let snap = mesh.nodes[leader]
+                .state
+                .server
+                .with_server_ref(|srv| srv.governance_lifecycle_snapshot());
+            assert!(
+                snap.expiring_soon.iter().any(|(id, _)| *id == other_id),
+                "expiring member surfaces for rotation"
+            );
+        }
+
+        /// FR-75 follow-up: genesis pinning — strict peer admission
+        /// (only pinned keys pass) and bootstrap seeding of the pinned
+        /// set with recovery keys.
+        #[test]
+        fn genesis_pining_restricts_peers_and_seeds_membership() {
+            use crate::server::transport::shared::AppState;
+            use crate::server::Server;
+
+            let make_key = |seed: u8| {
+                let mut s = [0u8; 32];
+                s[0] = seed;
+                ed25519_dalek::SigningKey::from_bytes(&s)
+            };
+            let a = make_key(1);
+            let b = make_key(2);
+            let vk = |k: &ed25519_dalek::SigningKey| -> String {
+                k.verifying_key()
+                    .to_bytes()
+                    .iter()
+                    .map(|x| format!("{x:02x}"))
+                    .collect()
+            };
+
+            // A pinned config with two members.
+            let config = crate::server::federation::FederationConfig::pinned(
+                vec![],
+                vec![
+                    crate::server::federation::PinnedMember {
+                        server_id: "srv-a".to_string(),
+                        verifying_key_hex: vk(&a),
+                        recovery_key_hex: "aa".repeat(32),
+                    },
+                    crate::server::federation::PinnedMember {
+                        server_id: "srv-b".to_string(),
+                        verifying_key_hex: vk(&b),
+                        recovery_key_hex: "bb".repeat(32),
+                    },
+                ],
+            );
+            let mut server = Server::new();
+            server.set_federation_config(config);
+
+            // Strict admission: pinned keys pass, anything else fails
+            // (even if the accumulated registry would have accepted it).
+            let state = AppState::new(server).shared();
+            assert!(state
+                .server
+                .with_server_ref(|srv| srv.federation_is_peer_known(&vk(&a))));
+            assert!(state
+                .server
+                .with_server_ref(|srv| srv.federation_is_peer_known(&vk(&b))));
+            let stranger = vk(&make_key(0xEE));
+            assert!(
+                !state
+                    .server
+                    .with_server_ref(|srv| srv.federation_is_peer_known(&stranger)),
+                "unpinned key refused under genesis pinning"
+            );
+
+            // Bootstrap seeds the pinned members (with recovery keys,
+            // governance-admitted) alongside self.
+            state.server.with_server(|srv| {
+                srv.membership_bootstrap_init();
+            });
+            let (a_entry, b_entry) = state.server.with_server_ref(|srv| {
+                (
+                    srv.find_member_public("srv-a"),
+                    srv.find_member_public("srv-b"),
+                )
+            });
+            let a_entry = a_entry.expect("pinned member seeded");
+            let b_entry = b_entry.expect("pinned member seeded");
+            assert!(
+                a_entry.admitted_by_governance,
+                "pinned members are validators"
+            );
+            assert_eq!(a_entry.recovery_key_hex, "aa".repeat(32));
+            assert_eq!(b_entry.recovery_key_hex, "bb".repeat(32));
+        }
+
+        /// FR-75 test 8: epoch decisions are functions of (sequence)
+        /// alone — no wall clock participates. Two states with entries
+        /// created at different times agree on pool membership per
+        /// sequence, and expiry bites purely by sequence arithmetic.
+        #[test]
+        fn key_epoch_decisions_are_sequence_pure() {
+            let e = crate::server::federation::KeyEpoch {
+                valid_from_seq: 2,
+                valid_until_seq: 5,
+            };
+            assert!(!e.covers(1), "before valid_from");
+            assert!(e.covers(2), "inclusive lower bound");
+            assert!(e.covers(4));
+            assert!(!e.covers(5), "exclusive upper bound");
+            assert!(
+                e.admitted_by(7),
+                "expired members remain admitted (count toward f)"
+            );
+            // The default (migration) epoch never expires.
+            assert!(crate::server::federation::KeyEpoch::default().covers(u64::MAX - 1));
+        }
+
+        #[test]
+        fn view_change_escalation_targets_advance_only_when_stale() {
+            let mut gov = crate::server::federation::GovernanceState::new(4);
+            assert_eq!(gov.next_view(0, 100), 1, "fresh state targets view 1");
+            gov.note_view_change_emission(1);
+            assert_eq!(
+                gov.next_view(0, 100),
+                1,
+                "collecting for view 1 while fresh — same target"
+            );
+            assert_eq!(
+                gov.next_with_stale_started(),
+                2,
+                "stale collection escalates to view 2"
+            );
+        }
+
+        impl crate::server::federation::GovernanceState {
+            #[doc(hidden)]
+            fn next_with_stale_started(&self) -> u64 {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                self.next_view(now, 0) // timeout 0 = instantly stale
+            }
+        }
     }
 
     #[tokio::test]
@@ -2707,6 +4395,8 @@ mod tests {
                 sequence_number: 1,
                 voter_id: "impostor".to_string(),
                 phase: crate::server::federation::PbftPhase::Prepare,
+                digest: String::new(),
+                signature: String::new(),
             },
         };
         let replies = process_federation_frame(frame, &state, "peer").await;

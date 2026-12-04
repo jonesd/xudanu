@@ -2,6 +2,7 @@ use super::protocol::*;
 use super::shared::SharedState;
 use crate::edition::{BeId, Edition};
 use crate::server::Server;
+use crate::server::ServerError;
 use std::collections::HashMap;
 
 const LLM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -13,6 +14,307 @@ fn llm_semaphore() -> &'static tokio::sync::Semaphore {
     LLM_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(LLM_MAX_CONCURRENCY))
 }
 
+/// Build the wire payload for a link (FR-40): named ends beyond the
+/// two-ended fast path, derived type ends (Green's three-set,
+/// materialized on read), and home-document state.
+///
+/// Abstract rung (semantic zoom): the "medium" size between title
+/// and full text — first ~140 chars, whitespace-collapsed, single
+/// pass with early exit. Called with text the listing already
+/// materialized for char_count, so the preview rides along free.
+fn preview_from_text(text: &str) -> String {
+    const PREVIEW_CHARS: usize = 140;
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut in_ws = false;
+    for ch in text.chars() {
+        if count >= PREVIEW_CHARS {
+            break;
+        }
+        if ch.is_whitespace() {
+            in_ws = !out.is_empty();
+            continue;
+        }
+        if in_ws {
+            out.push(' ');
+            count += 1;
+            in_ws = false;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+/// `requesting_work`: the work the listing was requested FOR — the
+/// perspective the derived `jump_target` is computed from. None when
+/// no single perspective applies (link_get without a viewing work).
+fn build_link_payload(
+    srv: &Server,
+    link_id: BeId,
+    origin: BeId,
+    destination: Option<BeId>,
+    link: &crate::edition::links::HyperLink,
+    requesting_work: Option<BeId>,
+) -> LinkPayload {
+    let o_ref = link.end_at("LeftEnd").map(HyperRefPayload::from_hyper_ref);
+    let d_ref = link.end_at("RightEnd").map(HyperRefPayload::from_hyper_ref);
+    // Reputation surfacing: named endorsers ride on the link row.
+    let endorsements: Vec<super::protocol::LinkEndorserPayload> = srv
+        .link_endorsements(link_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(
+            |(club_id, kind, timestamp)| super::protocol::LinkEndorserPayload {
+                club_id,
+                name: srv.club_display_name_by_id(club_id),
+                kind,
+                timestamp,
+            },
+        )
+        .collect();
+    // Derived jump target: the FAR main end from the requesting
+    // work's perspective, with that end's own work + span as one
+    // unit. Gathered end-sets share the link's far end, so every
+    // member marker gets the same, consistent target.
+    let jump_target = requesting_work.and_then(|w| {
+        let far = if origin == w {
+            d_ref.as_ref()
+        } else if destination == Some(w) {
+            o_ref.as_ref()
+        } else {
+            None
+        };
+        let r = far?;
+        let work_id = r.work_context?;
+        let start = r.start_position?;
+        let end = r.end_position?;
+        (end > start).then(|| JumpTargetPayload {
+            work_id,
+            start,
+            end,
+        })
+    });
+    let (origin_archived, origin_title, origin_owner) = srv.link_endpoint_meta(origin);
+    let is_open = destination.is_none() || d_ref.is_none();
+    let (destination_archived, destination_title, destination_owner) = destination
+        .map(|d| srv.link_endpoint_meta(d))
+        .unwrap_or((false, None, None));
+    let named_ends: Vec<(String, HyperRefPayload)> = link
+        .end_names()
+        .into_iter()
+        .filter(|n| *n != "LeftEnd" && *n != "RightEnd")
+        .filter_map(|n| {
+            link.end_at(n)
+                .map(|hr| (n.to_string(), HyperRefPayload::from_hyper_ref(hr)))
+        })
+        .collect();
+    let end_sets: Vec<(String, Vec<HyperRefPayload>)> = link
+        .end_names()
+        .into_iter()
+        .filter(|n| link.attachment_count(n) > 1)
+        .map(|n| {
+            (
+                n.to_string(),
+                link.attachments_at(n)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(HyperRefPayload::from_hyper_ref)
+                    .collect(),
+            )
+        })
+        .collect();
+    let type_ends: Vec<(u64, BeId)> = link
+        .link_types()
+        .iter()
+        .filter_map(|&tid| srv.link_type_definition(tid).map(|dw| (tid, dw)))
+        .collect();
+    let home_document = srv.link_home_document(link_id);
+    let home_archived = home_document
+        .map(|h| srv.link_endpoint_meta(h).0)
+        .unwrap_or(false);
+    let notify = srv.link_cross_server_notify(link_id);
+    let author_club = srv.link_author_club(link_id);
+    let author_name = author_club.and_then(|cid| srv.club_display_name_by_id(cid));
+    let endorsement_count = endorsements.len() as u32;
+    // Contested = had endorsements and lost them. Legacy links (created
+    // before the endorsement system) have always had zero — not contested.
+    let link_contested = false; // no un-endorsement tracking yet
+    LinkPayload {
+        link_id,
+        origin,
+        destination,
+        is_open,
+        endorsements,
+        origin_ref: o_ref,
+        destination_ref: d_ref,
+        origin_archived,
+        origin_title,
+        origin_owner,
+        destination_archived,
+        destination_title,
+        destination_owner,
+        author_club,
+        author_name,
+        endorsement_count,
+        link_contested,
+        named_ends,
+        end_sets,
+        link_types: link.link_types().to_vec(),
+        type_ends,
+        home_document,
+        home_archived,
+        responds_to: srv.link_responds_to(link_id),
+        cross_server_notify_accepted: notify.as_ref().map(|n| n.accepted),
+        cross_server_notify_error: notify.and_then(|n| n.error),
+        jump_target,
+    }
+}
+
+/// Frozen-policy (museum mode) mutation surfaces: everything a
+/// vandal (or an overenthusiastic agent) could use to alter the
+/// public corpus. Link ops matter as much as text ops — the
+/// connection-is-free principle is exactly what a link storm abuses.
+fn is_frozen_mutation(req: &WireRequest) -> bool {
+    matches!(
+        req,
+        WireRequest::WorkCreate { .. }
+            | WireRequest::WorkRevise { .. }
+            | WireRequest::WorkReviseDelta { .. }
+            | WireRequest::WorkDuplicate { .. }
+            | WireRequest::WorkPublish { .. }
+            | WireRequest::WorkSetTitle { .. }
+            | WireRequest::WorkSetEditClub { .. }
+            | WireRequest::ElementInsert { .. }
+            | WireRequest::ElementRemoveTransclusion { .. }
+            | WireRequest::LinkCreate { .. }
+            | WireRequest::LinkDelete { .. }
+            | WireRequest::LinkSetTypes { .. }
+            | WireRequest::LinkSetRespondsTo { .. }
+            | WireRequest::LinkAddEnd { .. }
+            | WireRequest::LinkEndAddAttachment { .. }
+            | WireRequest::LinkEndRemoveAttachment { .. }
+            | WireRequest::AnnotationCreate { .. }
+            | WireRequest::AnnotationDelete { .. }
+            | WireRequest::ClubCreatePersonal { .. }
+            | WireRequest::TranslationSubmit { .. }
+            | WireRequest::TranslationEndorse { .. }
+            | WireRequest::TranslationUnendorse { .. }
+            | WireRequest::SkillClaimSubmit { .. }
+            | WireRequest::SkillEndorse { .. }
+            | WireRequest::SkillUnendorse { .. }
+            | WireRequest::SkillClaimRetract { .. }
+    )
+}
+
+/// FR-83 lazy restore: read ops whose handlers touch editions. The
+/// dispatch pre-pass thaws these targets under the write lock before
+/// the read runs under the read lock. Anything missed here trips the
+/// debug-assert in Work::edition (lazy test suite enforces).
+fn pre_thaw_targets(request: &WireRequest) -> Vec<crate::edition::backend::BeId> {
+    use crate::edition::backend::BeId;
+    match request {
+        WireRequest::WorkGetEdition { work_id } => vec![*work_id],
+        WireRequest::FindSharedRegions { work_a, work_b, .. } => vec![*work_a, *work_b],
+        WireRequest::SharedCrumRegions { work_ids } => work_ids.clone(),
+        WireRequest::RenderTransclusions { work_id } => vec![*work_id],
+        WireRequest::AttributionQuery { work_id, .. } => vec![*work_id],
+        WireRequest::AttributionQueryResolved { work_id } => vec![*work_id],
+        // The editor's work-switch reads ride the CRDT channel — an
+        // ungated cold work answered with the sentinel-empty edition
+        // rendered as a blank document (0x669, October 2026). The
+        // gated attribution refresh thawed it moments later, but the
+        // client had already rendered empty and never re-requested.
+        WireRequest::CrdtSyncOpen { work_id }
+        | WireRequest::CrdtSyncDiff { work_id, .. }
+        | WireRequest::CrdtSyncFullState { work_id }
+        | WireRequest::CrdtSyncText { work_id } => vec![*work_id],
+        WireRequest::WorkTextRange { work_id, .. } => vec![*work_id],
+        WireRequest::WorkOutline { work_id } => vec![*work_id],
+        _ => Vec::<BeId>::new(),
+    }
+}
+
+/// Execute a staged cross-server backlink notify OUTSIDE the server
+/// lock (FR-40 sender feedback): sign the body with this server's
+/// Ed25519 key, POST to the receiver, and record the definitive
+/// outcome on the link (queryable via link_get). Timeout is
+/// deliberately short — a network blackhole must not stall the
+/// creating session beyond ~5s.
+fn execute_cross_server_notify(
+    state: &crate::server::transport::shared::SharedState,
+    pending: crate::server::server::PendingCrossServerNotify,
+) {
+    let notify_url = format!(
+        "{}/api/backlink-notify",
+        if pending.target_addr.starts_with("http") {
+            pending.target_addr.clone()
+        } else {
+            format!("http://{}", pending.target_addr)
+        }
+        .trim_end_matches('/')
+    );
+    let (body_str, (vk_hex, sig_hex)) =
+        state.server.with_server_ref(|srv| {
+            let body = serde_json::json!({
+                "target_work_id": pending.target_work_hex,
+                "origin_server_address": srv.public_address().unwrap_or("").to_string(),
+                "origin_server_name": srv.server_name().to_string(),
+                "origin_work_id": format!("{:04x}", pending.origin),
+                "origin_work_title": srv.works.get(&pending.origin).map(|w| w.cached_title().to_string()).unwrap_or_default(),
+                "excerpt": pending.excerpt,
+                "link_type": "cross-server",
+            });
+            let body_str = body.to_string();
+            let sig = srv.sign_backlink_body(&body_str);
+            (body_str, sig)
+        });
+    tracing::info!(
+        "Sending cross-server backlink notification to {}",
+        notify_url
+    );
+    match crate::server::server::http_post_json_status_headers(
+        &notify_url,
+        &body_str,
+        5,
+        &[
+            ("X-Xudanu-Origin-Key".to_string(), vk_hex),
+            ("X-Xudanu-Signature".to_string(), sig_hex),
+        ],
+    ) {
+        Ok((status, _)) if (200..300).contains(&status) => {
+            state
+                .server
+                .with_server(|srv| srv.set_link_cross_server_notify(pending.link_id, true, None));
+        }
+        Ok((status, resp_body)) => {
+            let reason = if resp_body.trim().is_empty() {
+                format!("receiving server returned HTTP {}", status)
+            } else {
+                format!(
+                    "receiving server rejected (HTTP {}): {}",
+                    status,
+                    resp_body.trim().chars().take(200).collect::<String>()
+                )
+            };
+            tracing::warn!("Cross-server backlink notification rejected: {}", reason);
+            state.server.with_server(|srv| {
+                srv.set_link_cross_server_notify(pending.link_id, false, Some(reason))
+            });
+        }
+        Err(e) => {
+            tracing::warn!("Cross-server backlink notification failed: {}", e);
+            state.server.with_server(|srv| {
+                srv.set_link_cross_server_notify(
+                    pending.link_id,
+                    false,
+                    Some(format!("could not reach receiving server: {}", e)),
+                )
+            });
+        }
+    }
+}
+
 pub fn dispatch(
     state: &SharedState,
     session_id: crate::server::SessionId,
@@ -22,9 +324,86 @@ pub fn dispatch(
     let op_name = op_name.split_whitespace().next().unwrap_or("?");
     let span = tracing::info_span!("dispatch", op = op_name, session = session_id.as_u64());
     let _enter = span.enter();
+    // FR-43: per-op wall time into the metrics sink. Covers the whole
+    // dispatch incl. lock acquisition — lock-wait is part of the cost
+    // users feel.
+    let __metrics_start = std::time::Instant::now();
+    let __metrics_op = op_name.to_string();
 
+    struct MetricsGuard<'a> {
+        state: &'a SharedState,
+        op: String,
+        start: std::time::Instant,
+    }
+    impl Drop for MetricsGuard<'_> {
+        fn drop(&mut self) {
+            self.state.metrics.record(&self.op, self.start.elapsed());
+        }
+    }
+    let _metrics_guard = MetricsGuard {
+        state,
+        op: __metrics_op,
+        start: __metrics_start,
+    };
     if matches!(request, WireRequest::WorkDiffNarration { .. }) {
         return dispatch_narration(state, session_id, request);
+    }
+
+    // FR-86: the LLM call runs up to 60s — it MUST happen outside
+    // the server state lock (the main dispatch path below holds it
+    // for the whole handler; doing the LLM call there wedged every
+    // other request incl. /health). Routed out early, same as
+    // narration: load context under a short-lived lock, release,
+    // then call the model with owned data.
+    if matches!(request, WireRequest::LlmProposeConnections { .. }) {
+        return dispatch_llm_propose(state, session_id, request);
+    }
+
+    // FR-155: capability discovery calls the external translation
+    // provider — same lock discipline as the LLM route above (network
+    // I/O never runs under the server state lock).
+    if matches!(request, WireRequest::TranslateCapabilities) {
+        return dispatch_translate_capabilities(state, session_id, request);
+    }
+
+    // Frozen policy (museum mode): the complete vandalism surface,
+    // denied for non-admin sessions in one place. Reads, sessions,
+    // and tickets pass; every corpus mutation does not.
+    if is_frozen_mutation(&request) {
+        let denied = state
+            .server
+            .with_server_ref(|srv| srv.frozen_denies(session_id));
+        if denied {
+            return Err(crate::server::ServerError::NotAuthorized);
+        }
+    }
+
+    // FR-155 Stage A: human renditions. The durable store does file
+    // I/O and submit validation only needs the server state briefly
+    // (session, club, spans, annotations) — gather under a short
+    // lock, then work outside it, same discipline as the LLM and
+    // capability routes above.
+    if matches!(
+        request,
+        WireRequest::TranslationSubmit { .. }
+            | WireRequest::TranslationEndorse { .. }
+            | WireRequest::TranslationUnendorse { .. }
+            | WireRequest::TranslationList { .. }
+    ) {
+        return dispatch_translation(state, session_id, request);
+    }
+
+    // FR-158 Stage A: skills claims — same discipline (durable
+    // store does file I/O; state gathered under a short lock).
+    if matches!(
+        request,
+        WireRequest::SkillClaimSubmit { .. }
+            | WireRequest::SkillEndorse { .. }
+            | WireRequest::SkillUnendorse { .. }
+            | WireRequest::SkillClaimRetract { .. }
+            | WireRequest::SkillList { .. }
+    ) {
+        return dispatch_skills(state, session_id, request);
     }
 
     if matches!(request, WireRequest::WorkWritingFeedback { .. }) {
@@ -42,6 +421,23 @@ pub fn dispatch(
     let is_work_create = matches!(request, WireRequest::WorkCreate { .. });
     let is_read = request.is_readonly();
 
+    // FR-83 lazy restore: read ops that touch editions take the write
+    // lock BRIEFLY first and thaw their target works. Deep read
+    // helpers stay &self (read-parallelism intact); the debug-assert
+    // in Work::edition is the tripwire for any op missed here.
+    if is_read {
+        let targets = pre_thaw_targets(&request);
+        if !targets.is_empty() {
+            state.server.with_server(|srv| {
+                for wid in targets {
+                    if let Err(e) = srv.ensure_materialized(wid) {
+                        tracing::debug!("[thaw] work {:x} pre-thaw failed: {}", wid, e);
+                    }
+                }
+            });
+        }
+    }
+
     let result = {
         let guard_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if is_read {
@@ -56,6 +452,18 @@ pub fn dispatch(
                     needs_ckpt = srv.check_periodic_maintenance();
                     dispatch_inner(srv, session_id, request, state)
                 });
+                // Cross-server backlink notify runs AFTER the server
+                // lock releases: the receiver verifies our signature by
+                // fetching OUR .well-known — inline network I/O under
+                // the lock stalls that fetch (self-deadlock for up to
+                // the full timeout). Outcome is recorded on the link
+                // before the create response returns.
+                if let Some(pending) = state
+                    .server
+                    .with_server(|srv| srv.take_pending_cross_server_notify())
+                {
+                    execute_cross_server_notify(&state, pending);
+                }
                 if needs_ckpt {
                     let server = state.server.clone();
                     tokio::spawn(async move {
@@ -96,6 +504,547 @@ pub fn dispatch(
     }
 
     result
+}
+
+/// FR-155: what this deployment can serve — provider identity,
+/// model, language coverage, rendition cache depth. Descriptive
+/// only. Runs outside the server lock because the provider
+/// round-trip is network I/O.
+fn dispatch_translate_capabilities(
+    state: &SharedState,
+    session_id: crate::server::SessionId,
+    request: WireRequest,
+) -> Result<ResponseValue, crate::server::ServerError> {
+    let WireRequest::TranslateCapabilities = request else {
+        unreachable!("routed only for TranslateCapabilities");
+    };
+    state
+        .server
+        .with_server_ref(|srv| srv.ensure_session(session_id))?;
+    match crate::server::translate::get_client() {
+        None => Ok(ResponseValue::Json(serde_json::json!({
+            "enabled": false,
+            "reason": format!(
+                "provider unset (set {} to a LibreTranslate-compatible base URL)",
+                crate::server::translate::PROVIDER_URL_ENV
+            ),
+            "cache_entries": crate::server::translate::cache_len(),
+            "cache_disk_entries": state.renditions.as_ref().map(|s| s.count()),
+            "rendition_store_path": state
+                .renditions
+                .as_ref()
+                .map(|s| s.base().display().to_string()),
+        }))),
+        Some(client) => {
+            let languages = client.languages();
+            let mut payload = serde_json::json!({
+                "enabled": true,
+                "provider": client.provider(),
+                "model": client.model(),
+                "cache_entries": crate::server::translate::cache_len(),
+                "cache_disk_entries": state.renditions.as_ref().map(|s| s.count()),
+                "rendition_store_path": state
+                    .renditions
+                    .as_ref()
+                    .map(|s| s.base().display().to_string()),
+            });
+            match languages {
+                Ok(langs) => {
+                    payload["languages"] =
+                        serde_json::to_value(langs).unwrap_or(serde_json::Value::Null);
+                }
+                Err(e) => {
+                    payload["languages_error"] = serde_json::json!(e.to_string());
+                }
+            }
+            Ok(ResponseValue::Json(payload))
+        }
+    }
+}
+
+/// FR-155 Stage A: human renditions over the wire. Submit validates
+/// against the work's current spans (source-anchored, never
+/// similarity-to-MT), endorse/unendorse enforce the two-person rule
+/// and one-per-identity in the store, list is any connected session.
+/// All four touch only the durable rendition store — no server-state
+/// mutation — so state is gathered under a short lock and the file
+/// I/O runs outside it.
+fn dispatch_translation(
+    state: &SharedState,
+    session_id: crate::server::SessionId,
+    request: WireRequest,
+) -> Result<ResponseValue, crate::server::ServerError> {
+    use crate::server::translate::{HumanSpanRendition, HumanSubmission, HUMAN_LICENSE_TAGS};
+    let store = state.renditions.clone().ok_or_else(|| {
+        crate::server::ServerError::Internal(
+            "rendition store unavailable (server data directory unset)".to_string(),
+        )
+    })?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    fn human_summary(sub: &crate::server::translate::HumanSubmission) -> serde_json::Value {
+        serde_json::json!({
+            "submission": sub.id().to_hex().to_string(),
+            "work_id": sub.work_id,
+            "target_lang": sub.target_lang,
+            "grade": sub.grade(),
+            "submitter": sub.submitter_club,
+            "license": sub.license,
+            "derived_from_model": sub.derived_from_model,
+            "spans": sub.spans.len(),
+            "endorsements": sub.endorsements.len(),
+            "endorsers": sub.endorsements.iter().map(|e| e.club_id).collect::<Vec<_>>(),
+            "created_at": sub.created_at,
+        })
+    }
+
+    match request {
+        WireRequest::TranslationList { work_id, lang } => {
+            state
+                .server
+                .with_server_ref(|srv| srv.ensure_session(session_id))?;
+            let subs = store.list_human(&work_id.to_lowercase(), &lang);
+            Ok(ResponseValue::Json(serde_json::json!({
+                "work_id": work_id.to_lowercase(),
+                "lang": lang,
+                "submissions": subs.iter().map(human_summary).collect::<Vec<_>>(),
+            })))
+        }
+        WireRequest::TranslationEndorse { submission } => {
+            let club = state.server.with_server_ref(|srv| {
+                srv.ensure_logged_in(session_id)?;
+                srv.resolve_author_club(session_id)
+                    .ok_or(crate::server::ServerError::NotAuthorized)
+            })?;
+            let hash = blake3::Hash::from_hex(&submission).map_err(|_| {
+                crate::server::ServerError::InvalidArgument(
+                    "submission must be a blake3 hex id".to_string(),
+                )
+            })?;
+            let sub = store
+                .human_endorse(&hash, club, now)
+                .map_err(crate::server::ServerError::InvalidArgument)?;
+            Ok(ResponseValue::Json(human_summary(&sub)))
+        }
+        WireRequest::TranslationUnendorse { submission } => {
+            let club = state.server.with_server_ref(|srv| {
+                srv.ensure_logged_in(session_id)?;
+                srv.resolve_author_club(session_id)
+                    .ok_or(crate::server::ServerError::NotAuthorized)
+            })?;
+            let hash = blake3::Hash::from_hex(&submission).map_err(|_| {
+                crate::server::ServerError::InvalidArgument(
+                    "submission must be a blake3 hex id".to_string(),
+                )
+            })?;
+            let sub = store
+                .human_unendorse(&hash, club)
+                .map_err(crate::server::ServerError::InvalidArgument)?;
+            Ok(ResponseValue::Json(human_summary(&sub)))
+        }
+        WireRequest::TranslationSubmit {
+            work_id,
+            target_lang,
+            license,
+            derived_from_model,
+            spans,
+        } => {
+            if !HUMAN_LICENSE_TAGS.contains(&license.as_str()) {
+                return Err(crate::server::ServerError::InvalidArgument(format!(
+                    "unknown license {license:?}; expected one of {HUMAN_LICENSE_TAGS:?}"
+                )));
+            }
+            let work_hex = work_id.to_lowercase();
+            let work_num = u64::from_str_radix(&work_hex, 16).map_err(|_| {
+                crate::server::ServerError::InvalidArgument(
+                    "work_id must be hex (the public API's addressing)".to_string(),
+                )
+            })?;
+            // Gather under a short write lock (annotations need &mut),
+            // validate and persist outside it.
+            let (club, annotations, span_views) = state.server.with_server(|srv| {
+                srv.ensure_logged_in(session_id)?;
+                let club = srv
+                    .resolve_author_club(session_id)
+                    .ok_or(crate::server::ServerError::NotAuthorized)?;
+                srv.ensure_materialized(work_num)?;
+                // Renditions serve the public read path; a work that
+                // is not publicly readable has nothing to attach to.
+                srv.public_work_edition(work_num)?;
+                let annotations = srv.public_language_annotations(work_num);
+                let span_views = srv.edition_text_spans(work_num);
+                Ok::<_, crate::server::ServerError>((club, annotations, span_views))
+            })?;
+            let (doc_default, overrides) =
+                crate::server::translate::parse_language_annotations(&annotations);
+            let candidate: Vec<HumanSpanRendition> = spans
+                .into_iter()
+                .map(|p| HumanSpanRendition {
+                    char_start: p.char_start,
+                    char_end: p.char_end,
+                    source_hash: p.source_hash,
+                    rendition: p.rendition,
+                })
+                .collect();
+            crate::server::translate::validate_human_submission(
+                &span_views,
+                doc_default.as_deref(),
+                &overrides,
+                &target_lang,
+                &candidate,
+            )
+            .map_err(crate::server::ServerError::InvalidArgument)?;
+            let sub = HumanSubmission {
+                work_id: work_hex.clone(),
+                target_lang,
+                submitter_club: club,
+                derived_from_model,
+                license,
+                spans: candidate,
+                created_at: now,
+                endorsements: Vec::new(),
+            };
+            let id = store.put_human(&sub).map_err(|e| {
+                crate::server::ServerError::Internal(format!("persisting submission: {e}"))
+            })?;
+            let mut json = human_summary(&sub);
+            json["submission"] = serde_json::json!(id.to_hex().to_string());
+            Ok(ResponseValue::Json(json))
+        }
+        _ => unreachable!("routed only for translation ops"),
+    }
+}
+
+/// FR-158 Stage A: skills claims over the wire. Submit is self-
+/// claims only (the subject must be the caller's club) and every
+/// evidence reference must point at an existing work; endorse/
+/// unendorse enforce the two-person rule and one-per-identity in
+/// the store; list is any connected session, by club or by skill
+/// (exactly one filter). Same lock discipline as renditions: state
+/// gathered under a short lock, file I/O outside it.
+fn dispatch_skills(
+    state: &SharedState,
+    session_id: crate::server::SessionId,
+    request: WireRequest,
+) -> Result<ResponseValue, crate::server::ServerError> {
+    use crate::server::skills::{SkillClaim, SkillEvidence, SkillStore};
+    let store: SkillStore = state.skills.clone().ok_or_else(|| {
+        crate::server::ServerError::Internal(
+            "skills store unavailable (server data directory unset)".to_string(),
+        )
+    })?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    fn skill_summary(claim: &crate::server::skills::SkillClaim) -> serde_json::Value {
+        serde_json::json!({
+            "claim": claim.id().to_hex().to_string(),
+            "subject": claim.subject_club,
+            "skill": claim.skill,
+            "grade": claim.grade(),
+            "summary": claim.summary,
+            "supersedes": claim.supersedes,
+            "evidence": claim.evidence.iter().map(|e| serde_json::json!({
+                "work_id": e.work_id,
+                "note": e.note,
+            })).collect::<Vec<_>>(),
+            "endorsements": claim.endorsements.len(),
+            "endorsers": claim.endorsements.iter().map(|e| e.club_id).collect::<Vec<_>>(),
+            "created_at": claim.created_at,
+        })
+    }
+
+    match request {
+        WireRequest::SkillList { club, skill } => {
+            state
+                .server
+                .with_server_ref(|srv| srv.ensure_session(session_id))?;
+            match (club, skill) {
+                (Some(_), Some(_)) => Err(crate::server::ServerError::InvalidArgument(
+                    "pass exactly one of club or skill, not both".to_string(),
+                )),
+                (None, None) => Err(crate::server::ServerError::InvalidArgument(
+                    "pass exactly one filter: club (a person's claims) or skill (who claims it)"
+                        .to_string(),
+                )),
+                (Some(club), None) => {
+                    let claims = store.claims_by_club(club);
+                    Ok(ResponseValue::Json(serde_json::json!({
+                        "club": club,
+                        "claims": claims.iter().map(skill_summary).collect::<Vec<_>>(),
+                    })))
+                }
+                (None, Some(skill)) => {
+                    let claims = store.claims_by_skill(&skill);
+                    Ok(ResponseValue::Json(serde_json::json!({
+                        "skill": crate::server::skills::normalize_skill_tag(&skill),
+                        "claims": claims.iter().map(skill_summary).collect::<Vec<_>>(),
+                    })))
+                }
+            }
+        }
+        WireRequest::SkillEndorse { claim } => {
+            let club = state.server.with_server_ref(|srv| {
+                srv.ensure_logged_in(session_id)?;
+                srv.resolve_author_club(session_id)
+                    .ok_or(crate::server::ServerError::NotAuthorized)
+            })?;
+            let hash = blake3::Hash::from_hex(&claim).map_err(|_| {
+                crate::server::ServerError::InvalidArgument(
+                    "claim must be a blake3 hex id".to_string(),
+                )
+            })?;
+            let updated = store
+                .endorse(&hash, club, now)
+                .map_err(crate::server::ServerError::InvalidArgument)?;
+            Ok(ResponseValue::Json(skill_summary(&updated)))
+        }
+        WireRequest::SkillUnendorse { claim } => {
+            let club = state.server.with_server_ref(|srv| {
+                srv.ensure_logged_in(session_id)?;
+                srv.resolve_author_club(session_id)
+                    .ok_or(crate::server::ServerError::NotAuthorized)
+            })?;
+            let hash = blake3::Hash::from_hex(&claim).map_err(|_| {
+                crate::server::ServerError::InvalidArgument(
+                    "claim must be a blake3 hex id".to_string(),
+                )
+            })?;
+            let updated = store
+                .unendorse(&hash, club)
+                .map_err(crate::server::ServerError::InvalidArgument)?;
+            Ok(ResponseValue::Json(skill_summary(&updated)))
+        }
+        WireRequest::SkillClaimSubmit {
+            subject,
+            skill,
+            summary,
+            evidence,
+            supersedes,
+        } => {
+            // Gather under a short read lock: session, subject rule,
+            // and evidence-work existence. Validation and the claim
+            // construction are pure; persistence is file I/O and
+            // runs outside the lock.
+            let (club, evidence): (u64, Vec<SkillEvidence>) =
+                state.server.with_server_ref(|srv| {
+                    srv.ensure_logged_in(session_id)?;
+                    let club = srv
+                        .resolve_author_club(session_id)
+                        .ok_or(crate::server::ServerError::NotAuthorized)?;
+                    if subject != club {
+                        return Err(crate::server::ServerError::InvalidArgument(
+                            "v1: self-claims only — subject must be the caller's club".to_string(),
+                        ));
+                    }
+                    let candidate: Vec<SkillEvidence> = evidence
+                        .iter()
+                        .map(|p| SkillEvidence {
+                            work_id: p.work_id.to_lowercase(),
+                            note: p.note.clone(),
+                        })
+                        .collect();
+                    crate::server::skills::validate_skill_claim(&skill, &summary, &candidate)
+                        .map_err(crate::server::ServerError::InvalidArgument)?;
+                    let checked = candidate
+                        .iter()
+                        .map(|e| {
+                            let num = u64::from_str_radix(&e.work_id, 16).map_err(|_| {
+                                crate::server::ServerError::InvalidArgument(format!(
+                                    "evidence work_id {:?} is not hex",
+                                    e.work_id
+                                ))
+                            })?;
+                            srv.work_title(num).ok_or_else(|| {
+                                crate::server::ServerError::InvalidArgument(format!(
+                                    "evidence work {:?} not found",
+                                    e.work_id
+                                ))
+                            })?;
+                            Ok(e.clone())
+                        })
+                        .collect::<Result<Vec<_>, crate::server::ServerError>>()?;
+                    Ok((club, checked))
+                })?;
+            // Supersedes: format always; if the target still exists
+            // it must be the caller's own claim. A retracted (gone)
+            // target is the normal correction flow and passes —
+            // dangling pointers are visible, never fatal (same
+            // semantics as evidence after work deletion).
+            let supersedes = match supersedes {
+                Some(s) => {
+                    let h = blake3::Hash::from_hex(&s).map_err(|_| {
+                        crate::server::ServerError::InvalidArgument(
+                            "supersedes must be a blake3 hex claim id".to_string(),
+                        )
+                    })?;
+                    if let Some(prev) = store.get_claim(&h) {
+                        if prev.subject_club != club {
+                            return Err(crate::server::ServerError::InvalidArgument(
+                                "supersedes must reference your own claim".to_string(),
+                            ));
+                        }
+                    }
+                    Some(s.to_lowercase())
+                }
+                None => None,
+            };
+            let claim = SkillClaim {
+                subject_club: club,
+                skill: crate::server::skills::normalize_skill_tag(&skill),
+                summary,
+                evidence,
+                supersedes,
+                submitter_club: club,
+                created_at: now,
+                endorsements: Vec::new(),
+            };
+            let id = store.put_claim(&claim).map_err(|e| {
+                crate::server::ServerError::Internal(format!("persisting skill claim: {e}"))
+            })?;
+            let mut json = skill_summary(&claim);
+            json["claim"] = serde_json::json!(id.to_hex().to_string());
+            Ok(ResponseValue::Json(json))
+        }
+        WireRequest::SkillClaimRetract { claim } => {
+            let club = state.server.with_server_ref(|srv| {
+                srv.ensure_logged_in(session_id)?;
+                srv.resolve_author_club(session_id)
+                    .ok_or(crate::server::ServerError::NotAuthorized)
+            })?;
+            let hash = blake3::Hash::from_hex(&claim).map_err(|_| {
+                crate::server::ServerError::InvalidArgument(
+                    "claim must be a blake3 hex id".to_string(),
+                )
+            })?;
+            store
+                .retract(&hash, club)
+                .map_err(crate::server::ServerError::InvalidArgument)?;
+            Ok(ResponseValue::Json(serde_json::json!({
+                "claim": claim,
+                "retracted": true,
+            })))
+        }
+        _ => unreachable!("routed only for skills ops"),
+    }
+}
+
+/// FR-86: LLM as reader-critic — load the work + context under a
+/// short-lived server lock, release it, then let the model read for
+/// up to 60s WITHOUT holding the lock (see the routing comment in
+/// `dispatch`). The LLM proposes; the human confirms via the normal
+/// link_create op — no links are created here.
+fn dispatch_llm_propose(
+    state: &SharedState,
+    session_id: crate::server::SessionId,
+    request: WireRequest,
+) -> Result<ResponseValue, crate::server::ServerError> {
+    let work_id = match &request {
+        WireRequest::LlmProposeConnections { work_id } => *work_id,
+        _ => unreachable!(),
+    };
+
+    // Context strategy C, snapshot under one short lock hold:
+    // work text/title, up to 5 connected works' texts, existing
+    // link summaries (dedup), library titles (cross-work targets).
+    let (title, text, far_ends, existing_links, library_titles) =
+        state
+            .server
+            .with_server(|srv| -> Result<_, crate::server::ServerError> {
+                let _ = state.server.bump_operation_atomic();
+                srv.ensure_can_read(session_id, work_id)?;
+
+                let w = srv
+                    .work(work_id)
+                    .map_err(|_| crate::server::ServerError::WorkNotFound(work_id))?;
+                let text = w.current_edition().to_text();
+                let title = srv
+                    .works
+                    .get(&work_id)
+                    .map(|ws| ws.cached_title().to_string())
+                    .unwrap_or_default();
+
+                let mut seen = std::collections::HashSet::new();
+                seen.insert(work_id);
+                let mut far: Vec<(u64, String, String)> = Vec::new();
+                if let Some(link_ids) = srv.work_to_links_for_ids(work_id) {
+                    for lid in link_ids {
+                        if let Some((origin, dest)) = srv.link_state_for(lid) {
+                            for wid in [origin, dest.unwrap_or(0)] {
+                                if wid != 0 && seen.insert(wid) && far.len() < 5 {
+                                    if let (Ok(fw), Some(fws)) =
+                                        (srv.work(wid), srv.works.get(&wid))
+                                    {
+                                        far.push((
+                                            wid,
+                                            fws.cached_title().to_string(),
+                                            fw.current_edition().to_text(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let existing_links = srv.llm_link_summaries(work_id);
+                let library_titles = srv.llm_library_titles(work_id);
+                Ok((title, text, far, existing_links, library_titles))
+            })?;
+
+    let llm = match crate::server::ollama::get_client() {
+        Some(c) => c,
+        None => {
+            return Err(crate::server::ServerError::InvalidArgument(
+                "AI suggestions are not enabled on this server. An operator can enable them \
+                 by starting it with OLLAMA_BASE_URL (local Ollama) or OPENROUTER_API_KEY / \
+                 GITHUB_TOKEN (hosted models). Everything else works without AI."
+                    .into(),
+            ))
+        }
+    };
+
+    let proposals = tokio::task::block_in_place(|| {
+        let rt = tokio::runtime::Handle::current();
+        rt.block_on(async {
+            let _permit = llm_semaphore().acquire().await.map_err(|e| e.to_string())?;
+            // 180s: larger local models need 30-60s just to load on
+            // modest hardware before generating; a shorter cap
+            // cancels the request mid-load and the model never
+            // warms (observed with llama3.1 on 8GB laptops).
+            tokio::time::timeout(
+                std::time::Duration::from_secs(180),
+                llm.propose_connections(&text, &title, &far_ends, &existing_links, &library_titles),
+            )
+            .await
+            .map_err(|_| crate::server::ServerError::Internal("LLM timeout (180s)".into()))?
+            .map_err(|e| crate::server::ServerError::Internal(format!("LLM: {}", e)))
+        })
+    })?;
+
+    let json_proposals: Vec<serde_json::Value> = proposals
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "excerpt": p.excerpt,
+                "start": p.start,
+                "end": p.end,
+                "type_id": p.type_id,
+                "reasoning": p.reasoning,
+                "far_end_title": p.far_end_title,
+            })
+        })
+        .collect();
+
+    Ok(ResponseValue::Json(serde_json::json!({
+        "proposals": json_proposals,
+        "model": llm.model_name(),
+        "backend": llm.backend_label(),
+    })))
 }
 
 fn dispatch_narration(
@@ -176,7 +1125,7 @@ fn dispatch_narration(
         }
     };
 
-    if let Some((text, attestation)) = &narration_result {
+    if let Some((text, _)) = &narration_result {
         narration = text.clone();
     }
 
@@ -665,19 +1614,31 @@ fn dispatch_inner(
 
         WireRequest::WorkCreate { edition } => {
             srv.ensure_authenticated(session_id)?;
-            let ed = edition.to_edition();
+            let ed = edition
+                .to_edition_checked(0)
+                .map_err(ServerError::InvalidArgument)?;
             let id = srv.create_work(session_id, ed)?;
             Ok(ResponseValue::Id(id))
         }
         WireRequest::WorkGetEdition { work_id } => {
             srv.ensure_can_read(session_id, work_id)?;
+            // FR-37 Phase 2: re-resolve generation-stale transclusion
+            // caches before serving (no staleness window for readers).
+            srv.stamp_structural_transclusion_cache(work_id)?;
             let ed = srv.work_edition(work_id)?;
             Ok(ResponseValue::Edition(EditionPayload::from_edition(&ed)))
         }
         WireRequest::WorkRevise { work_id, edition } => {
             srv.ensure_authenticated(session_id)?;
-            let ed = edition.to_edition();
+            let ed = edition
+                .to_edition_checked(work_id)
+                .map_err(ServerError::InvalidArgument)?;
             let rev = srv.work_revise(session_id, work_id, ed)?;
+            // FR-37 Phase 2: a full-edition revise changes source
+            // content exactly like a delta — dependents' caches must be
+            // re-checked (generation stamps make this cheap; unchanged
+            // sources are O(1) no-ops).
+            srv.migrate_inline_transclusions_for_delta(work_id, &[]);
             Ok(ResponseValue::Humber(rev))
         }
         WireRequest::WorkReviseDelta {
@@ -747,7 +1708,9 @@ fn dispatch_inner(
                     &ops,
                     author.as_ref(),
                 );
-                srv.migrate_link_spans_for_delta(work_id, &ops);
+                // Link-span migration happens INSIDE revise_work (it
+                // computes the text delta and migrates once). Calling it
+                // here too double-shifted every span an insert touched.
                 srv.migrate_inline_transclusions_for_delta(work_id, &ops);
                 let compound_subs = srv.compound_subscribers_for_source(work_id);
                 let rev = srv.work_revise(session_id, work_id, new_ed)?;
@@ -783,7 +1746,9 @@ fn dispatch_inner(
         }
         WireRequest::WorkSaveAndRelease { work_id, edition } => {
             srv.ensure_authenticated(session_id)?;
-            let ed = edition.to_edition();
+            let ed = edition
+                .to_edition_checked(work_id)
+                .map_err(ServerError::InvalidArgument)?;
             srv.work_save_and_release(session_id, work_id, ed)?;
             Ok(ResponseValue::Void)
         }
@@ -834,6 +1799,266 @@ fn dispatch_inner(
         WireRequest::WorkStar { work_id } => {
             srv.work_star(session_id, work_id)?;
             Ok(ResponseValue::Void)
+        }
+        WireRequest::WorkSetSource { work_id, is_source } => {
+            srv.work_set_source(session_id, work_id, is_source)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::WebFetchSanitize {
+            url,
+            max_chars,
+            import_as_source,
+            title,
+        } => {
+            let result = srv.web_fetch_sanitize(
+                session_id,
+                &url,
+                max_chars,
+                import_as_source.unwrap_or(false),
+                title,
+            )?;
+            Ok(ResponseValue::WebFetchSanitizeResult(result))
+        }
+        WireRequest::WebShadow {
+            url,
+            refresh,
+            max_chars,
+        } => {
+            let result = srv.web_shadow(session_id, &url, refresh.unwrap_or(false), max_chars)?;
+            Ok(ResponseValue::WebShadowResult(result))
+        }
+        WireRequest::DetectorCreate {
+            work_id,
+            kind,
+            r#match,
+        } => {
+            let result = srv.detector_create(session_id, work_id, &kind, r#match)?;
+            Ok(ResponseValue::DetectorCreateResult(result))
+        }
+        WireRequest::DetectorList {} => {
+            let result = srv.detector_list(session_id)?;
+            Ok(ResponseValue::DetectorListResult { detectors: result })
+        }
+        WireRequest::DetectorAck { detector_id } => {
+            let acked = srv.detector_ack(session_id, detector_id)?;
+            Ok(ResponseValue::DetectorAckResult { acked })
+        }
+        WireRequest::DetectorDelete { detector_id } => {
+            let deleted = srv.detector_delete(session_id, detector_id)?;
+            Ok(ResponseValue::DetectorDeleteResult { deleted })
+        }
+        WireRequest::BackupManifest {} => {
+            let manifest = srv.backup_manifest(session_id, None)?;
+            Ok(ResponseValue::BackupManifestResult(manifest))
+        }
+        WireRequest::RestoreExamples {} => {
+            let seeded = srv.restore_examples(session_id)?;
+            Ok(ResponseValue::RestoreExamplesResult { seeded })
+        }
+        WireRequest::ContentSets {} => {
+            let sets = srv.content_sets();
+            Ok(ResponseValue::ContentSetsResult { sets })
+        }
+        WireRequest::ContentSetRecord { name, version } => {
+            srv.content_set_record(session_id, &name, &version)?;
+            Ok(ResponseValue::ContentSetRecordResult {})
+        }
+        // LlmProposeConnections is routed to dispatch_llm_propose
+        // BEFORE the main dispatch (see dispatch) — running it here
+        // held the server state lock through a 60s LLM call and
+        // wedged the whole server incl. /health.
+        WireRequest::LatticeShadowEnroll { work_id } => {
+            srv.ensure_admin(session_id)?;
+            srv.enroll_lattice_shadow(session_id, work_id)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::LatticeShadowStatus { work_id } => {
+            srv.ensure_can_read(session_id, work_id)?;
+            let ops = srv.lattice_shadow_ops(work_id);
+            let matches = match srv.lattice_shadow_text(work_id) {
+                Some(shadow) => Some(shadow == srv.crdt_current_text(work_id)?),
+                None => None,
+            };
+            Ok(ResponseValue::Json(serde_json::json!({
+                "enrolled": matches.is_some(),
+                "ops_mirrored": ops.unwrap_or(0),
+                "matches_live": matches,
+                "lattice_primary": srv.lattice_is_primary(work_id),
+                "lattice_write": srv.lattice_is_write_primary(work_id),
+                "deferred_ops": srv.lattice_deferred_len(work_id),
+            })))
+        }
+        WireRequest::LatticeShadowClear {} => {
+            srv.ensure_admin(session_id)?;
+            srv.clear_lattice_shadows();
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::LatticePrimaryPromote { work_id } => {
+            srv.ensure_admin(session_id)?;
+            if !srv.lattice_primary_promote(work_id) {
+                return Err(ServerError::InvalidArgument(
+                    "work not enrolled in lattice shadow; enroll first".into(),
+                ));
+            }
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::LatticePrimaryDemote { work_id } => {
+            srv.ensure_admin(session_id)?;
+            srv.lattice_primary_demote(work_id);
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::LatticeWritePromote { work_id } => {
+            srv.ensure_admin(session_id)?;
+            if !srv.lattice_write_promote(work_id) {
+                return Err(ServerError::InvalidArgument(
+                    "work not lattice-primary; promote reads first".into(),
+                ));
+            }
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::LatticeWriteDemote { work_id } => {
+            srv.ensure_admin(session_id)?;
+            srv.lattice_write_demote(work_id);
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::SuggestionQuery { work_id, text } => {
+            let cards = srv.reuse_suggest(session_id, work_id, &text)?;
+            let json =
+                serde_json::to_value(&cards).map_err(|e| ServerError::Internal(e.to_string()))?;
+            Ok(ResponseValue::Json(json))
+        }
+        WireRequest::SuggestionConfigSet { enabled } => {
+            srv.reuse_suggestions_set_enabled(session_id, enabled)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::PasteMatchCheck { text } => {
+            let card = srv.paste_match_check(session_id, &text)?;
+            let json =
+                serde_json::to_value(&card).map_err(|e| ServerError::Internal(e.to_string()))?;
+            Ok(ResponseValue::Json(json))
+        }
+        WireRequest::OtsAnchorStatus {} => {
+            srv.ensure_admin(session_id)?;
+            Ok(ResponseValue::Json(srv.ots_anchor_status()))
+        }
+        WireRequest::OtsAnchorSetEnabled { enabled } => {
+            srv.ots_anchor_set_enabled(session_id, enabled)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::OtsAnchorRequest {} => {
+            srv.ots_anchor_request(session_id)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::SessionSetRegion { club_id } => {
+            srv.session_set_region(session_id, club_id)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::RegionCreate { club_id, parent } => {
+            let prefix = srv.region_create(session_id, club_id, parent)?;
+            Ok(ResponseValue::Json(serde_json::json!({
+                "prefix": prefix,
+            })))
+        }
+        WireRequest::RegionList {} => {
+            let regions = srv.regions();
+            Ok(ResponseValue::Json(serde_json::json!({
+                "regions": regions
+                    .into_iter()
+                    .map(|(club, prefix, name)| {
+                        serde_json::json!({
+                            "club": format!("{:04x}", club),
+                            "prefix": prefix,
+                            "name": name,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            })))
+        }
+        WireRequest::WorkDuplicate { work_id, title } => {
+            let new_id = srv.work_duplicate(session_id, work_id, title)?;
+            Ok(ResponseValue::Json(serde_json::json!({
+                "work_id": new_id,
+            })))
+        }
+        WireRequest::RegionInsertBetween {
+            club_id,
+            before,
+            after,
+        } => {
+            let prefix = srv.region_insert_between(session_id, club_id, &before, &after)?;
+            Ok(ResponseValue::Json(serde_json::json!({
+                "prefix": prefix,
+            })))
+        }
+        WireRequest::XanResolve { address } => {
+            use crate::server::server::XanResolution;
+            match srv.resolve_xan_address(&address) {
+                Ok(XanResolution::Local {
+                    work_id,
+                    position,
+                    title,
+                    revision,
+                    latest,
+                }) => Ok(ResponseValue::Json(serde_json::json!({
+                    "status": "local",
+                    "work_id": work_id,
+                    "position": position,
+                    "title": title,
+                    "revision": revision,
+                    "latest": latest,
+                }))),
+                Ok(XanResolution::Remote {
+                    server,
+                    origin_work_id,
+                    known_peer,
+                }) => Ok(ResponseValue::Json(serde_json::json!({
+                    "status": "remote",
+                    "server": server,
+                    "origin_work_id": origin_work_id,
+                    "known_peer": known_peer,
+                }))),
+                Ok(XanResolution::Region {
+                    prefix,
+                    name,
+                    club,
+                    work_count,
+                }) => Ok(ResponseValue::Json(serde_json::json!({
+                    "status": "region",
+                    "prefix": prefix,
+                    "name": name,
+                    "club": club,
+                    "work_count": work_count,
+                }))),
+                Err(e) => Err(e),
+            }
+        }
+        WireRequest::SessionSetAuthorType {
+            author_type,
+            llm_model,
+        } => {
+            let at = match author_type.as_str() {
+                "human" => crate::edition::provenance::AuthorType::Human,
+                "llm" => crate::edition::provenance::AuthorType::Llm,
+                "historical" => crate::edition::provenance::AuthorType::Historical,
+                _ => {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "unknown author_type: {}",
+                        author_type
+                    )))
+                }
+            };
+            srv.session_set_author_type(session_id, at, llm_model)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::RevisionCompare {
+            work_id,
+            rev_a,
+            rev_b,
+        } => {
+            let result = srv.revision_compare(session_id, work_id, rev_a, rev_b)?;
+            let json =
+                serde_json::to_value(&result).map_err(|e| ServerError::Internal(e.to_string()))?;
+            Ok(ResponseValue::Json(json))
         }
         WireRequest::WorkSetTitle { work_id, title } => {
             srv.ensure_can_edit(session_id, work_id)?;
@@ -1071,6 +2296,14 @@ fn dispatch_inner(
             srv.trail_update(session_id, trail_id, introduction, categories)?;
             Ok(ResponseValue::Void)
         }
+        WireRequest::TrailDerivedWork { trail_id } => {
+            // FR-37 4d: write op — first call may create the derived
+            // work; generation-checked (crum equality) so repeat calls
+            // are cheap.
+            srv.ensure_authenticated(session_id)?;
+            let wid = srv.ensure_trail_derived_work(session_id, trail_id)?;
+            Ok(ResponseValue::Humber(wid))
+        }
         WireRequest::TrailPublish { trail_id } => {
             srv.ensure_authenticated(session_id)?;
             srv.trail_publish(session_id, trail_id)?;
@@ -1233,10 +2466,13 @@ fn dispatch_inner(
                         source_edition_info,
                     )| {
                         super::protocol::WorkListEntry {
+                            tumbler: String::new(),
+                            kind: String::new(),
                             work_id,
                             owner,
                             revision_count,
                             is_grabbed,
+                            char_count: 0,
                             title,
                             read_club,
                             is_source,
@@ -1247,6 +2483,7 @@ fn dispatch_inner(
                             is_starred: starred.contains(&work_id),
                             updated_at: None,
                             content_crum: None,
+                            preview: String::new(),
                         }
                     },
                 )
@@ -1361,7 +2598,9 @@ fn dispatch_inner(
 
         WireRequest::EditionStore { edition } => {
             srv.ensure_authenticated(session_id)?;
-            let ed = edition.to_edition();
+            let ed = edition
+                .to_edition_checked(0)
+                .map_err(ServerError::InvalidArgument)?;
             let id = srv.store_edition(session_id, ed)?;
             Ok(ResponseValue::Id(id))
         }
@@ -1434,6 +2673,7 @@ fn dispatch_inner(
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     session_count: srv.session_count(),
                     work_count: srv.work_count(),
+                    archived_work_count: srv.archived_work_count(),
                     club_count: srv.club_count(),
                     edition_count: srv.edition_count(),
                     is_accepting_connections: srv.admin_is_accepting_connections(),
@@ -1444,11 +2684,16 @@ fn dispatch_inner(
             ))
         }
 
+        WireRequest::MetricsSnapshot => {
+            let rows = state.metrics.snapshot();
+            Ok(ResponseValue::MetricsSnapshotResult(rows))
+        }
         WireRequest::ServerStats => Ok(ResponseValue::ServerInfo(
             super::protocol::ServerInfoPayload {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 session_count: srv.session_count(),
                 work_count: srv.work_count(),
+                archived_work_count: srv.archived_work_count(),
                 club_count: srv.club_count(),
                 edition_count: srv.edition_count(),
                 is_accepting_connections: srv.admin_is_accepting_connections(),
@@ -1465,8 +2710,29 @@ fn dispatch_inner(
             let limit_val = limit.unwrap_or(100).min(1000) as usize;
             let offset_val = offset.unwrap_or(0) as usize;
             let mut total: u64 = 0;
+            let session_region = srv.session_region(session_id).unwrap_or(None);
+            let region_prefix = session_region.and_then(|r| srv.club_region_prefix(r));
             let mut entries: Vec<super::protocol::WorkListEntry> = Vec::new();
             for (id, ws) in srv.works_iter() {
+                if let Some(region) = session_region {
+                    // Regions Phase C: prefix-based nested visibility —
+                    // a session in region [2] sees works in [2], [2,1],
+                    // [2,1,x]… Clubs without prefixes keep the Phase 1
+                    // exact-club match (same rule as region_visible_works).
+                    let in_region = match &region_prefix {
+                        Some(p) if !p.is_empty() => {
+                            ws.work()
+                                .tumbler_path_override()
+                                .map(|t| t.starts_with(p.as_slice()))
+                                .unwrap_or(false)
+                                || ws.region == Some(region)
+                        }
+                        _ => ws.region == Some(region),
+                    };
+                    if !in_region {
+                        continue;
+                    }
+                }
                 if ws.work().is_archived() {
                     if *id == 0x586 {
                         tracing::info!("[worklist] 0x586 is ARCHIVED");
@@ -1489,12 +2755,16 @@ fn dispatch_inner(
                 }
                 total += 1;
                 if total > offset_val as u64 && entries.len() < limit_val {
+                    let text = ws.work().current_edition().to_text();
                     entries.push(super::protocol::WorkListEntry {
                         work_id: *id,
                         owner: ws.work().owner(),
                         revision_count: ws.work().revision_count(),
                         is_grabbed: ws.grabber().is_some(),
+                        char_count: text.len() as u64,
+                        kind: ws.work().kind().as_str().to_string(),
                         title: ws.cached_title().to_string(),
+                        tumbler: srv.work_xan_address(*id).unwrap_or_default(),
                         read_club,
                         is_source: ws.is_source(),
                         content_start_line: ws.content_start_line(),
@@ -1508,6 +2778,7 @@ fn dispatch_inner(
                             .current_edition()
                             .crum()
                             .map(|c| c.iter().map(|b| format!("{:02x}", b)).collect()),
+                        preview: preview_from_text(&text),
                     });
                 }
             }
@@ -1537,8 +2808,11 @@ fn dispatch_inner(
                         work_id,
                         owner,
                         revision_count,
+                        kind: String::new(),
                         is_grabbed,
+                        char_count: 0,
                         title: String::new(),
+                        tumbler: String::new(),
                         read_club,
                         is_source: false,
                         content_start_line: None,
@@ -1548,6 +2822,7 @@ fn dispatch_inner(
                         is_starred: starred.contains(&work_id),
                         updated_at: None,
                         content_crum: None,
+                        preview: String::new(),
                     }
                 })
                 .collect();
@@ -1569,10 +2844,14 @@ fn dispatch_inner(
             origin_ref,
             destination_ref,
             link_types,
+            home_document,
         } => {
             srv.ensure_authenticated(session_id)?;
             srv.ensure_can_read(session_id, origin)?;
             srv.ensure_can_read(session_id, destination)?;
+            if let Some(home) = home_document {
+                srv.ensure_can_read(session_id, home)?;
+            }
             let destination_ref_payload = destination_ref.clone();
             let o_ref = origin_ref.map(|hr| {
                 tracing::info!(
@@ -1632,7 +2911,7 @@ fn dispatch_inner(
                 hr_built
             });
             let link_id = if link_types.is_empty() {
-                srv.create_link(session_id, origin, destination, o_ref, d_ref)?
+                srv.create_link_homed(session_id, origin, destination, o_ref, d_ref, home_document)?
             } else {
                 let chain = srv.compute_provenance_chain(origin);
                 let o_with_chain = o_ref
@@ -1646,7 +2925,7 @@ fn dispatch_inner(
                 });
                 let link =
                     crate::edition::links::HyperLink::make(link_types, o_with_chain, d_final);
-                srv.create_link_with_hyperlink(session_id, link)?
+                srv.create_link_with_hyperlink_homed(session_id, link, home_document)?
             };
 
             if let Some(ref d_hyper_ref) = destination_ref_payload {
@@ -1654,40 +2933,28 @@ fn dispatch_inner(
                     if let Some(csr) = csr.to_cross_server_ref() {
                         let target_addr = csr.origin_server_address.clone().unwrap_or_default();
                         if !target_addr.is_empty() {
-                            let work_hex = crate::edition::links::tumbler_local_path(&csr.tumbler)
-                                .split('.')
-                                .next()
-                                .unwrap_or("")
-                                .to_string();
-                            let notify_url = format!(
-                                "{}/api/backlink-notify",
-                                if target_addr.starts_with("http") {
-                                    target_addr.clone()
-                                } else {
-                                    format!("http://{}", target_addr)
-                                }
-                                .trim_end_matches('/')
+                            // STAGE, don't send: dispatch_inner runs under
+                            // the server write lock; a synchronous HTTP
+                            // POST here stalls every other request
+                            // (including the receiver's .well-known
+                            // verification fetch back to THIS server —
+                            // a cross-server self-deadlock, up to the
+                            // 5s timeout). The staged notify executes
+                            // after the lock releases (see
+                            // execute_cross_server_notify) and the
+                            // outcome lands on the link before the
+                            // create response returns.
+                            srv.stage_cross_server_notify(
+                                link_id,
+                                &target_addr,
+                                &crate::edition::links::tumbler_local_path(&csr.tumbler)
+                                    .split('.')
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_string(),
+                                origin,
+                                &csr.excerpt.chars().take(200).collect::<String>(),
                             );
-                            let notify_body = serde_json::json!({
-                                "target_work_id": work_hex,
-                                "origin_server_address": srv.public_address().unwrap_or("").to_string(),
-                                "origin_server_name": srv.server_name().to_string(),
-                                "origin_work_id": format!("{:04x}", origin),
-                                "origin_work_title": srv.works.get(&origin).map(|w| w.cached_title().to_string()).unwrap_or_default(),
-                                "excerpt": csr.excerpt.chars().take(200).collect::<String>(),
-                                "link_type": "cross-server",
-                            });
-                            tracing::info!(
-                                "Sending cross-server backlink notification to {}",
-                                notify_url
-                            );
-                            if let Err(e) = crate::server::server::http_post_json(
-                                &notify_url,
-                                &notify_body.to_string(),
-                                10,
-                            ) {
-                                tracing::warn!("Cross-server backlink notification failed: {}", e);
-                            }
                         }
                     }
                 }
@@ -1698,44 +2965,17 @@ fn dispatch_inner(
         WireRequest::LinkGet { link_id } => {
             let (origin, destination, link) = srv.get_link(link_id)?;
             srv.ensure_can_read(session_id, origin)?;
-            srv.ensure_can_read(session_id, destination)?;
-            let o_ref = link
-                .end_at("LeftEnd")
-                .map(super::protocol::HyperRefPayload::from_hyper_ref);
-            let d_ref = link
-                .end_at("RightEnd")
-                .map(super::protocol::HyperRefPayload::from_hyper_ref);
-            let (origin_archived, origin_title, origin_owner) = srv.link_endpoint_meta(origin);
-            let (destination_archived, destination_title, destination_owner) =
-                srv.link_endpoint_meta(destination);
-            let named_ends: Vec<(String, super::protocol::HyperRefPayload)> = link
-                .end_names()
-                .into_iter()
-                .filter_map(|name| {
-                    link.end_at(name).map(|hr| {
-                        (
-                            name.to_string(),
-                            super::protocol::HyperRefPayload::from_hyper_ref(hr),
-                        )
-                    })
-                })
-                .collect();
-            let link_types = link.link_types().to_vec();
-            Ok(ResponseValue::LinkInfo(super::protocol::LinkPayload {
+            if let Some(destination) = destination {
+                srv.ensure_can_read(session_id, destination)?;
+            }
+            Ok(ResponseValue::LinkInfo(build_link_payload(
+                srv,
                 link_id,
                 origin,
                 destination,
-                origin_ref: o_ref,
-                destination_ref: d_ref,
-                origin_archived,
-                origin_title,
-                origin_owner,
-                destination_archived,
-                destination_title,
-                destination_owner,
-                named_ends,
-                link_types,
-            }))
+                link,
+                None,
+            )))
         }
         WireRequest::LinkUpdate {
             link_id,
@@ -1748,8 +2988,8 @@ fn dispatch_inner(
                     .work(origin)
                     .map(|w| srv.check_edit_permission(session_id, w))
                     .unwrap_or(false);
-                let can_edit_destination = srv
-                    .work(destination)
+                let can_edit_destination = destination
+                    .and_then(|d| srv.work(d).ok())
                     .map(|w| srv.check_edit_permission(session_id, w))
                     .unwrap_or(false);
                 if !can_edit_origin && !can_edit_destination {
@@ -1812,8 +3052,8 @@ fn dispatch_inner(
                     .work(origin)
                     .map(|w| srv.check_edit_permission(session_id, w))
                     .unwrap_or(false);
-                let can_edit_destination = srv
-                    .work(destination)
+                let can_edit_destination = destination
+                    .and_then(|d| srv.work(d).ok())
                     .map(|w| srv.check_edit_permission(session_id, w))
                     .unwrap_or(false);
                 if !can_edit_origin && !can_edit_destination {
@@ -1832,33 +3072,17 @@ fn dispatch_inner(
             let all: Vec<_> = srv
                 .list_links_for_work(work_id)
                 .into_iter()
+                .filter(|&(link_id, _, _)| !srv.link_hidden_by_home_archive(link_id))
                 .filter_map(|(link_id, origin, destination)| {
                     let (_, _, link) = srv.get_link(link_id).ok()?;
-                    let o_ref = link
-                        .end_at("LeftEnd")
-                        .map(super::protocol::HyperRefPayload::from_hyper_ref);
-                    let d_ref = link
-                        .end_at("RightEnd")
-                        .map(super::protocol::HyperRefPayload::from_hyper_ref);
-                    let (origin_archived, origin_title, origin_owner) =
-                        srv.link_endpoint_meta(origin);
-                    let (destination_archived, destination_title, destination_owner) =
-                        srv.link_endpoint_meta(destination);
-                    Some(super::protocol::LinkPayload {
+                    Some(build_link_payload(
+                        srv,
                         link_id,
                         origin,
                         destination,
-                        origin_ref: o_ref,
-                        destination_ref: d_ref,
-                        origin_archived,
-                        origin_title,
-                        origin_owner,
-                        destination_archived,
-                        destination_title,
-                        destination_owner,
-                        named_ends: Vec::new(),
-                        link_types: link.link_types().to_vec(),
-                    })
+                        link,
+                        Some(work_id),
+                    ))
                 })
                 .collect();
             let total_count = all.len() as u64;
@@ -1872,6 +3096,33 @@ fn dispatch_inner(
                 has_more,
             })
         }
+        WireRequest::LinkCreateOpen {
+            origin,
+            origin_ref,
+            link_types,
+            home_document,
+        } => {
+            srv.ensure_authenticated(session_id)?;
+            srv.ensure_can_edit(session_id, origin)?;
+            let o_ref = origin_ref.map(|hr| hr.to_hyper_ref(origin));
+            let link_id =
+                srv.create_open_link(session_id, origin, o_ref, link_types, home_document)?;
+            Ok(ResponseValue::Id(link_id))
+        }
+        WireRequest::LinkEndorse { link_id } => {
+            srv.ensure_authenticated(session_id)?;
+            srv.link_endorse(session_id, link_id)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::LinkUnendorse { link_id } => {
+            srv.ensure_authenticated(session_id)?;
+            srv.link_unendorse(session_id, link_id)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::LinkEndorsements { link_id } => {
+            let endorsements = srv.link_endorsements(link_id)?;
+            Ok(ResponseValue::Json(serde_json::json!(endorsements)))
+        }
         WireRequest::LinkAddEnd {
             link_id,
             end_name,
@@ -1880,7 +3131,9 @@ fn dispatch_inner(
             srv.ensure_authenticated(session_id)?;
             let (origin, destination, _) = srv.get_link(link_id)?;
             srv.ensure_can_read(session_id, origin)?;
-            srv.ensure_can_read(session_id, destination)?;
+            if let Some(destination) = destination {
+                srv.ensure_can_read(session_id, destination)?;
+            }
             let hr = end_ref.to_hyper_ref(origin);
             srv.link_add_end(session_id, link_id, &end_name, hr)?;
             Ok(ResponseValue::Void)
@@ -1888,6 +3141,36 @@ fn dispatch_inner(
         WireRequest::LinkRemoveEnd { link_id, end_name } => {
             srv.ensure_authenticated(session_id)?;
             srv.link_remove_end(session_id, link_id, &end_name)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::LinkEndAddAttachment {
+            link_id,
+            end_name,
+            attachment,
+        } => {
+            srv.ensure_authenticated(session_id)?;
+            let (origin, destination, _) = srv.get_link(link_id)?;
+            srv.ensure_can_read(session_id, origin)?;
+            if let Some(destination) = destination {
+                srv.ensure_can_read(session_id, destination)?;
+            }
+            let hr = attachment.to_hyper_ref(attachment.work_context.unwrap_or(origin));
+            srv.link_end_add_attachment(session_id, link_id, &end_name, hr)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::LinkEndRemoveAttachment {
+            link_id,
+            end_name,
+            attachment,
+        } => {
+            srv.ensure_authenticated(session_id)?;
+            let (origin, destination, _) = srv.get_link(link_id)?;
+            srv.ensure_can_read(session_id, origin)?;
+            if let Some(destination) = destination {
+                srv.ensure_can_read(session_id, destination)?;
+            }
+            let hr = attachment.to_hyper_ref(attachment.work_context.unwrap_or(origin));
+            srv.link_end_remove_attachment(session_id, link_id, &end_name, &hr)?;
             Ok(ResponseValue::Void)
         }
         WireRequest::LinkSetTypes {
@@ -1898,18 +3181,58 @@ fn dispatch_inner(
             srv.link_set_types(session_id, link_id, link_types)?;
             Ok(ResponseValue::Void)
         }
-        WireRequest::LinkTypeRegister { type_id, name } => {
+        WireRequest::LinkSetRespondsTo {
+            link_id,
+            responds_to,
+        } => {
             srv.ensure_authenticated(session_id)?;
-            srv.register_link_type(type_id, name);
+            srv.link_set_responds_to(session_id, link_id, responds_to)?;
+            Ok(ResponseValue::Void)
+        }
+        WireRequest::LinkTypeRegister {
+            type_id,
+            name,
+            definition_work,
+        } => {
+            srv.ensure_authenticated(session_id)?;
+            srv.register_link_type_checked(session_id, type_id, name, definition_work)?;
             Ok(ResponseValue::Void)
         }
         WireRequest::LinkTypeList => {
             let types = srv
                 .list_link_types()
                 .into_iter()
-                .map(|(type_id, name)| super::protocol::LinkTypeInfoPayload { type_id, name })
+                .map(|(type_id, name)| super::protocol::LinkTypeInfoPayload {
+                    type_id,
+                    name,
+                    definition_work: srv.link_type_definition(type_id),
+                })
                 .collect();
             Ok(ResponseValue::LinkTypes(types))
+        }
+        WireRequest::LinkQuery {
+            from_spec,
+            to_spec,
+            type_ids,
+            home_spec,
+        } => {
+            let matches =
+                srv.link_query(session_id, &from_spec, &to_spec, &type_ids, &home_spec)?;
+            let entries: Vec<_> = matches
+                .into_iter()
+                .filter_map(|(link_id, origin, destination)| {
+                    let (_, _, link) = srv.get_link(link_id).ok()?;
+                    Some(build_link_payload(
+                        srv,
+                        link_id,
+                        origin,
+                        destination,
+                        link,
+                        None,
+                    ))
+                })
+                .collect();
+            Ok(ResponseValue::LinkList(entries))
         }
         WireRequest::FindExcerptPositions { work_id, excerpt } => {
             srv.ensure_can_read(session_id, work_id)?;
@@ -2008,6 +3331,61 @@ fn dispatch_inner(
                 })
                 .collect();
             Ok(ResponseValue::SharedRegions(payloads))
+        }
+        WireRequest::SharedCrumRegions { work_ids } => {
+            let mut ids: Vec<BeId> = Vec::new();
+            for id in &work_ids {
+                if !ids.contains(id) {
+                    ids.push(*id);
+                }
+            }
+            ids.truncate(8);
+            if ids.len() < 2 {
+                return Ok(ResponseValue::Json(serde_json::json!({ "regions": [] })));
+            }
+            for id in &ids {
+                srv.ensure_can_read(session_id, *id)?;
+            }
+            Ok(ResponseValue::Json(srv.shared_crum_regions(&ids)))
+        }
+        WireRequest::SpanKeyResolve { work_id, key } => {
+            srv.ensure_can_read(session_id, work_id)?;
+            Ok(ResponseValue::Json(srv.span_key_resolve(work_id, &key)))
+        }
+        WireRequest::CompoundFollowBack {
+            work_id,
+            local_char,
+        } => {
+            srv.ensure_can_read(session_id, work_id)?;
+            match srv.compound_follow_back(work_id, local_char as usize) {
+                Some((source_work, title, char)) => Ok(ResponseValue::Json(serde_json::json!({
+                    "status": "ok",
+                    "work_id": source_work,
+                    "title": title,
+                    "char": char,
+                }))),
+                None => Ok(ResponseValue::Json(serde_json::json!({
+                    "status": "none",
+                }))),
+            }
+        }
+        WireRequest::CompoundResolveSegments { work_id } => {
+            use crate::edition::compound_segment::SegmentRender;
+            srv.ensure_can_read(session_id, work_id)?;
+            let renders = srv.compound_resolve_segments(work_id);
+            let list: Vec<serde_json::Value> = renders
+                .iter()
+                .map(|r| {
+                    let kind = match r {
+                        SegmentRender::Text(_) => "text",
+                        SegmentRender::Image { .. } => "image",
+                        SegmentRender::Drifted { .. } => "drifted",
+                        SegmentRender::Placeholder { .. } => "placeholder",
+                    };
+                    serde_json::json!({ "kind": kind, "text": r.text() })
+                })
+                .collect();
+            Ok(ResponseValue::Json(serde_json::json!({ "renders": list })))
         }
         WireRequest::WorkDiffRegions { work_a, work_b } => {
             srv.ensure_can_read(session_id, work_a)?;
@@ -2154,7 +3532,9 @@ fn dispatch_inner(
             new_edition,
         } => {
             srv.ensure_authenticated(session_id)?;
-            let ed = new_edition.to_edition();
+            let ed = new_edition
+                .to_edition_checked(work_id)
+                .map_err(ServerError::InvalidArgument)?;
             let updated = srv.edition_rebind(session_id, work_id, position, ed)?;
             Ok(ResponseValue::Edition(EditionPayload::from_edition(
                 &updated,
@@ -2251,6 +3631,26 @@ fn dispatch_inner(
                 billed_bytes: cost.billed_bytes(),
                 method: format!("{:?}", cm).to_lowercase(),
             })
+        }
+        WireRequest::CrossServerSpanRefresh {
+            source_work,
+            update,
+        } => {
+            let payload = srv.cross_server_span_refresh(session_id, source_work, update)?;
+            Ok(ResponseValue::CrossServerSpanRefresh(payload))
+        }
+        WireRequest::TransclusionPlaceCrossServer {
+            dest_work,
+            cursor,
+            tumbler,
+            span_start,
+            span_end,
+            title_hint,
+        } => {
+            let payload = srv.transclusion_place_cross_server(
+                session_id, dest_work, cursor, &tumbler, span_start, span_end, title_hint,
+            )?;
+            Ok(ResponseValue::CrossServerTransclusion(payload))
         }
         WireRequest::ElementInsert {
             work_id,
@@ -2502,6 +3902,16 @@ fn dispatch_inner(
         }
         WireRequest::AttributionQueryResolved { work_id } => {
             srv.ensure_can_read(session_id, work_id)?;
+            // Same guard as the plain attribution_query arm: a work edited
+            // through the CRDT path may need materialization before its
+            // entries are readable. Without this, the resolved merge walks
+            // an empty entry list and silently drops every span.
+            if srv.crdt_needs_materialization(work_id) {
+                srv.crdt_materialize_any_session(work_id).map_err(|e| {
+                    tracing::warn!("attribution_query_resolved: materialize failed: {e}");
+                    crate::server::ServerError::Internal(e.to_string())
+                })?;
+            }
             let resolved = srv.resolve_inline_transclusions(work_id)?;
             for sr in &resolved.span_ranges {
                 srv.ensure_can_read(session_id, sr.source_work_id)?;
@@ -2991,27 +4401,31 @@ fn dispatch_inner(
             Ok(ResponseValue::GovernanceProposeResult { proposal })
         }
 
-        WireRequest::GovernancePrepare { vote } => {
+        WireRequest::GovernancePrepare { .. } => {
             if !srv.federation_is_enabled() {
                 return Err(crate::server::ServerError::InvalidArgument(
                     "federation not enabled".into(),
                 ));
             }
             srv.ensure_logged_in(session_id)?;
-            let phase = srv.governance_receive_prepare(vote);
+            // S2 fix: consensus votes are SERVER-to-server evidence —
+            // clients cannot inject votes claiming to be arbitrary
+            // members. This op now casts THIS server's own signed
+            // vote for the pending round (ops/testing convenience).
+            let phase = srv.governance_cast_own_vote(crate::server::federation::PbftPhase::Prepare);
             Ok(ResponseValue::GovernancePrepareResult {
                 phase: format!("{:?}", phase),
             })
         }
 
-        WireRequest::GovernanceCommit { vote } => {
+        WireRequest::GovernanceCommit { .. } => {
             if !srv.federation_is_enabled() {
                 return Err(crate::server::ServerError::InvalidArgument(
                     "federation not enabled".into(),
                 ));
             }
             srv.ensure_logged_in(session_id)?;
-            let phase = srv.governance_receive_commit(vote);
+            let phase = srv.governance_cast_own_vote(crate::server::federation::PbftPhase::Commit);
             Ok(ResponseValue::GovernanceCommitResult {
                 phase: format!("{:?}", phase),
             })
@@ -3046,6 +4460,7 @@ fn dispatch_inner(
                 ));
             }
             srv.ensure_logged_in(session_id)?;
+            let lifecycle = srv.governance_lifecycle_snapshot();
             Ok(ResponseValue::GovernanceStatusResult {
                 view: srv.governance_current_view(),
                 sequence: srv.governance_current_sequence(),
@@ -3054,6 +4469,7 @@ fn dispatch_inner(
                 is_leader: srv.governance_is_leader(),
                 leader_id: srv.governance_leader_id(),
                 pending: srv.governance_pending_round().is_some(),
+                lifecycle: serde_json::to_value(&lifecycle).unwrap_or(serde_json::Value::Null),
             })
         }
 
@@ -3157,7 +4573,12 @@ fn dispatch_inner(
 
         WireRequest::CrdtAwarenessGet { work_id } => {
             srv.ensure_logged_in(session_id)?;
-            let states = srv.crdt_get_awareness(work_id)?;
+            let mut states = srv.crdt_get_awareness(work_id)?;
+            // Never echo the requester their own presence: the state
+            // carries the SERVER-side masked SessionId, which clients
+            // cannot predict from their session_connect id — the
+            // self-echo rendered as a phantom "remote" caret.
+            states.retain(|s| s.session_id != session_id.as_u64());
             Ok(ResponseValue::CrdtAwarenessGetResult { states })
         }
 
@@ -3534,10 +4955,13 @@ fn dispatch_inner(
                         source_edition_info,
                     )| {
                         super::protocol::WorkListEntry {
+                            tumbler: String::new(),
+                            kind: String::new(),
                             work_id,
                             owner,
                             revision_count,
                             is_grabbed,
+                            char_count: 0,
                             title,
                             read_club,
                             is_source: true,
@@ -3548,6 +4972,7 @@ fn dispatch_inner(
                             is_starred: starred.contains(&work_id),
                             updated_at: None,
                             content_crum: None,
+                            preview: String::new(),
                         }
                     },
                 )
@@ -3602,6 +5027,17 @@ fn dispatch_inner(
             srv.ensure_can_read(session_id, work_id)?;
             srv.work_version_timeline(work_id)
         }
+        WireRequest::ReuseGraph {
+            source,
+            reuser,
+            direct_only,
+            offset,
+            limit,
+        } => {
+            let payload =
+                srv.reuse_graph_for_session(session_id, source, reuser, direct_only, offset, limit);
+            Ok(ResponseValue::ReuseGraphResult(payload))
+        }
 
         WireRequest::PassageComposition {
             work_id,
@@ -3639,9 +5075,12 @@ fn dispatch_inner(
                 total_works_matched,
             })
         }
-        WireRequest::SeedDemoAttribution { work_id } => {
+        WireRequest::SeedDemoAttribution {
+            work_id,
+            author_count,
+        } => {
             srv.ensure_authenticated(session_id)?;
-            srv.seed_demo_attribution(work_id)?;
+            srv.seed_demo_attribution(session_id, work_id, author_count)?;
             Ok(ResponseValue::Boolean(true))
         }
         #[cfg(feature = "serde")]
@@ -3724,11 +5163,154 @@ fn dispatch_inner(
             })
         }
         #[cfg(feature = "serde")]
+        #[cfg(feature = "serde")]
+        WireRequest::NetworkSetEnabled { enabled } => {
+            let new_val = srv.set_network_enabled(session_id, enabled)?;
+            Ok(ResponseValue::Boolean(new_val))
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::ExternalLinksSetEnabled { enabled } => {
+            let new_val = srv.set_external_links_enabled(session_id, enabled)?;
+            Ok(ResponseValue::Boolean(new_val))
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::WorkAdminDelete { work_id } => {
+            srv.work_delete_admin(session_id, work_id)?;
+            Ok(ResponseValue::Void)
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::AdminSessionKick { session_id: target } => {
+            srv.admin_session_kick(session_id, crate::server::session::SessionId::new(target))?;
+            Ok(ResponseValue::Void)
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::AdminClubsList => {
+            let clubs = srv.admin_clubs_list(session_id)?;
+            let payloads: Vec<super::protocol::AdminClubPayload> = clubs
+                .into_iter()
+                .map(|c| super::protocol::AdminClubPayload {
+                    be_id: c.be_id,
+                    name: c.name,
+                    display_name: c.display_name,
+                    is_personal: c.is_personal,
+                    is_verified: c.is_verified,
+                    member_count: c.member_count,
+                    works_owned: c.works_owned,
+                    is_system: c.is_system,
+                })
+                .collect();
+            Ok(ResponseValue::Json(
+                serde_json::json!({ "clubs": payloads }),
+            ))
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::AdminGrantAdmin { club_id } => {
+            srv.admin_grant_admin(session_id, club_id)?;
+            Ok(ResponseValue::Void)
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::AdminRevokeAdmin { club_id } => {
+            srv.admin_revoke_admin(session_id, club_id)?;
+            Ok(ResponseValue::Void)
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::AdminNetworkStatus => {
+            let status = srv.admin_network_status(session_id)?;
+            Ok(ResponseValue::Json(status))
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::AdminLicensePosture => {
+            // FR-156: descriptive only. The registry mirrors what this
+            // build compiled in; changing an opt-in stays in
+            // Cargo/config — never here.
+            let posture = srv.admin_license_posture(session_id)?;
+            Ok(ResponseValue::Json(posture))
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::AdminRateLimitGet => {
+            srv.ensure_admin(session_id)?;
+            let s = state.rate_limiter.get_stats();
+            Ok(ResponseValue::Json(serde_json::json!({
+                "get_limit": s.get_limit,
+                "default_get_limit": crate::server::rate_limiter::DEFAULT_GET_LIMIT,
+                "min_get_limit": crate::server::rate_limiter::MIN_GET_LIMIT,
+                "max_get_limit": crate::server::rate_limiter::MAX_GET_LIMIT,
+                "get_window_secs": s.get_window_secs,
+                "tracked_ips": s.tracked_ips,
+                "notify_limit": s.notify_limit,
+                "notify_window_secs": s.notify_window_secs,
+            })))
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::AdminRateLimitSet { get_limit } => {
+            srv.ensure_admin(session_id)?;
+            let (min, max) = (
+                crate::server::rate_limiter::MIN_GET_LIMIT,
+                crate::server::rate_limiter::MAX_GET_LIMIT,
+            );
+            if !(min..=max).contains(&get_limit) {
+                return Err(crate::server::ServerError::InvalidArgument(format!(
+                    "get_limit must be {}..={}",
+                    min, max
+                )));
+            }
+            state.rate_limiter.set_get_limit(get_limit);
+            tracing::warn!(
+                target: "xudanu::security",
+                event = "SECURITY:rate_limit_set",
+                get_limit,
+                "public-read rate limit set by admin session"
+            );
+            Ok(ResponseValue::Json(serde_json::json!({
+                "get_limit": state.rate_limiter.get_limit(),
+            })))
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::AdminServerProbe { server_key } => {
+            let probe = srv.admin_server_probe(session_id, server_key.as_str())?;
+            Ok(ResponseValue::Json(probe))
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::AdminAuditTail => {
+            let (lines, valid) = srv.admin_audit_tail(session_id)?;
+            let arr: Vec<serde_json::Value> =
+                lines.into_iter().map(serde_json::Value::String).collect();
+            Ok(ResponseValue::Json(serde_json::json!({
+                "lines": arr,
+                "chain_valid": valid,
+            })))
+        }
+        WireRequest::AdminSecurityLogVerify => {
+            let report = srv.admin_security_log_verify(session_id)?;
+            Ok(ResponseValue::Json(report))
+        }
+        #[cfg(feature = "serde")]
+        WireRequest::AdminEditPolicySet { policy } => {
+            let parsed = match policy.as_str() {
+                "owner-only" => crate::server::EditPolicy::OwnerOnly,
+                "public-sandbox" => crate::server::EditPolicy::PublicSandbox,
+                "frozen" => crate::server::EditPolicy::Frozen,
+                other => {
+                    return Err(crate::server::ServerError::InvalidArgument(format!(
+                        "unknown edit policy: {}",
+                        other
+                    )))
+                }
+            };
+            srv.set_edit_policy_admin(session_id, parsed)?;
+            Ok(ResponseValue::Void)
+        }
+
         WireRequest::CrossServerResolve {
             tumbler,
             content_hash_hex,
         } => {
             srv.ensure_session(session_id)?;
+            if !srv.network_enabled() {
+                return Err(crate::server::ServerError::Unauthorized(
+                    "Xudanu network is disabled on this server (single-player mode). Enable it in Settings to connect to other servers.".to_string(),
+                ));
+            }
             let hash_bytes = match crate::crypto::keys::hex_decode(&content_hash_hex) {
                 Ok(b) if b.len() == 32 => {
                     let mut arr = [0u8; 32];
@@ -3800,6 +5382,23 @@ fn dispatch_inner(
         #[cfg(feature = "serde")]
         WireRequest::FederatedSearch { query } => {
             srv.ensure_session(session_id)?;
+            // FR-41 S1: fan-outs cost the peers real work — a single
+            // session spamming federated_search is an amplifier
+            // vector. 10/minute per session.
+            if !state
+                .rate_limiter
+                .check_federated_search(session_id.as_u64())
+            {
+                tracing::warn!(
+                    target: "xudanu::security",
+                    session = session_id.as_u64(),
+                    event = "SECURITY:federated_search_rate_limited",
+                    "federated search rate limit exceeded"
+                );
+                return Err(ServerError::Unauthorized(
+                    "too many federated searches, wait a moment".into(),
+                ));
+            }
             let results = srv.federated_search(&query);
             Ok(ResponseValue::FederatedSearchResult { results })
         }
@@ -3845,15 +5444,38 @@ fn dispatch_inner(
                 link_type.clone(),
             );
             let local_title = srv.work_title(local_work_id).unwrap_or_default();
-            srv.send_backlink_notification(
-                remote_server_id,
-                &remote_tumbler,
-                local_work_id,
-                &local_title,
-                "",
-                &link_type,
-            );
-            Ok(ResponseValue::CrossServerLinkCreateResult { created: true })
+            // FR-40 sender feedback: notify synchronously and surface
+            // the definitive outcome to the creating user instead of
+            // fire-and-forget. Ok(None) = remote server not in the
+            // directory (no notification attempted).
+            let (remote_accepted, notify_error) = match srv
+                .send_backlink_notification_sync(
+                    remote_server_id,
+                    &remote_tumbler,
+                    local_work_id,
+                    &local_title,
+                    "",
+                    &link_type,
+                ) {
+                Ok(Some(_)) => (Some(true), None),
+                Ok(None) => (None, Some(format!(
+                    "remote server {} not in the server directory — the link is saved locally but the remote was not notified",
+                    remote_server_id
+                ))),
+                Err(e) => (Some(false), Some(e)),
+            };
+            if let Some(err) = &notify_error {
+                tracing::warn!(
+                    "Cross-server link notification outcome: accepted={:?} reason={}",
+                    remote_accepted,
+                    err
+                );
+            }
+            Ok(ResponseValue::CrossServerLinkCreateResult {
+                created: true,
+                remote_accepted,
+                notify_error,
+            })
         }
         #[cfg(feature = "serde")]
         WireRequest::CrossServerLinkList { work_id } => {
@@ -3916,6 +5538,30 @@ fn dispatch_inner(
                 })
             }
         }
+        WireRequest::BloomFilterGet { server_id } => {
+            srv.ensure_session(session_id)?;
+            let sid: u64 = server_id.parse().map_err(|_| {
+                crate::server::ServerError::InvalidArgument("invalid server_id".into())
+            })?;
+            let filter = srv.fetch_remote_bloom_filter(sid)?;
+            Ok(ResponseValue::BloomFilterResult {
+                bits: filter.bits_as_vec(),
+                num_hashes: filter.num_hashes(),
+                num_bits: filter.num_bits(),
+                item_count: filter.item_count(),
+                timestamp: filter.timestamp(),
+            })
+        }
+        WireRequest::BloomFilterCheck { server_id, work_id } => {
+            srv.ensure_session(session_id)?;
+            let sid: u64 = server_id.parse().map_err(|_| {
+                crate::server::ServerError::InvalidArgument("invalid server_id".into())
+            })?;
+            let filter = srv.fetch_remote_bloom_filter(sid)?;
+            Ok(ResponseValue::BloomFilterCheckResult {
+                present: filter.contains(&work_id.to_le_bytes()),
+            })
+        }
         #[cfg(feature = "serde")]
         WireRequest::FederationAttestationCreate {
             attestation_type,
@@ -3976,7 +5622,7 @@ fn dispatch_inner_read(
     srv: &Server,
     session_id: crate::server::SessionId,
     request: WireRequest,
-    state: &SharedState,
+    _state: &SharedState,
 ) -> Result<ResponseValue, crate::server::ServerError> {
     match request {
         WireRequest::SessionConnect => Ok(ResponseValue::Id(session_id.as_u64())),
@@ -4005,6 +5651,12 @@ fn dispatch_inner_read(
         }
         WireRequest::WorkGetEdition { work_id } => {
             srv.ensure_can_read(session_id, work_id)?;
+            if srv.has_stale_transclusion_cache(work_id) {
+                tracing::debug!(
+                    "[work_get_edition] stale transclusion caches on {:x}; EditionPayload serves resolved spans via resolve paths",
+                    work_id
+                );
+            }
             let ed = srv.work_edition(work_id)?;
             Ok(ResponseValue::Edition(EditionPayload::from_edition(&ed)))
         }
@@ -4112,10 +5764,13 @@ fn dispatch_inner_read(
                         source_edition_info,
                     )| {
                         super::protocol::WorkListEntry {
+                            tumbler: String::new(),
+                            kind: String::new(),
                             work_id,
                             owner,
                             revision_count,
                             is_grabbed,
+                            char_count: 0,
                             title,
                             read_club,
                             is_source,
@@ -4126,6 +5781,7 @@ fn dispatch_inner_read(
                             is_starred: starred.contains(&work_id),
                             updated_at: None,
                             content_crum: None,
+                            preview: String::new(),
                         }
                     },
                 )
@@ -4251,6 +5907,7 @@ fn dispatch_inner_read(
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     session_count: srv.session_count(),
                     work_count: srv.work_count(),
+                    archived_work_count: srv.archived_work_count(),
                     club_count: srv.club_count(),
                     edition_count: srv.edition_count(),
                     is_accepting_connections: srv.admin_is_accepting_connections(),
@@ -4265,6 +5922,7 @@ fn dispatch_inner_read(
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 session_count: srv.session_count(),
                 work_count: srv.work_count(),
+                archived_work_count: srv.archived_work_count(),
                 club_count: srv.club_count(),
                 edition_count: srv.edition_count(),
                 is_accepting_connections: srv.admin_is_accepting_connections(),
@@ -4304,12 +5962,16 @@ fn dispatch_inner_read(
                 }
                 total += 1;
                 if total > offset_val as u64 && entries.len() < limit_val {
+                    let text = ws.work().current_edition().to_text();
                     entries.push(super::protocol::WorkListEntry {
                         work_id: *id,
                         owner: ws.work().owner(),
                         revision_count: ws.work().revision_count(),
                         is_grabbed: ws.grabber().is_some(),
+                        char_count: text.len() as u64,
+                        kind: ws.work().kind().as_str().to_string(),
                         title: ws.cached_title().to_string(),
+                        tumbler: srv.work_xan_address(*id).unwrap_or_default(),
                         read_club,
                         is_source: ws.is_source(),
                         content_start_line: ws.content_start_line(),
@@ -4323,6 +5985,7 @@ fn dispatch_inner_read(
                             .current_edition()
                             .crum()
                             .map(|c| c.iter().map(|b| format!("{:02x}", b)).collect()),
+                        preview: preview_from_text(&text),
                     });
                 }
             }
@@ -4352,8 +6015,11 @@ fn dispatch_inner_read(
                         work_id,
                         owner,
                         revision_count,
+                        kind: String::new(),
                         is_grabbed,
+                        char_count: 0,
                         title: String::new(),
+                        tumbler: String::new(),
                         read_club,
                         is_source: false,
                         content_start_line: None,
@@ -4363,6 +6029,7 @@ fn dispatch_inner_read(
                         is_starred: starred.contains(&work_id),
                         updated_at: None,
                         content_crum: None,
+                        preview: String::new(),
                     }
                 })
                 .collect();
@@ -4380,44 +6047,17 @@ fn dispatch_inner_read(
         WireRequest::LinkGet { link_id } => {
             let (origin, destination, link) = srv.get_link(link_id)?;
             srv.ensure_can_read(session_id, origin)?;
-            srv.ensure_can_read(session_id, destination)?;
-            let o_ref = link
-                .end_at("LeftEnd")
-                .map(super::protocol::HyperRefPayload::from_hyper_ref);
-            let d_ref = link
-                .end_at("RightEnd")
-                .map(super::protocol::HyperRefPayload::from_hyper_ref);
-            let (origin_archived, origin_title, origin_owner) = srv.link_endpoint_meta(origin);
-            let (destination_archived, destination_title, destination_owner) =
-                srv.link_endpoint_meta(destination);
-            let named_ends: Vec<(String, super::protocol::HyperRefPayload)> = link
-                .end_names()
-                .into_iter()
-                .filter_map(|name| {
-                    link.end_at(name).map(|hr| {
-                        (
-                            name.to_string(),
-                            super::protocol::HyperRefPayload::from_hyper_ref(hr),
-                        )
-                    })
-                })
-                .collect();
-            let link_types = link.link_types().to_vec();
-            Ok(ResponseValue::LinkInfo(super::protocol::LinkPayload {
+            if let Some(destination) = destination {
+                srv.ensure_can_read(session_id, destination)?;
+            }
+            Ok(ResponseValue::LinkInfo(build_link_payload(
+                srv,
                 link_id,
                 origin,
                 destination,
-                origin_ref: o_ref,
-                destination_ref: d_ref,
-                origin_archived,
-                origin_title,
-                origin_owner,
-                destination_archived,
-                destination_title,
-                destination_owner,
-                named_ends,
-                link_types,
-            }))
+                link,
+                None,
+            )))
         }
         WireRequest::LinkListForWork {
             work_id,
@@ -4428,33 +6068,17 @@ fn dispatch_inner_read(
             let all: Vec<_> = srv
                 .list_links_for_work(work_id)
                 .into_iter()
+                .filter(|&(link_id, _, _)| !srv.link_hidden_by_home_archive(link_id))
                 .filter_map(|(link_id, origin, destination)| {
                     let (_, _, link) = srv.get_link(link_id).ok()?;
-                    let o_ref = link
-                        .end_at("LeftEnd")
-                        .map(super::protocol::HyperRefPayload::from_hyper_ref);
-                    let d_ref = link
-                        .end_at("RightEnd")
-                        .map(super::protocol::HyperRefPayload::from_hyper_ref);
-                    let (origin_archived, origin_title, origin_owner) =
-                        srv.link_endpoint_meta(origin);
-                    let (destination_archived, destination_title, destination_owner) =
-                        srv.link_endpoint_meta(destination);
-                    Some(super::protocol::LinkPayload {
+                    Some(build_link_payload(
+                        srv,
                         link_id,
                         origin,
                         destination,
-                        origin_ref: o_ref,
-                        destination_ref: d_ref,
-                        origin_archived,
-                        origin_title,
-                        origin_owner,
-                        destination_archived,
-                        destination_title,
-                        destination_owner,
-                        named_ends: Vec::new(),
-                        link_types: link.link_types().to_vec(),
-                    })
+                        link,
+                        Some(work_id),
+                    ))
                 })
                 .collect();
             let total_count = all.len() as u64;
@@ -4468,11 +6092,39 @@ fn dispatch_inner_read(
                 has_more,
             })
         }
+        WireRequest::LinkQuery {
+            from_spec,
+            to_spec,
+            type_ids,
+            home_spec,
+        } => {
+            let matches =
+                srv.link_query(session_id, &from_spec, &to_spec, &type_ids, &home_spec)?;
+            let entries: Vec<_> = matches
+                .into_iter()
+                .filter_map(|(link_id, origin, destination)| {
+                    let (_, _, link) = srv.get_link(link_id).ok()?;
+                    Some(build_link_payload(
+                        srv,
+                        link_id,
+                        origin,
+                        destination,
+                        link,
+                        None,
+                    ))
+                })
+                .collect();
+            Ok(ResponseValue::LinkList(entries))
+        }
         WireRequest::LinkTypeList => {
             let types = srv
                 .list_link_types()
                 .into_iter()
-                .map(|(type_id, name)| super::protocol::LinkTypeInfoPayload { type_id, name })
+                .map(|(type_id, name)| super::protocol::LinkTypeInfoPayload {
+                    type_id,
+                    name,
+                    definition_work: srv.link_type_definition(type_id),
+                })
                 .collect();
             Ok(ResponseValue::LinkTypes(types))
         }
@@ -4557,29 +6209,19 @@ fn dispatch_inner_read(
         }
 
         WireRequest::ResolveInlineTransclusions { work_id } => {
-            srv.ensure_can_read(session_id, work_id)?;
-            let result = srv.resolve_inline_transclusions(work_id)?;
-            for sr in &result.span_ranges {
-                srv.ensure_can_read(session_id, sr.source_work_id)?;
-            }
-            Ok(ResponseValue::ResolveInlineTransclusionsResult {
-                text: result.text,
-                span_ranges: result
-                    .span_ranges
-                    .iter()
-                    .map(SpanRangePayload::from_span_range)
-                    .collect(),
-                source_titles: result.source_titles,
-            })
+            // Materializing resolver — handled on the mutable dispatch
+            // path (materialize_virtual_elements writes).
+            let _ = work_id;
+            return Err(ServerError::Internal(
+                "resolve_inline_transclusions requires the mutable dispatch path".into(),
+            ));
         }
         WireRequest::AttributionQueryResolved { work_id } => {
-            srv.ensure_can_read(session_id, work_id)?;
-            let resolved = srv.resolve_inline_transclusions(work_id)?;
-            for sr in &resolved.span_ranges {
-                srv.ensure_can_read(session_id, sr.source_work_id)?;
-            }
-            let spans = srv.attribution_query_resolved(work_id)?;
-            Ok(ResponseValue::AttributionQueryResult { spans })
+            // Materializing resolver — handled on the mutable dispatch path.
+            let _ = work_id;
+            return Err(ServerError::Internal(
+                "attribution_query_resolved requires the mutable dispatch path".into(),
+            ));
         }
         WireRequest::AdminServerHealth => {
             let health = srv.server_health();
@@ -4715,6 +6357,7 @@ fn dispatch_inner_read(
                 ));
             }
             srv.ensure_logged_in(session_id)?;
+            let lifecycle = srv.governance_lifecycle_snapshot();
             Ok(ResponseValue::GovernanceStatusResult {
                 view: srv.governance_current_view(),
                 sequence: srv.governance_current_sequence(),
@@ -4723,6 +6366,7 @@ fn dispatch_inner_read(
                 is_leader: srv.governance_is_leader(),
                 leader_id: srv.governance_leader_id(),
                 pending: srv.governance_pending_round().is_some(),
+                lifecycle: serde_json::to_value(&lifecycle).unwrap_or(serde_json::Value::Null),
             })
         }
         WireRequest::CrdtSyncDiff {
@@ -4750,7 +6394,12 @@ fn dispatch_inner_read(
         }
         WireRequest::CrdtAwarenessGet { work_id } => {
             srv.ensure_logged_in(session_id)?;
-            let states = srv.crdt_get_awareness(work_id)?;
+            let mut states = srv.crdt_get_awareness(work_id)?;
+            // Never echo the requester their own presence: the state
+            // carries the SERVER-side masked SessionId, which clients
+            // cannot predict from their session_connect id — the
+            // self-echo rendered as a phantom "remote" caret.
+            states.retain(|s| s.session_id != session_id.as_u64());
             Ok(ResponseValue::CrdtAwarenessGetResult { states })
         }
         WireRequest::AttributionVerify {
@@ -4854,6 +6503,17 @@ fn dispatch_inner_read(
         WireRequest::WorkVersionTimeline { work_id } => {
             srv.ensure_can_read(session_id, work_id)?;
             srv.work_version_timeline(work_id)
+        }
+        WireRequest::ReuseGraph {
+            source,
+            reuser,
+            direct_only,
+            offset,
+            limit,
+        } => {
+            let payload =
+                srv.reuse_graph_for_session(session_id, source, reuser, direct_only, offset, limit);
+            Ok(ResponseValue::ReuseGraphResult(payload))
         }
         WireRequest::GlobalTextSearch { query, max_results } => {
             srv.ensure_session(session_id)?;
@@ -5041,6 +6701,175 @@ mod tests {
         })
     }
 
+    #[test]
+    fn dispatch_compound_resolve_segments_returns_renders() {
+        let state = make_state();
+        let sid = owned_session(&state);
+
+        // Source work + empty compound, then the placement hook
+        // (mirrors server.rs compound tests) derives keyed segments.
+        let (src, compound) = state.server.with_server(|srv| {
+            let src = srv
+                .create_work(sid, Edition::from_text("alpha quote here\nomega"))
+                .unwrap();
+            let compound = srv.create_work(sid, Edition::from_text("")).unwrap();
+            (src, compound)
+        });
+        state.server.with_server(|srv| {
+            use crate::edition::compound::{CompoundEdition, CompoundElement, CompoundSpan};
+            let mut ed = CompoundEdition::empty();
+            ed.push(CompoundElement::Text {
+                content: "Header\n".into(),
+            });
+            ed.push(CompoundElement::Span {
+                span: CompoundSpan::new(src, 0, 16),
+            });
+            ed.push(CompoundElement::Text {
+                content: "\nFooter".into(),
+            });
+            srv.set_compound_edition(compound, ed, sid).unwrap();
+        });
+
+        let resp = dispatch(
+            &state,
+            sid,
+            WireRequest::CompoundResolveSegments { work_id: compound },
+        )
+        .unwrap();
+        match resp {
+            ResponseValue::Json(v) => {
+                let renders = v.get("renders").and_then(|r| r.as_array()).unwrap();
+                assert!(!renders.is_empty(), "placement hook derives segments");
+                let joined = renders
+                    .iter()
+                    .map(|r| r.get("text").and_then(|t| t.as_str()).unwrap_or(""))
+                    .collect::<String>();
+                assert!(
+                    joined.contains("Header"),
+                    "authored text renders: {joined:?}"
+                );
+                assert!(
+                    joined.contains("alpha quote here"),
+                    "transcluded span resolves against live source: {joined:?}"
+                );
+                assert!(
+                    joined.contains("Footer"),
+                    "trailing authored text renders: {joined:?}"
+                );
+                for r in renders {
+                    let kind = r.get("kind").and_then(|k| k.as_str()).unwrap();
+                    assert!(
+                        matches!(kind, "text" | "image" | "drifted" | "placeholder"),
+                        "render kind must be one of the four: {kind}"
+                    );
+                }
+            }
+            other => panic!("expected Json response, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn dispatch_compound_resolve_segments_unknown_work_errors() {
+        // Works are world-readable by default, so the negative path is
+        // a nonexistent work: must surface WorkNotFound, not panic or
+        // silently return empty renders.
+        let state = make_state();
+        let sid = public_session(&state);
+        let resp = dispatch(
+            &state,
+            sid,
+            WireRequest::CompoundResolveSegments { work_id: 999_999 },
+        );
+        assert!(resp.is_err());
+    }
+
+    #[test]
+    fn frozen_policy_blocks_mutations_for_non_admin() {
+        let state = make_state();
+        // A fully logged-in public session: denials below are policy
+        // driven, not auth driven.
+        let sid = public_session(&state);
+
+        state.server.with_server(|srv| {
+            srv.set_edit_policy(crate::server::EditPolicy::Frozen);
+        });
+
+        // Identity creation: denied (the flood vector).
+        assert!(dispatch(
+            &state,
+            sid,
+            WireRequest::ClubCreatePersonal {
+                display_name: "Vandal".into(),
+                password: Some(vec![b'x'; 16]),
+            },
+        )
+        .is_err());
+
+        // Work creation: denied.
+        assert!(dispatch(
+            &state,
+            sid,
+            WireRequest::WorkCreate {
+                edition: crate::server::transport::protocol::EditionPayload::from_edition(
+                    &crate::edition::Edition::from_text("graffiti"),
+                ),
+            },
+        )
+        .is_err());
+
+        // Reads: unaffected — the museum is open.
+        assert!(dispatch(
+            &state,
+            sid,
+            WireRequest::WorkList {
+                offset: None,
+                limit: None
+            }
+        )
+        .is_ok());
+
+        // Build the exhibit while unfrozen, then freeze.
+        let wid = state.server.with_server(|srv| {
+            srv.set_edit_policy(crate::server::EditPolicy::PublicSandbox);
+            let wid = srv
+                .create_work(sid, crate::edition::Edition::from_text("exhibit"))
+                .unwrap();
+            srv.work_publish(sid, wid).unwrap();
+            srv.set_edit_policy(crate::server::EditPolicy::Frozen);
+            wid
+        });
+
+        // Link creation (the link-storm vector): denied.
+        assert!(dispatch(
+            &state,
+            sid,
+            WireRequest::LinkCreate {
+                origin: wid,
+                destination: wid,
+                origin_ref: None,
+                destination_ref: None,
+                link_types: vec![],
+                home_document: None,
+            },
+        )
+        .is_err());
+
+        // Admin bypass: grant, mutate, toggle back (the open house).
+        state.server.with_server(|srv| {
+            srv.grant_admin_authority(sid).unwrap();
+        });
+        assert!(dispatch(
+            &state,
+            sid,
+            WireRequest::AdminEditPolicySet {
+                policy: "owner-only".into(),
+            },
+        )
+        .is_ok());
+        let policy = state.server.with_server(|srv| srv.edit_policy());
+        assert_eq!(policy, crate::server::EditPolicy::OwnerOnly);
+    }
+
     // ── Read-only operations (no auth required) ──
 
     #[test]
@@ -5100,6 +6929,30 @@ mod tests {
                 );
             }
             other => panic!("expected LinkTypes, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn dispatch_reuse_graph_roundtrip() {
+        let state = make_state();
+        let sid = fresh_session(&state);
+        let result = dispatch(
+            &state,
+            sid,
+            WireRequest::ReuseGraph {
+                source: None,
+                reuser: None,
+                direct_only: false,
+                offset: 0,
+                limit: 0,
+            },
+        );
+        match result {
+            Ok(ResponseValue::ReuseGraphResult(payload)) => {
+                assert_eq!(payload.total, 0);
+                assert!(payload.edges.is_empty());
+            }
+            other => panic!("expected ReuseGraphResult, got {:?}", other),
         }
     }
 

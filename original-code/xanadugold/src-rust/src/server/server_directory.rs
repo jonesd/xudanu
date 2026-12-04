@@ -17,19 +17,19 @@ pub struct DirectoryEntry {
     pub discovered: String,
     pub referred_by: Option<u64>,
     pub last_seen: Option<u64>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub quarantined: bool,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub quarantined_at: Option<u64>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub first_seen: Option<u64>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub successful_resolutions: u64,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub last_success: Option<u64>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub last_failure: Option<u64>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub consecutive_failures: u32,
 }
 
@@ -58,6 +58,11 @@ impl ServerDirectory {
 
     pub fn remove(&mut self, server_id: u64) -> bool {
         self.servers.remove(&server_id.to_string()).is_some()
+    }
+
+    /// Stable map key (the HashMap key: server_id as string).
+    pub fn get_by_key(&self, key: &str) -> Option<&DirectoryEntry> {
+        self.servers.get(key)
     }
 
     pub fn get(&self, server_id: u64) -> Option<&DirectoryEntry> {

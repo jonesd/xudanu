@@ -1,10 +1,28 @@
 [package]
 name = "xudanu"
-version = "1.3.0"
+version = "1.22.6"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["David Jones <david@dgjones.info>"]
 description = "Hypertext document store with collaborative CRDT editing"
+readme = "README.md"
+keywords = ["hypertext", "xanadu", "transclusion", "mcp", "crdt"]
+categories = ["text-processing"]
+# Never package data dirs (untracked-but-not-ignored files ship by
+# default) or local tool state.
+exclude = ["data.backup-*", "data", ".opencode", "docs/screenshots"]
+
+# Persistence bug pattern detection: the lints below catch the patterns
+# that caused 13 data-loss bugs (see docs/dev/bug-pattern-catalog.md).
+# They deny at the compiler level — the pattern-scan.sh script catches
+# what the compiler can't see.
+[lints.rust]
+unused_must_use = "warn"  # warn — pattern-scan.sh catches critical instances
+
+[lints.clippy]
+# Pattern 1: silent I/O failure — warn (not deny) because some
+# let _ = sites are legitimately safe (cleanup, fire-and-forget)
+let_underscore_must_use = "warn"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -14,20 +32,54 @@ name = "xudanu-server"
 required-features = ["server"]
 
 [[bin]]
+name = "xudanu-robots"
+required-features = ["server"]
+path = "src/bin/xudanu-robots.rs"
+
+[[bin]]
 name = "xudanu-cli"
 required-features = ["server"]
 
+[[bin]]
+name = "migrate_manifest"
+required-features = ["server"]
+
+[[bin]]
+name = "chunk_validator"
+required-features = ["server"]
+
+[[bin]]
+name = "xudanu-mcp"
+required-features = ["server"]
+path = "src/bin/xudanu-mcp.rs"
+
+[[bin]]
+name = "xudanu-verify"
+required-features = ["server"]
+path = "src/bin/xudanu-verify.rs"
+
 [features]
 default = []
-wasm = ["wasm-bindgen", "console_error_panic_hook", "serde", "serde_json", "js-sys"]
-server = ["tokio", "axum", "postcard", "tracing", "tracing-subscriber", "tracing-appender", "serde", "serde_json", "futures-util", "tokio-tungstenite", "chacha20poly1305", "x25519-dalek", "ed25519-dalek", "sha2", "hmac", "hkdf", "argon2", "subtle", "rand", "zeroize", "mime_guess", "axum-server", "rustls-pemfile", "rustls", "ring", "base64", "reqwest", "oauth2", "webpki-roots", "hex", "epub", "cli-epub-to-text", "image", "oxipng"]
+engine = ["serde", "serde_json", "postcard", "tracing", "sha2", "hex"]
+wasm = ["wasm-bindgen", "console_error_panic_hook", "serde", "serde_json", "js-sys", "engine"]
+server = ["engine", "tokio", "axum", "postcard", "tracing", "tracing-subscriber", "tracing-appender", "serde", "serde_json", "futures-util", "tokio-tungstenite", "chacha20poly1305", "x25519-dalek", "ed25519-dalek", "sha2", "hmac", "hkdf", "argon2", "subtle", "rand", "zeroize", "mime_guess", "axum-server", "rustls-pemfile", "rustls", "ring", "base64", "reqwest", "oauth2", "webpki-roots", "hex", "image", "oxipng", "fs4", "zip", "quick-xml"]
+# EPUB import is in-house (src/server/epub.rs) on zip 9 + quick-xml,
+# both MIT — no GPL terms.
+# The heif feature is a real opt-in: it links the LGPL-3.0-or-later
+# libheif C library into the binary (via MIT libheif-rs bindings),
+# opting the OPERATOR's build into LGPL terms for that code. Both
+# states are disclosed by the license posture registry
+# (src/server/license.rs, FR-156).
 heif = ["libheif-rs"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dependencies]
 blake3 = "1"
+unicode-normalization = "0.1"
+zip = { version = "9", optional = true }
+quick-xml = { version = "0.41", optional = true, features = ["escape-html"] }
 chrono = { version = "0.4", features = ["serde"] }
 wasm-bindgen = { version = "0.2", optional = true }
 console_error_panic_hook = { version = "0.1", optional = true }
@@ -42,16 +94,17 @@ tracing = { version = "0.1", optional = true }
 futures-util = { version = "0.3", optional = true }
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
 tracing-appender = { version = "0.2", optional = true }
-tokio-tungstenite = { version = "0.29", optional = true }
+tokio-tungstenite = { version = "0.29", optional = true, features = ["rustls-tls-webpki-roots"] }
 chacha20poly1305 = { version = "0.10", optional = true }
-x25519-dalek = { version = "2.0", features = ["static_secrets"], optional = true }
-ed25519-dalek = { version = "2.1", features = ["rand_core"], optional = true }
+x25519-dalek = { version = "3.0", features = ["static_secrets"], optional = true }
+ed25519-dalek = { version = "3.0", optional = true }
 sha2 = { version = "0.10", optional = true }
 hmac = { version = "0.12", optional = true }
 hkdf = { version = "0.12", optional = true }
 argon2 = { version = "0.5", optional = true }
 subtle = { version = "2.5", optional = true }
 rand = { version = "0.8", optional = true }
+anyhow = "1"
 zeroize = { version = "1.8", features = ["derive"], optional = true }
 mime_guess = { version = "2.0.5", optional = true }
 tokio-rustls = { version = "0.26", optional = true }
@@ -62,15 +115,16 @@ ring = { version = "0.17", optional = true }
 base64 = { version = "0.22", optional = true }
 reqwest = { version = "0.12", features = ["rustls-tls", "json", "blocking"], default-features = false, optional = true }
 oauth2 = { version = "5", optional = true }
-webpki-roots = { version = "0.26", optional = true }
+webpki-roots = { version = "1.0", optional = true }
 hex = { version = "0.4", optional = true }
-epub = { version = "2.1", optional = true }
-cli-epub-to-text = { version = "0.1", optional = true }
+fs4 = { version = "1.1", optional = true }
 image = { version = "0.25", optional = true, features = ["webp", "png", "jpeg", "gif", "bmp"] }
-oxipng = { version = "9", optional = true, default-features = false }
+oxipng = { version = "10", optional = true, default-features = false }
 libheif-rs = { version = "2", optional = true, features = ["image"] }
+ammonia = "4.1.4"
 
 [dev-dependencies]
+zip = "9"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.29", features = ["__rustls-tls"] }
  futures-util = "0.3"
@@ -96,4 +150,17 @@ required-features = ["server"]
 [[bench]]
 name = "dispatch_bench"
 harness = false
+required-features = ["server"]
+
+[[bin]]
+name = "xudanu-bench"
+required-features = ["server"]
+
+
+[[bin]]
+name = "xps-bench"
+required-features = ["server"]
+
+[[bin]]
+name = "link-memory-analysis"
 required-features = ["server"]

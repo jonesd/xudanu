@@ -1,3 +1,5 @@
+// Derived from Udanax Gold (Xanadu 92.1), released 1999 under the MIT/X11
+// license — see NOTICE and THIRD_PARTY_LICENSES/udanax_gold.txt.
 use super::edition::Edition;
 use super::range_element::RangeElement;
 use super::xn_region::XnRegion;
@@ -306,6 +308,12 @@ pub struct HyperRef {
     start_position: Option<i64>,
     end_position: Option<i64>,
     cross_server_ref: Option<CrossServerRef>,
+    /// Phase D (tumbler link targets): the end's permanent address —
+    /// the target work's creation-stamped tumbler with span elements
+    /// appended, in wire format (`"alice.com".2.1.1004.15.42`).
+    /// Authoritative when present; `work_context` is the local
+    /// fast-path cache and is remapped freely (e.g. on replication).
+    origin_tumbler: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -427,6 +435,11 @@ impl CrossServerRef {
         self
     }
 
+    pub fn with_origin_server_address(mut self, addr: impl Into<String>) -> Self {
+        self.origin_server_address = Some(addr.into());
+        self
+    }
+
     pub fn with_server_sig(mut self, sig: Vec<u8>) -> Self {
         self.origin_server_sig = sig;
         self
@@ -497,8 +510,22 @@ impl CrossServerRef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HyperRefKind {
-    Single { excerpt: Option<Edition> },
-    Multi { refs: Vec<HyperRef> },
+    Single {
+        excerpt: Option<Edition>,
+    },
+    Multi {
+        refs: Vec<HyperRef>,
+    },
+    /// FR-40 Story 7: an attachment targeting another LINK —
+    /// commenting on a connection. Gold needed no variant (links
+    /// are works, so a Single's workContext could point at a link
+    /// work); ours are not works, so the TYPE carries the
+    /// discriminator — link BeIds and work BeIds occupy overlapping
+    /// numeric ranges (link_counter is 0-based, GrandMap works
+    /// 1000-based) and must not be confused.
+    LinkAttachment {
+        link_id: u64,
+    },
 }
 
 impl HyperRef {
@@ -517,6 +544,7 @@ impl HyperRef {
             start_position: None,
             end_position: None,
             cross_server_ref: None,
+            origin_tumbler: None,
         }
     }
 
@@ -535,6 +563,7 @@ impl HyperRef {
             start_position: None,
             end_position: None,
             cross_server_ref: None,
+            origin_tumbler: None,
         }
     }
 
@@ -550,10 +579,40 @@ impl HyperRef {
         matches!(self.kind, HyperRefKind::Multi { .. })
     }
 
+    pub fn is_link_attachment(&self) -> bool {
+        matches!(self.kind, HyperRefKind::LinkAttachment { .. })
+    }
+
+    /// The targeted link id for a LinkAttachment ref (FR-40 S7).
+    pub fn link_attachment_target(&self) -> Option<u64> {
+        match &self.kind {
+            HyperRefKind::LinkAttachment { link_id } => Some(*link_id),
+            _ => None,
+        }
+    }
+
+    /// Constructor (FR-40 S7): an attachment targeting another link.
+    /// The home document, when the target link has one, is the
+    /// natural rendering context — carried via work_context.
+    pub fn link_attachment(link_id: u64, home_context: Option<u64>) -> Self {
+        HyperRef {
+            kind: HyperRefKind::LinkAttachment { link_id },
+            work_context: home_context,
+            original_context: None,
+            path_context: None,
+            provenance_chain: Vec::new(),
+            start_position: None,
+            end_position: None,
+            cross_server_ref: None,
+            origin_tumbler: None,
+        }
+    }
+
     pub fn excerpt(&self) -> Option<&Edition> {
         match &self.kind {
             HyperRefKind::Single { excerpt } => excerpt.as_ref(),
             HyperRefKind::Multi { .. } => None,
+            HyperRefKind::LinkAttachment { .. } => None,
         }
     }
 
@@ -561,11 +620,38 @@ impl HyperRef {
         match &self.kind {
             HyperRefKind::Single { .. } => &[],
             HyperRefKind::Multi { refs } => refs,
+            HyperRefKind::LinkAttachment { .. } => &[],
         }
     }
 
     pub fn work_context(&self) -> Option<u64> {
         self.work_context
+    }
+
+    /// Phase D: the end's permanent address (wire-format string),
+    /// stamped at creation from the target work's tumbler. See
+    /// `HyperRef.origin_tumbler`.
+    pub fn origin_tumbler(&self) -> Option<&str> {
+        self.origin_tumbler.as_deref()
+    }
+
+    pub fn set_link_attachment_target(&mut self, new_target: u64) {
+        if let crate::edition::links::HyperRefKind::LinkAttachment { link_id } = &mut self.kind {
+            *link_id = new_target;
+        }
+    }
+
+    pub fn with_origin_tumbler(&self, tumbler: Option<String>) -> Self {
+        let mut hr = self.clone();
+        hr.origin_tumbler = tumbler;
+        hr
+    }
+
+    /// FR-67: remap this end's target to a different work (same
+    /// positions — identical text, spans carry over verbatim).
+    pub fn remap_work_context(&mut self, new_work: u64) {
+        self.work_context = Some(new_work);
+        self.origin_tumbler = None; // stale address of the old work
     }
 
     pub fn original_context(&self) -> Option<u64> {
@@ -598,6 +684,7 @@ impl HyperRef {
             start_position: self.start_position,
             end_position: self.end_position,
             cross_server_ref: Some(csr),
+            origin_tumbler: self.origin_tumbler.clone(),
         }
     }
 
@@ -619,6 +706,7 @@ impl HyperRef {
             start_position: self.start_position,
             end_position: self.end_position,
             cross_server_ref: self.cross_server_ref.clone(),
+            origin_tumbler: self.origin_tumbler.clone(),
         }
     }
 
@@ -634,6 +722,7 @@ impl HyperRef {
             start_position: self.start_position,
             end_position: self.end_position,
             cross_server_ref: self.cross_server_ref.clone(),
+            origin_tumbler: self.origin_tumbler.clone(),
         }
     }
 
@@ -647,6 +736,7 @@ impl HyperRef {
             start_position: self.start_position,
             end_position: self.end_position,
             cross_server_ref: self.cross_server_ref.clone(),
+            origin_tumbler: self.origin_tumbler.clone(),
         }
     }
 
@@ -660,6 +750,7 @@ impl HyperRef {
             start_position: self.start_position,
             end_position: self.end_position,
             cross_server_ref: self.cross_server_ref.clone(),
+            origin_tumbler: self.origin_tumbler.clone(),
         }
     }
 
@@ -673,6 +764,7 @@ impl HyperRef {
             start_position: self.start_position,
             end_position: self.end_position,
             cross_server_ref: self.cross_server_ref.clone(),
+            origin_tumbler: self.origin_tumbler.clone(),
         }
     }
 
@@ -686,6 +778,7 @@ impl HyperRef {
             start_position: start,
             end_position: end,
             cross_server_ref: self.cross_server_ref.clone(),
+            origin_tumbler: self.origin_tumbler.clone(),
         }
     }
 
@@ -695,6 +788,12 @@ impl HyperRef {
     pub fn tumbler_address(&self) -> Option<super::tumbler::XudanuTumbler> {
         if let Some(csr) = &self.cross_server_ref {
             return Some(csr.parsed_tumbler());
+        }
+        if let Some(t) = &self.origin_tumbler {
+            let parsed = super::tumbler::XudanuTumbler::parse(t);
+            if !parsed.path().is_empty() {
+                return Some(parsed);
+            }
         }
         let work_id = self.work_context?;
         let start = self.start_position.unwrap_or(0);
@@ -740,9 +839,10 @@ impl HyperRef {
                     start_position: self.start_position,
                     end_position: self.end_position,
                     cross_server_ref: self.cross_server_ref.clone(),
+                    origin_tumbler: self.origin_tumbler.clone(),
                 }
             }
-            HyperRefKind::Single { .. } => self.clone(),
+            HyperRefKind::Single { .. } | HyperRefKind::LinkAttachment { .. } => self.clone(),
         }
     }
 
@@ -760,9 +860,10 @@ impl HyperRef {
                     start_position: self.start_position,
                     end_position: self.end_position,
                     cross_server_ref: self.cross_server_ref.clone(),
+                    origin_tumbler: self.origin_tumbler.clone(),
                 }
             }
-            HyperRefKind::Single { .. } => self.clone(),
+            HyperRefKind::Single { .. } | HyperRefKind::LinkAttachment { .. } => self.clone(),
         }
     }
 
@@ -784,6 +885,7 @@ impl HyperRef {
                     start_position: self.start_position,
                     end_position: self.end_position,
                     cross_server_ref: self.cross_server_ref.clone(),
+                    origin_tumbler: self.origin_tumbler.clone(),
                 }
             }
             _ => self.clone(),
@@ -807,6 +909,7 @@ impl HyperRef {
                     start_position: self.start_position,
                     end_position: self.end_position,
                     cross_server_ref: self.cross_server_ref.clone(),
+                    origin_tumbler: self.origin_tumbler.clone(),
                 }
             }
             _ => self.clone(),
@@ -830,6 +933,7 @@ impl HyperRef {
                     start_position: self.start_position,
                     end_position: self.end_position,
                     cross_server_ref: self.cross_server_ref.clone(),
+                    origin_tumbler: self.origin_tumbler.clone(),
                 }
             }
             _ => self.clone(),
@@ -851,6 +955,8 @@ impl HyperRef {
                     result.extend(r.referenced_content());
                 }
             }
+            // A link attachment references no content spans.
+            HyperRefKind::LinkAttachment { .. } => {}
         }
         result
     }
@@ -860,7 +966,14 @@ const LINK_TYPES_KEY: &str = "LinkTypes";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HyperLink {
-    ends: HashMap<String, HyperRef>,
+    /// FR-40 Story 6: each named end is a SET of attachments
+    /// (Gold's FeMultiRef — a MultiRef:Refs sub-edition in IDSpace,
+    /// an unordered set). A single-span end is a one-element set;
+    /// legacy links are singletons by construction. An end must
+    /// hold at least one attachment (Gold's check: every non-type
+    /// key holds a ref) — removing the last attachment removes the
+    /// end.
+    ends: HashMap<String, Vec<HyperRef>>,
     link_types: Vec<u64>,
 }
 
@@ -874,26 +987,44 @@ impl HyperLink {
 
     pub fn make(types: Vec<u64>, left_end: HyperRef, right_end: HyperRef) -> Self {
         let mut ends = HashMap::new();
-        ends.insert("LeftEnd".to_string(), left_end);
-        ends.insert("RightEnd".to_string(), right_end);
+        ends.insert("LeftEnd".to_string(), vec![left_end]);
+        ends.insert("RightEnd".to_string(), vec![right_end]);
         HyperLink {
             ends,
             link_types: types,
         }
     }
 
-    pub fn make_with_ends(types: Vec<u64>, ends: HashMap<String, HyperRef>) -> Self {
+    pub fn make_with_ends(types: Vec<u64>, ends: HashMap<String, Vec<HyperRef>>) -> Self {
         HyperLink {
             ends,
             link_types: types,
         }
     }
 
+    /// First attachment of the named end (compat view: a
+    /// single-span end is a one-element set).
     pub fn end_at(&self, name: &str) -> Option<&HyperRef> {
         if name == LINK_TYPES_KEY {
             return None;
         }
-        self.ends.get(name)
+        self.ends.get(name).and_then(|a| a.first())
+    }
+
+    /// All attachments of the named end (FR-40 Story 6).
+    pub fn attachments_at(&self, name: &str) -> Option<&[HyperRef]> {
+        if name == LINK_TYPES_KEY {
+            return None;
+        }
+        self.ends.get(name).map(|a| a.as_slice())
+    }
+
+    pub fn attachment_count(&self, name: &str) -> usize {
+        self.ends.get(name).map(|a| a.len()).unwrap_or(0)
+    }
+
+    pub fn total_attachments(&self) -> usize {
+        self.ends.values().map(|a| a.len()).sum()
     }
 
     pub fn end_names(&self) -> Vec<&str> {
@@ -904,12 +1035,96 @@ impl HyperLink {
         &self.link_types
     }
 
+    /// Rebuild with each ATTACHMENT mapped through `f` (None =
+    /// keep as is). FR-40 Story 6: migration must cover every
+    /// attachment in every end. One clone, in-place mutation — the
+    /// per-end `with_end` loop was O(E^2) map clones per link per
+    /// delta (FR-50 F5 remnant).
+    pub fn with_ends_mapped<F: FnMut(&str, &HyperRef) -> Option<HyperRef>>(
+        &self,
+        mut f: F,
+    ) -> Self {
+        let mut ends = self.ends.clone();
+        for (name, attachments) in ends.iter_mut() {
+            if name == LINK_TYPES_KEY {
+                continue;
+            }
+            for hr in attachments.iter_mut() {
+                if let Some(new_hr) = f(name, &*hr) {
+                    *hr = new_hr;
+                }
+            }
+        }
+        HyperLink {
+            ends,
+            link_types: self.link_types.clone(),
+        }
+    }
+
+    /// Set an end to a single attachment (replaces the end-set).
     pub fn with_end(&self, name: &str, link_end: HyperRef) -> Self {
         if name == LINK_TYPES_KEY {
             return self.clone();
         }
         let mut ends = self.ends.clone();
-        ends.insert(name.to_string(), link_end);
+        ends.insert(name.to_string(), vec![link_end]);
+        HyperLink {
+            ends,
+            link_types: self.link_types.clone(),
+        }
+    }
+
+    /// Add an attachment to an end (FR-40 Story 6); creates the
+    /// end if absent.
+    pub fn with_attachment_added(&self, name: &str, attachment: HyperRef) -> Self {
+        if name == LINK_TYPES_KEY {
+            return self.clone();
+        }
+        let mut ends = self.ends.clone();
+        ends.entry(name.to_string()).or_default().push(attachment);
+        HyperLink {
+            ends,
+            link_types: self.link_types.clone(),
+        }
+    }
+
+    /// Remove one attachment from an end. Removing the last
+    /// attachment removes the end (an end cannot be empty —
+    /// Gold's check requires every non-type key to hold a ref).
+    /// Identity is by position-insensitive equality: the first
+    /// equal attachment goes.
+    pub fn with_attachment_removed(&self, name: &str, attachment: &HyperRef) -> Self {
+        if name == LINK_TYPES_KEY {
+            return self.clone();
+        }
+        let mut ends = self.ends.clone();
+        if let Some(attachments) = ends.get_mut(name) {
+            if let Some(pos) = attachments.iter().position(|a| a == attachment) {
+                attachments.remove(pos);
+            }
+            if attachments.is_empty() {
+                ends.remove(name);
+            }
+        }
+        HyperLink {
+            ends,
+            link_types: self.link_types.clone(),
+        }
+    }
+
+    /// Set an end to a complete attachment set (FR-40 S6
+    /// persistence restore path). Replaces whatever the end held.
+    /// An empty set removes the end (an end must hold ≥1 ref).
+    pub fn with_end_set(&self, name: &str, attachments: Vec<HyperRef>) -> Self {
+        if name == LINK_TYPES_KEY {
+            return self.clone();
+        }
+        let mut ends = self.ends.clone();
+        if attachments.is_empty() {
+            ends.remove(name);
+        } else {
+            ends.insert(name.to_string(), attachments);
+        }
         HyperLink {
             ends,
             link_types: self.link_types.clone(),
@@ -935,8 +1150,75 @@ impl HyperLink {
         }
     }
 
-    pub fn ends(&self) -> &HashMap<String, HyperRef> {
+    pub fn ends(&self) -> &HashMap<String, Vec<HyperRef>> {
         &self.ends
+    }
+
+    pub fn ends_mut(&mut self) -> &mut HashMap<String, Vec<HyperRef>> {
+        &mut self.ends
+    }
+
+    /// Phase D (tumbler link targets): stamp every work-addressed end
+    /// with its permanent tumbler address. The resolver maps a local
+    /// work id to its creation-stamped tumbler (span appended by the
+    /// caller side via the end's positions). Idempotent: ends that
+    /// already carry an origin tumbler (or a cross-server ref, which
+    /// holds its own) are left untouched.
+    pub fn stamp_origin_tumblers<F>(&mut self, resolver: F)
+    where
+        F: Fn(u64, Option<i64>, Option<i64>) -> Option<String>,
+    {
+        for atts in self.ends.values_mut() {
+            for hr in atts.iter_mut() {
+                if hr.origin_tumbler().is_some() || hr.cross_server_ref().is_some() {
+                    continue;
+                }
+                if let Some(wid) = hr.work_context() {
+                    if let Some(t) = resolver(wid, hr.start_position(), hr.end_position()) {
+                        hr.origin_tumbler = Some(t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// FR-67: remap link-attachment targets after duplication —
+    /// attachments referencing an original link now reference its
+    /// clone (id_map: old link id -> new link id).
+    pub fn remap_link_attachments(&mut self, id_map: &std::collections::HashMap<u64, u64>) {
+        for atts in self.ends.values_mut() {
+            for hr in atts.iter_mut() {
+                if let Some(target) = hr.link_attachment_target() {
+                    if let Some(&new_target) = id_map.get(&target) {
+                        hr.set_link_attachment_target(new_target);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Phase D: remap work contexts from origin tumblers on arrival —
+    /// a link created on another server carries the ORIGIN's local
+    /// be_id in work_context; any server holding the work (original or
+    /// replica) resolves the tumbler to ITS local id. The tumbler is
+    /// authoritative; work_context is the remappable cache.
+    pub fn remap_local_contexts<F>(&mut self, resolver: F)
+    where
+        F: Fn(&str) -> Option<u64>,
+    {
+        for atts in self.ends.values_mut() {
+            for hr in atts.iter_mut() {
+                if let Some(t) = hr.origin_tumbler() {
+                    if !t.is_empty() {
+                        if let Some(local_id) = resolver(t) {
+                            if hr.work_context != Some(local_id) {
+                                hr.work_context = Some(local_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn end_count(&self) -> usize {
@@ -949,8 +1231,10 @@ impl HyperLink {
 
     pub fn all_referenced_content(&self) -> Vec<RangeElement> {
         let mut result = Vec::new();
-        for end in self.ends.values() {
-            result.extend(end.referenced_content());
+        for attachments in self.ends.values() {
+            for hr in attachments {
+                result.extend(hr.referenced_content());
+            }
         }
         result
     }
@@ -960,11 +1244,11 @@ impl HyperLink {
     }
 
     pub fn left_end(&self) -> Option<&HyperRef> {
-        self.ends.get("LeftEnd")
+        self.ends.get("LeftEnd").and_then(|a| a.first())
     }
 
     pub fn right_end(&self) -> Option<&HyperRef> {
-        self.ends.get("RightEnd")
+        self.ends.get("RightEnd").and_then(|a| a.first())
     }
 }
 
@@ -1271,20 +1555,39 @@ mod tests {
         let mut ends = HashMap::new();
         ends.insert(
             "Source".to_string(),
-            HyperRef::single(Some(Edition::from_text("s")), None, None, None),
+            vec![HyperRef::single(
+                Some(Edition::from_text("s")),
+                None,
+                None,
+                None,
+            )],
         );
         ends.insert(
             "Target".to_string(),
-            HyperRef::single(Some(Edition::from_text("t")), None, None, None),
+            vec![HyperRef::single(
+                Some(Edition::from_text("t")),
+                None,
+                None,
+                None,
+            )],
         );
         ends.insert(
             "Annotation".to_string(),
-            HyperRef::single(Some(Edition::from_text("a")), None, None, None),
+            vec![HyperRef::single(
+                Some(Edition::from_text("a")),
+                None,
+                None,
+                None,
+            )],
         );
         let link = HyperLink::make_with_ends(vec![1, 2], ends);
         assert_eq!(link.end_count(), 3);
         assert!(!link.is_two_ended());
         assert_eq!(link.link_types().len(), 2);
+        // FR-40 Story 6: custom ends are singletons (one attachment
+        // each), and end_at sees the first attachment.
+        assert_eq!(link.attachment_count("Source"), 1);
+        assert!(link.end_at("Source").is_some());
     }
 
     #[test]
@@ -1835,5 +2138,115 @@ mod tests {
         assert!(hr.is_cross_server());
         let addr = hr.tumbler_address().unwrap();
         assert_eq!(addr.server(), "alice.com");
+    }
+
+    // ---- FR-40 Story 6 armor: end-sets ----
+
+    fn span_ref(work: u64, start: i64, end: i64) -> HyperRef {
+        HyperRef::single(None, Some(work), None, None).with_span(Some(start), Some(end))
+    }
+
+    #[test]
+    fn fr40_s6_legacy_link_is_singleton_ends() {
+        // Migration identity: the two-ended constructor produces
+        // ends of exactly one attachment each — every pre-S6 link
+        // is an end-set of size 1.
+        let link = HyperLink::make(vec![1], span_ref(1, 0, 5), span_ref(2, 0, 5));
+        assert_eq!(link.attachment_count("LeftEnd"), 1);
+        assert_eq!(link.attachment_count("RightEnd"), 1);
+        assert_eq!(link.total_attachments(), 2);
+        assert!(link.is_two_ended());
+    }
+
+    #[test]
+    fn fr40_s6_attachment_add_and_accessor() {
+        let link = HyperLink::make(vec![1], span_ref(1, 0, 5), span_ref(2, 0, 5));
+        let gathered = link
+            .with_attachment_added("LeftEnd", span_ref(1, 40, 44))
+            .with_attachment_added("LeftEnd", span_ref(3, 0, 9));
+        assert_eq!(gathered.attachment_count("LeftEnd"), 3);
+        assert_eq!(gathered.attachment_count("RightEnd"), 1);
+        assert_eq!(gathered.total_attachments(), 4);
+        // end_at (compat view) sees the FIRST attachment.
+        assert_eq!(
+            gathered.end_at("LeftEnd").unwrap().start_position(),
+            Some(0)
+        );
+        // attachments_at sees all of them.
+        let spans: Vec<_> = gathered
+            .attachments_at("LeftEnd")
+            .unwrap()
+            .iter()
+            .map(|hr| (hr.work_context(), hr.start_position()))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![(Some(1), Some(0)), (Some(1), Some(40)), (Some(3), Some(0))]
+        );
+    }
+
+    #[test]
+    fn fr40_s6_last_attachment_removal_removes_end() {
+        // Gold's rule: every non-type key holds a ref — an empty
+        // end-set is not a link end (Appendix B principle 6).
+        let link = HyperLink::make(vec![1], span_ref(1, 0, 5), span_ref(2, 0, 5))
+            .with_attachment_added("Evidence", span_ref(4, 0, 3));
+        assert_eq!(link.end_count(), 3);
+
+        let one_left = link.with_attachment_removed("Evidence", &span_ref(4, 0, 3));
+        assert_eq!(one_left.end_count(), 2, "the Evidence end is gone");
+        assert!(!one_left.has_end("Evidence"));
+        assert!(one_left.is_two_ended());
+    }
+
+    #[test]
+    fn fr40_s6_attachment_removal_partial_keeps_end() {
+        let a = span_ref(1, 0, 5);
+        let b = span_ref(1, 40, 44);
+        let link = HyperLink::make(vec![1], a.clone(), span_ref(2, 0, 5))
+            .with_attachment_added("LeftEnd", b.clone());
+        let reduced = link.with_attachment_removed("LeftEnd", &b);
+        assert_eq!(reduced.attachment_count("LeftEnd"), 1);
+        assert_eq!(
+            reduced.end_at("LeftEnd").unwrap().start_position(),
+            Some(0),
+            "the surviving attachment is the original one"
+        );
+        // Removing an absent attachment is a no-op.
+        let same = reduced.with_attachment_removed("LeftEnd", &b);
+        assert_eq!(same, reduced);
+    }
+
+    #[test]
+    fn fr40_s6_ends_mapped_covers_every_attachment() {
+        // Migration contract: EVERY attachment in EVERY end moves.
+        let link = HyperLink::make(vec![1], span_ref(1, 0, 5), span_ref(2, 0, 5))
+            .with_attachment_added("LeftEnd", span_ref(1, 40, 44))
+            .with_attachment_added("RightEnd", span_ref(2, 10, 12));
+        let shifted = link.with_ends_mapped(|_name, hr| {
+            let start = hr.start_position()? + 100;
+            let end = hr.end_position()? + 100;
+            Some(hr.with_span(Some(start), Some(end)))
+        });
+        let mut positions: Vec<_> = shifted
+            .ends()
+            .values()
+            .flat_map(|a| a.iter().map(|hr| hr.start_position()))
+            .collect();
+        positions.sort();
+        assert_eq!(positions, vec![Some(100), Some(100), Some(110), Some(140)]);
+    }
+
+    #[test]
+    fn fr40_s6_all_referenced_content_spans_attachments() {
+        // referenced_content counts excerpt MATERIAL, so build
+        // refs carrying editions (span-only refs have no content).
+        let with_material = |w: u64, s: i64| {
+            HyperRef::single(Some(Edition::from_text("m")), Some(w), None, None)
+                .with_span(Some(s), Some(s + 4))
+        };
+        let link = HyperLink::make(vec![1], with_material(1, 0), with_material(2, 0))
+            .with_attachment_added("LeftEnd", with_material(1, 40));
+        assert_eq!(link.all_referenced_content().len(), 3);
     }
 }

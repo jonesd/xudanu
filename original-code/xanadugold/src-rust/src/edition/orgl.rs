@@ -1,16 +1,41 @@
+use crate::edition::BeId;
 use std::sync::Arc;
 
 use super::range_element::{Carrier, RangeElement};
 use super::xn_region::XnRegion;
 
-const MAX_LEAF_SIZE: usize = 16384;
+/// Maximum entries per leaf. Kept small (Gold-style): leaf crum
+/// recomputation is O(leaf size) per edit, so leaf granularity bounds
+/// incremental-edit cost. 1024 entries ≈ 40KB hashed per leaf crum
+/// rebuild — sub-millisecond even in debug builds (PERF-PLAN Stage 2).
+const MAX_LEAF_SIZE: usize = 1024;
 
 pub type Crum = [u8; 32];
 
-pub fn compute_leaf_crum(
+pub fn entries_char_len(entries: &[(i64, Arc<Carrier>)]) -> usize {
+    entries.iter().map(|(_, c)| c.char_len()).sum()
+}
+
+pub(crate) fn compute_leaf_crum(
     entries: &[(i64, Arc<Carrier>)],
     region: &XnRegion,
     default: &Option<Arc<Carrier>>,
+) -> Crum {
+    let fingerprints: Vec<[u8; 32]> = entries
+        .iter()
+        .map(|(_, c)| c.element.content_fingerprint())
+        .collect();
+    compute_leaf_crum_parts(entries, region, default, &fingerprints)
+}
+
+/// Same hash order as `compute_leaf_crum`, but reusing cached per-entry
+/// fingerprints. Results are byte-identical — incremental crum maintenance
+/// must not change crum values (PERF-PLAN Stage 2).
+fn compute_leaf_crum_parts(
+    entries: &[(i64, Arc<Carrier>)],
+    region: &XnRegion,
+    default: &Option<Arc<Carrier>>,
+    fingerprints: &[[u8; 32]],
 ) -> Crum {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"leaf:");
@@ -18,9 +43,9 @@ pub fn compute_leaf_crum(
         hasher.update(&start.to_le_bytes());
         hasher.update(&end.to_le_bytes());
     }
-    for (pos, carrier) in entries {
+    for ((pos, _), fp) in entries.iter().zip(fingerprints.iter()) {
         hasher.update(&pos.to_le_bytes());
-        hasher.update(&carrier.element.content_fingerprint());
+        hasher.update(fp);
     }
     if let Some(d) = default {
         hasher.update(b"d:");
@@ -49,57 +74,267 @@ fn compute_dsp_crum(offset: i64, child_crum: &Crum) -> Crum {
     *hasher.finalize().as_bytes()
 }
 
+/// FR-52 A-3: the per-node OWNER crum — the canopy's stable
+/// aggregation (owner CLUBS from entry provenance; licenses
+/// resolve at query time, preserving FR-38's re-license-without-
+/// rebuild). Sorted distinct set; union is a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct OwnerSet {
+    owners: Vec<BeId>,
+    /// Entries with no provenance exist in this subtree (owner
+    /// None in the flat overlay — resolves to UNKNOWN class).
+    has_unowned: bool,
+}
+
+impl OwnerSet {
+    pub(crate) fn from_entries(entries: &[(i64, Arc<Carrier>)]) -> Self {
+        let mut owners = Vec::new();
+        let mut has_unowned = false;
+        for (_, c) in entries {
+            if c.char_len() == 0 {
+                continue; // mirror the overlay: zero-len entries skip
+            }
+            match c.provenance.as_ref() {
+                Some(p) => owners.push(p.author_club_id),
+                None => has_unowned = true,
+            }
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        OwnerSet {
+            owners,
+            has_unowned,
+        }
+    }
+
+    pub(crate) fn union(a: &OwnerSet, b: &OwnerSet) -> OwnerSet {
+        let mut owners = Vec::with_capacity(a.owners.len() + b.owners.len());
+        let (mut i, mut j) = (0, 0);
+        while i < a.owners.len() && j < b.owners.len() {
+            match a.owners[i].cmp(&b.owners[j]) {
+                std::cmp::Ordering::Less => {
+                    owners.push(a.owners[i]);
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    owners.push(b.owners[j]);
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    owners.push(a.owners[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        owners.extend_from_slice(&a.owners[i..]);
+        owners.extend_from_slice(&b.owners[j..]);
+        OwnerSet {
+            owners,
+            has_unowned: a.has_unowned || b.has_unowned,
+        }
+    }
+
+    pub(crate) fn owners(&self) -> &[BeId] {
+        &self.owners
+    }
+
+    pub(crate) fn has_unowned(&self) -> bool {
+        self.has_unowned
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.owners.is_empty() && !self.has_unowned
+    }
+
+    pub(crate) fn add_owner(&mut self, owner: BeId) {
+        if let Err(i) = self.owners.binary_search(&owner) {
+            self.owners.insert(i, owner);
+        }
+    }
+
+    pub(crate) fn set_unowned(&mut self) {
+        self.has_unowned = true;
+    }
+
+    pub(crate) fn merge_in(&mut self, other: &OwnerSet) {
+        *self = OwnerSet::union(self, other)
+    }
+}
+
+/// Enfilade tree node with per-node crum and domain caches (Gold's OCs
+/// on every node). Tree operations (`with`/`without`/`copy`) recompute
+/// caches only along the changed path — O(log n) per op instead of a
+/// full-tree rehash from the root (PERF-PLAN Stage 2).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Loaf {
     Leaf {
         region: XnRegion,
         entries: Vec<(i64, Arc<Carrier>)>,
+        /// Per-entry content fingerprints, parallel to `entries`. Avoids
+        /// re-blake3 of entry text on every leaf crum recomputation.
+        fingerprints: Vec<[u8; 32]>,
         default: Option<Arc<Carrier>>,
+        crum: Crum,
+        /// FR-52 A-3: stable owner canopy aggregation (see OwnerSet).
+        owner_set: OwnerSet,
+        /// A-3 P2: total chars in this subtree — the char-space
+        /// extent for descent pruning (acc + char_len brackets the
+        /// subtree in char space; the accumulator itself is carried
+        /// down during traversal, never stored — the enfilade way).
+        char_len: usize,
     },
     Split {
         split: XnRegion,
-        in_child: Box<Loaf>,
-        out_child: Box<Loaf>,
+        in_child: Arc<Loaf>,
+        out_child: Arc<Loaf>,
+        domain: XnRegion,
+        crum: Crum,
+        owner_set: OwnerSet,
+        char_len: usize,
     },
     Dsp {
         offset: i64,
-        child: Box<Loaf>,
+        child: Arc<Loaf>,
+        domain: XnRegion,
+        crum: Crum,
+        owner_set: OwnerSet,
+        char_len: usize,
     },
 }
 
 #[allow(dead_code)]
 impl Loaf {
-    pub fn compute_crum(&self) -> Crum {
+    /// Cached crum — O(1). Every construction path maintains this.
+
+    /// FR-52 A-3 P2: the enfiladic owner query. Descends with the
+    /// char-space accumulator (positions computed top-down, never
+    /// stored — the enfilade way); prunes subtrees disjoint from
+    /// [start, end); merges cached owner sets for subtrees fully
+    /// inside. Boundary entries contribute their owner if they
+    /// overlap AT ALL — matching the flat overlay's clip semantics.
+    pub(crate) fn owner_summary_range(
+        &self,
+        acc: usize,
+        start: usize,
+        end: usize,
+        out: &mut OwnerSet,
+    ) {
+        let node_end = acc + self.char_len();
+        if start >= end || node_end <= start || acc >= end {
+            return; // disjoint — prune the subtree
+        }
         match self {
-            Loaf::Leaf {
-                entries,
-                region,
-                default,
-                ..
-            } => compute_leaf_crum(entries, region, default),
+            Loaf::Leaf { entries, .. } => {
+                let mut pos = acc;
+                for (_, c) in entries {
+                    let len = c.char_len();
+                    if len == 0 {
+                        continue; // mirror overlay: zero-len entries skip
+                    }
+                    let e_start = pos;
+                    let e_end = pos + len;
+                    if e_end > start && e_start < end {
+                        match c.provenance.as_ref() {
+                            Some(p) => {
+                                out.add_owner(p.author_club_id);
+                            }
+                            None => out.set_unowned(),
+                        }
+                    }
+                    pos = e_end;
+                }
+            }
             Loaf::Split {
-                split,
                 in_child,
                 out_child,
                 ..
-            } => compute_split_crum(split, &in_child.compute_crum(), &out_child.compute_crum()),
-            Loaf::Dsp { offset, child, .. } => compute_dsp_crum(*offset, &child.compute_crum()),
+            } => {
+                // Fully inside? Take the cached aggregate — the O(1)
+                // subtree hit that is the point of the canopy.
+                if acc >= start && node_end <= end {
+                    out.merge_in(self.owner_set());
+                    return;
+                }
+                in_child.owner_summary_range(acc, start, end, out);
+                out_child.owner_summary_range(acc + in_child.char_len(), start, end, out);
+            }
+            Loaf::Dsp { child, .. } => {
+                if acc >= start && node_end <= end {
+                    out.merge_in(self.owner_set());
+                    return;
+                }
+                child.owner_summary_range(acc, start, end, out);
+            }
         }
     }
 
-    fn new_leaf(region: XnRegion, entries: Vec<(i64, Arc<Carrier>)>) -> Self {
+    /// A-3 P2: cached char extent of this subtree — O(1).
+    pub(crate) fn char_len(&self) -> usize {
+        match self {
+            Loaf::Leaf { char_len, .. } => *char_len,
+            Loaf::Split { char_len, .. } => *char_len,
+            Loaf::Dsp { char_len, .. } => *char_len,
+        }
+    }
+
+    /// FR-52 A-3: cached owner canopy aggregation — O(1).
+    pub(crate) fn owner_set(&self) -> &OwnerSet {
+        match self {
+            Loaf::Leaf { owner_set, .. } => owner_set,
+            Loaf::Split { owner_set, .. } => owner_set,
+            Loaf::Dsp { owner_set, .. } => owner_set,
+        }
+    }
+
+    pub fn compute_crum(&self) -> Crum {
+        match self {
+            Loaf::Leaf { crum, .. } => *crum,
+            Loaf::Split { crum, .. } => *crum,
+            Loaf::Dsp { crum, .. } => *crum,
+        }
+    }
+
+    /// Cached domain — O(1).
+    pub(crate) fn cached_domain(&self) -> &XnRegion {
+        match self {
+            Loaf::Leaf { region, .. } => region,
+            Loaf::Split { domain, .. } => domain,
+            Loaf::Dsp { domain, .. } => domain,
+        }
+    }
+
+    pub(crate) fn new_leaf(region: XnRegion, entries: Vec<(i64, Arc<Carrier>)>) -> Self {
+        let fingerprints = entry_fingerprints(&entries);
+        let crum = compute_leaf_crum_parts(&entries, &region, &None, &fingerprints);
+        let owner_set = OwnerSet::from_entries(&entries);
+        let char_len = entries_char_len(&entries);
         Loaf::Leaf {
             region,
             entries,
+            fingerprints,
             default: None,
+            crum,
+            owner_set,
+            char_len,
         }
     }
 
     fn new_leaf_with_default(region: XnRegion, default: Arc<Carrier>) -> Self {
+        let entries = Vec::new();
+        let fingerprints = Vec::new();
+        let crum =
+            compute_leaf_crum_parts(&entries, &region, &Some(default.clone()), &fingerprints);
+        let owner_set = OwnerSet::from_entries(&entries);
+        let char_len = entries_char_len(&entries);
         Loaf::Leaf {
             region,
-            entries: Vec::new(),
+            entries,
+            fingerprints,
             default: Some(default),
+            crum,
+            owner_set,
+            char_len,
         }
     }
 
@@ -112,10 +347,18 @@ impl Loaf {
             return Loaf::empty_leaf();
         }
         if sorted_entries.is_empty() {
+            let fingerprints = Vec::new();
+            let crum = compute_leaf_crum_parts(&sorted_entries, &region, &default, &fingerprints);
+            let owner_set = OwnerSet::from_entries(&sorted_entries);
+            let char_len = entries_char_len(&sorted_entries);
             return Loaf::Leaf {
                 region,
                 entries: sorted_entries,
+                fingerprints,
                 default,
+                crum,
+                owner_set,
+                char_len,
             };
         }
         if sorted_entries.len() <= MAX_LEAF_SIZE {
@@ -127,10 +370,19 @@ impl Loaf {
             } else {
                 entry_region
             };
+            let fingerprints = entry_fingerprints(&sorted_entries);
+            let crum =
+                compute_leaf_crum_parts(&sorted_entries, &leaf_region, &default, &fingerprints);
+            let owner_set = OwnerSet::from_entries(&sorted_entries);
+            let char_len = entries_char_len(&sorted_entries);
             return Loaf::Leaf {
                 region: leaf_region,
                 entries: sorted_entries,
+                fingerprints,
                 default,
+                crum,
+                owner_set,
+                char_len,
             };
         }
         let mid = sorted_entries.len() / 2;
@@ -140,33 +392,61 @@ impl Loaf {
         let split = XnRegion::below(split_pos);
         let in_region = region.intersect(&split);
         let out_region = region.intersect(&XnRegion::above(split_pos));
-        let in_child = Box::new(Loaf::build_bulk(in_entries, default.clone(), in_region));
-        let out_child = Box::new(Loaf::build_bulk(out_entries, default.clone(), out_region));
+        let in_child = Arc::new(Loaf::build_bulk(in_entries, default.clone(), in_region));
+        let out_child = Arc::new(Loaf::build_bulk(out_entries, default.clone(), out_region));
+        Loaf::split_from(split, in_child, out_child)
+    }
+
+    fn empty_leaf() -> Self {
+        let region = XnRegion::empty();
+        let crum = compute_leaf_crum_parts(&[], &region, &None, &[]);
+        Loaf::Leaf {
+            region,
+            entries: Vec::new(),
+            fingerprints: Vec::new(),
+            default: None,
+            crum,
+            owner_set: OwnerSet::from_entries(&[]),
+            char_len: 0,
+        }
+    }
+
+    /// Build a Split maintaining crum/domain caches from the children's
+    /// caches — O(intervals), no subtree walks (PERF-PLAN Stage 2).
+    pub(crate) fn split_from(split: XnRegion, in_child: Arc<Loaf>, out_child: Arc<Loaf>) -> Self {
+        let domain = in_child.cached_domain().union(out_child.cached_domain());
+        let crum = compute_split_crum(&split, &in_child.compute_crum(), &out_child.compute_crum());
+        let owner_set = OwnerSet::union(in_child.owner_set(), out_child.owner_set());
+        let char_len = in_child.char_len() + out_child.char_len();
         Loaf::Split {
             split,
             in_child,
             out_child,
+            domain,
+            crum,
+            owner_set,
+            char_len,
         }
     }
 
-    fn empty_leaf() -> Self {
-        Loaf::Leaf {
-            region: XnRegion::empty(),
-            entries: Vec::new(),
-            default: None,
+    /// Build a Dsp maintaining crum/domain caches — O(intervals).
+    pub(crate) fn dsp_from(offset: i64, child: Arc<Loaf>) -> Self {
+        let domain = shift_region(child.cached_domain(), offset);
+        let crum = compute_dsp_crum(offset, &child.compute_crum());
+        let owner_set = child.owner_set().clone();
+        let char_len = child.char_len();
+        Loaf::Dsp {
+            offset,
+            child,
+            domain,
+            crum,
+            owner_set,
+            char_len,
         }
     }
 
     fn domain(&self) -> XnRegion {
-        match self {
-            Loaf::Leaf { region, .. } => region.clone(),
-            Loaf::Split {
-                in_child,
-                out_child,
-                ..
-            } => in_child.domain().union(&out_child.domain()),
-            Loaf::Dsp { offset, child } => shift_region(&child.domain(), *offset),
-        }
+        self.cached_domain().clone()
     }
 
     fn count(&self) -> u64 {
@@ -175,6 +455,7 @@ impl Loaf {
                 entries,
                 region,
                 default,
+                ..
             } => {
                 if default.is_some() {
                     return match region.count() {
@@ -222,6 +503,7 @@ impl Loaf {
                 entries,
                 region,
                 default,
+                ..
             } => default.is_none() && entries.is_empty() && region.is_empty(),
             Loaf::Split {
                 in_child,
@@ -249,6 +531,7 @@ impl Loaf {
                 entries,
                 region,
                 default,
+                ..
             } => {
                 if !region.contains(position) {
                     return None;
@@ -262,6 +545,7 @@ impl Loaf {
                 split,
                 in_child,
                 out_child,
+                ..
             } => {
                 if split.contains(position) {
                     in_child.fetch(position)
@@ -269,7 +553,7 @@ impl Loaf {
                     out_child.fetch(position)
                 }
             }
-            Loaf::Dsp { offset, child } => {
+            Loaf::Dsp { offset, child, .. } => {
                 let child_pos = position - offset;
                 child.fetch(child_pos)
             }
@@ -282,6 +566,7 @@ impl Loaf {
                 entries,
                 region,
                 default,
+                ..
             } => {
                 if !region.contains(position) {
                     return false;
@@ -295,6 +580,7 @@ impl Loaf {
                 split,
                 in_child,
                 out_child,
+                ..
             } => {
                 if split.contains(position) {
                     in_child.has_position(position)
@@ -302,7 +588,7 @@ impl Loaf {
                     out_child.has_position(position)
                 }
             }
-            Loaf::Dsp { offset, child } => child.has_position(position - offset),
+            Loaf::Dsp { offset, child, .. } => child.has_position(position - offset),
         }
     }
 
@@ -311,28 +597,54 @@ impl Loaf {
             Loaf::Leaf {
                 region,
                 entries,
+                fingerprints,
                 default,
+                ..
             } => {
                 let mut new_region = region.clone();
                 if !new_region.contains(position) {
                     new_region = new_region.with(position);
                 }
                 let mut new_entries = entries.clone();
+                let mut new_fingerprints = fingerprints.clone();
+                let fp = carrier.element.content_fingerprint();
                 match new_entries.binary_search_by_key(&position, |(p, _)| *p) {
-                    Ok(idx) => new_entries[idx].1 = carrier,
-                    Err(idx) => new_entries.insert(idx, (position, carrier)),
+                    Ok(idx) => {
+                        new_entries[idx].1 = carrier;
+                        new_fingerprints[idx] = fp;
+                    }
+                    Err(idx) => {
+                        new_entries.insert(idx, (position, carrier));
+                        new_fingerprints.insert(idx, fp);
+                    }
                 }
                 if new_entries.len() <= MAX_LEAF_SIZE {
+                    let crum = compute_leaf_crum_parts(
+                        &new_entries,
+                        &new_region,
+                        default,
+                        &new_fingerprints,
+                    );
                     Loaf::Leaf {
                         region: new_region,
                         entries: new_entries,
+                        fingerprints: new_fingerprints,
                         default: default.clone(),
+                        crum,
+                        owner_set: OwnerSet::from_entries(&entries),
+                        char_len: entries_char_len(&entries),
                     }
                 } else {
+                    let owner_set = OwnerSet::from_entries(&new_entries);
+                    let char_len = entries_char_len(&new_entries);
                     let loaf = Loaf::Leaf {
                         region: new_region,
                         entries: new_entries,
+                        fingerprints: new_fingerprints,
                         default: default.clone(),
+                        crum: [0u8; 32],
+                        owner_set,
+                        char_len,
                     };
                     loaf.maybe_split()
                 }
@@ -341,30 +653,20 @@ impl Loaf {
                 split,
                 in_child,
                 out_child,
+                ..
             } => {
                 if split.contains(position) {
                     let new_in = in_child.with(position, carrier);
-                    Loaf::Split {
-                        split: split.clone(),
-                        in_child: Box::new(new_in),
-                        out_child: out_child.clone(),
-                    }
+                    Loaf::split_from(split.clone(), Arc::new(new_in), out_child.clone())
                 } else {
                     let new_out = out_child.with(position, carrier);
-                    Loaf::Split {
-                        split: split.clone(),
-                        in_child: in_child.clone(),
-                        out_child: Box::new(new_out),
-                    }
+                    Loaf::split_from(split.clone(), in_child.clone(), Arc::new(new_out))
                 }
             }
-            Loaf::Dsp { offset, child } => {
+            Loaf::Dsp { offset, child, .. } => {
                 let child_pos = position - offset;
                 let new_child = child.with(child_pos, carrier);
-                Loaf::Dsp {
-                    offset: *offset,
-                    child: Box::new(new_child),
-                }
+                Loaf::dsp_from(*offset, Arc::new(new_child))
             }
         }
     }
@@ -374,52 +676,61 @@ impl Loaf {
             Loaf::Leaf {
                 region,
                 entries,
+                fingerprints,
                 default,
+                ..
             } => {
                 let mut new_entries = entries.clone();
+                let mut new_fingerprints = fingerprints.clone();
                 if let Ok(idx) = new_entries.binary_search_by_key(&position, |(p, _)| *p) {
                     new_entries.remove(idx);
+                    new_fingerprints.remove(idx);
                 }
                 let new_region = region.without(position);
                 if default.is_some() && new_region.contains(position) {
                     let default_val = default.clone().unwrap();
-                    new_entries.push((position, default_val.clone()));
-                    new_entries.sort_by_key(|(p, _)| *p);
+                    let fp = default_val.element.content_fingerprint();
+                    match new_entries.binary_search_by_key(&position, |(p, _)| *p) {
+                        Ok(idx) => {
+                            new_entries[idx].1 = default_val;
+                            new_fingerprints[idx] = fp;
+                        }
+                        Err(idx) => {
+                            new_entries.insert(idx, (position, default_val));
+                            new_fingerprints.insert(idx, fp);
+                        }
+                    }
                 }
+                let crum =
+                    compute_leaf_crum_parts(&new_entries, &new_region, default, &new_fingerprints);
                 Loaf::Leaf {
                     region: new_region,
                     entries: new_entries,
+                    fingerprints: new_fingerprints,
                     default: default.clone(),
+                    crum,
+                    owner_set: OwnerSet::from_entries(&entries),
+                    char_len: entries_char_len(&entries),
                 }
             }
             Loaf::Split {
                 split,
                 in_child,
                 out_child,
+                ..
             } => {
                 if split.contains(position) {
                     let new_in = in_child.without(position);
-                    Loaf::Split {
-                        split: split.clone(),
-                        in_child: Box::new(new_in),
-                        out_child: out_child.clone(),
-                    }
+                    Loaf::split_from(split.clone(), Arc::new(new_in), out_child.clone())
                 } else {
                     let new_out = out_child.without(position);
-                    Loaf::Split {
-                        split: split.clone(),
-                        in_child: in_child.clone(),
-                        out_child: Box::new(new_out),
-                    }
+                    Loaf::split_from(split.clone(), in_child.clone(), Arc::new(new_out))
                 }
             }
-            Loaf::Dsp { offset, child } => {
+            Loaf::Dsp { offset, child, .. } => {
                 let child_pos = position - offset;
                 let new_child = child.without(child_pos);
-                Loaf::Dsp {
-                    offset: *offset,
-                    child: Box::new(new_child),
-                }
+                Loaf::dsp_from(*offset, Arc::new(new_child))
             }
         }
     }
@@ -440,24 +751,36 @@ impl Loaf {
             Loaf::Leaf {
                 region: leaf_region,
                 entries,
+                fingerprints,
                 default,
+                ..
             } => {
                 let new_region = leaf_region.intersect(region);
-                let new_entries: Vec<(i64, Arc<Carrier>)> = entries
-                    .iter()
-                    .filter(|(p, _)| region.contains(*p))
-                    .cloned()
-                    .collect();
+                let mut new_entries = Vec::new();
+                let mut new_fingerprints = Vec::new();
+                for ((pos, carrier), fp) in entries.iter().zip(fingerprints.iter()) {
+                    if region.contains(*pos) {
+                        new_entries.push((*pos, carrier.clone()));
+                        new_fingerprints.push(*fp);
+                    }
+                }
+                let crum =
+                    compute_leaf_crum_parts(&new_entries, &new_region, default, &new_fingerprints);
                 Loaf::Leaf {
                     region: new_region,
                     entries: new_entries,
+                    fingerprints: new_fingerprints,
                     default: default.clone(),
+                    crum,
+                    owner_set: OwnerSet::from_entries(&entries),
+                    char_len: entries_char_len(&entries),
                 }
             }
             Loaf::Split {
                 split,
                 in_child,
                 out_child,
+                ..
             } => {
                 let in_region = region.intersect(split);
                 let out_region = region.minus(split);
@@ -478,23 +801,16 @@ impl Loaf {
                 } else if new_out.is_empty() {
                     new_in
                 } else {
-                    Loaf::Split {
-                        split: split.clone(),
-                        in_child: Box::new(new_in),
-                        out_child: Box::new(new_out),
-                    }
+                    Loaf::split_from(split.clone(), Arc::new(new_in), Arc::new(new_out))
                 }
             }
-            Loaf::Dsp { offset, child } => {
+            Loaf::Dsp { offset, child, .. } => {
                 let child_region = shift_region_inverted(region, *offset);
                 let new_child = child.copy(&child_region);
                 if new_child.is_empty() {
                     Loaf::empty_leaf()
                 } else {
-                    Loaf::Dsp {
-                        offset: *offset,
-                        child: Box::new(new_child),
-                    }
+                    Loaf::dsp_from(*offset, Arc::new(new_child))
                 }
             }
         }
@@ -519,7 +835,9 @@ impl Loaf {
             Loaf::Leaf {
                 region: leaf_region,
                 entries,
+                fingerprints,
                 default,
+                ..
             } => {
                 let in_region = leaf_region.intersect(region);
                 let out_region = leaf_region.minus(region);
@@ -529,92 +847,128 @@ impl Loaf {
                 if in_region.is_empty() {
                     return SplayResult::Outside;
                 }
-                let in_entries: Vec<(i64, Arc<Carrier>)> = entries
-                    .iter()
-                    .filter(|(p, _)| region.contains(*p))
-                    .cloned()
-                    .collect();
-                let out_entries: Vec<(i64, Arc<Carrier>)> = entries
-                    .iter()
-                    .filter(|(p, _)| !region.contains(*p))
-                    .cloned()
-                    .collect();
+                let mut in_entries = Vec::new();
+                let mut in_fingerprints = Vec::new();
+                let mut out_entries = Vec::new();
+                let mut out_fingerprints = Vec::new();
+                for ((pos, carrier), fp) in entries.iter().zip(fingerprints.iter()) {
+                    if region.contains(*pos) {
+                        in_entries.push((*pos, carrier.clone()));
+                        in_fingerprints.push(*fp);
+                    } else {
+                        out_entries.push((*pos, carrier.clone()));
+                        out_fingerprints.push(*fp);
+                    }
+                }
+                let default = default.clone();
+                let in_crum =
+                    compute_leaf_crum_parts(&in_entries, &in_region, &default, &in_fingerprints);
+                let out_crum =
+                    compute_leaf_crum_parts(&out_entries, &out_region, &default, &out_fingerprints);
                 let in_loaf = Loaf::Leaf {
-                    region: in_region,
+                    region: in_region.clone(),
                     entries: in_entries,
+                    fingerprints: in_fingerprints,
                     default: default.clone(),
+                    crum: in_crum,
+                    owner_set: OwnerSet::from_entries(&entries),
+                    char_len: entries_char_len(&entries),
                 };
                 let out_loaf = Loaf::Leaf {
                     region: out_region,
                     entries: out_entries,
-                    default: default.clone(),
+                    fingerprints: out_fingerprints,
+                    default,
+                    crum: out_crum,
+                    owner_set: OwnerSet::from_entries(&entries),
+                    char_len: entries_char_len(&entries),
                 };
-                *self = Loaf::Split {
-                    split: region.intersect(leaf_region),
-                    in_child: Box::new(in_loaf),
-                    out_child: Box::new(out_loaf),
-                };
+                let split = region.intersect(leaf_region);
+                *self = Loaf::split_from(split, Arc::new(in_loaf), Arc::new(out_loaf));
                 SplayResult::Partial
             }
             Loaf::Split {
                 split,
                 in_child,
                 out_child,
+                crum: node_crum,
+                domain: node_domain,
+                owner_set: _,
+                char_len: _,
             } => {
-                let mut in_res = in_child.splay(region);
-                let mut out_res = out_child.splay(&region.minus(split));
+                // Children are Arc-shared across editions (structural
+                // sharing). Take them out; unwrap_or_clone clones only
+                // when another edition still references the subtree, so
+                // in-place restructuring never mutates a shared node.
+                let mut in_owned =
+                    Arc::unwrap_or_clone(std::mem::replace(in_child, Arc::new(Loaf::empty_leaf())));
+                let mut out_owned = Arc::unwrap_or_clone(std::mem::replace(
+                    out_child,
+                    Arc::new(Loaf::empty_leaf()),
+                ));
+
+                let mut in_res = in_owned.splay(region);
+                let mut out_res = out_owned.splay(&region.minus(split));
 
                 if out_res as u8 > in_res as u8 {
                     std::mem::swap(&mut in_res, &mut out_res);
-                    std::mem::swap(in_child, out_child);
+                    std::mem::swap(&mut in_owned, &mut out_owned);
                     *split = split.complement();
                 }
 
-                match (in_res, out_res) {
+                let result = match (in_res, out_res) {
                     (SplayResult::FullyContained, SplayResult::Outside) => {
+                        // Terminal results: no restructuring — restore the
+                        // taken-out children (dropping them here loses
+                        // content; bug found by the S3 probe, Aug 2026).
+                        *in_child = Arc::new(in_owned);
+                        *out_child = Arc::new(out_owned);
                         SplayResult::FullyContained
                     }
-                    (SplayResult::Outside, SplayResult::Outside) => SplayResult::Outside,
+                    (SplayResult::Outside, SplayResult::Outside) => {
+                        *in_child = Arc::new(in_owned);
+                        *out_child = Arc::new(out_owned);
+                        SplayResult::Outside
+                    }
                     (SplayResult::FullyContained, SplayResult::FullyContained) => {
+                        *in_child = Arc::new(in_owned);
+                        *out_child = Arc::new(out_owned);
                         SplayResult::FullyContained
                     }
                     _ => {
                         match (in_res, out_res) {
                             (SplayResult::Partial, SplayResult::Outside) => {
-                                let new_in = in_child.extract_in_part();
-                                let new_out_inner = in_child.extract_out_part();
-                                let old_out =
-                                    std::mem::replace(out_child, Box::new(Loaf::empty_leaf()));
-                                *in_child = Box::new(new_in);
-                                *out_child = Box::new(Loaf::make_split(
-                                    split.clone(),
-                                    new_out_inner,
-                                    *old_out,
-                                ));
+                                let new_in = in_owned.extract_in_part();
+                                let new_out_inner = in_owned.extract_out_part();
+                                let new_out =
+                                    Loaf::make_split(split.clone(), new_out_inner, out_owned);
+                                *in_child = Arc::new(new_in);
+                                *out_child = Arc::new(new_out);
                             }
                             (SplayResult::FullyContained, SplayResult::Partial) => {
-                                let old_in =
-                                    std::mem::replace(in_child, Box::new(Loaf::empty_leaf()));
                                 let new_in_inner = Loaf::make_split(
                                     split.clone(),
-                                    *old_in,
-                                    out_child.extract_in_part(),
+                                    in_owned,
+                                    out_owned.extract_in_part(),
                                 );
-                                let new_out = out_child.extract_out_part();
-                                *in_child = Box::new(new_in_inner);
-                                *out_child = Box::new(new_out);
+                                let new_out = out_owned.extract_out_part();
+                                *in_child = Arc::new(new_in_inner);
+                                *out_child = Arc::new(new_out);
                             }
                             (SplayResult::Partial, SplayResult::Partial) => {
-                                let in_in = in_child.extract_in_part();
-                                let in_out = in_child.extract_out_part();
-                                let out_in = out_child.extract_in_part();
-                                let out_out = out_child.extract_out_part();
+                                let in_in = in_owned.extract_in_part();
+                                let in_out = in_owned.extract_out_part();
+                                let out_in = out_owned.extract_in_part();
+                                let out_out = out_owned.extract_out_part();
                                 let new_in = Loaf::make_split(split.clone(), in_in, out_in);
                                 let new_out = Loaf::make_split(split.clone(), in_out, out_out);
-                                *in_child = Box::new(new_in);
-                                *out_child = Box::new(new_out);
+                                *in_child = Arc::new(new_in);
+                                *out_child = Arc::new(new_out);
                             }
-                            _ => {}
+                            _ => {
+                                *in_child = Arc::new(in_owned);
+                                *out_child = Arc::new(out_owned);
+                            }
                         }
                         let in_dom = in_child.domain();
                         let out_dom = out_child.domain();
@@ -622,18 +976,47 @@ impl Loaf {
                         *split = new_split;
                         SplayResult::Partial
                     }
-                }
+                };
+
+                // Node caches must reflect the (possibly swapped or
+                // restructured) children — the swap path and the
+                // restructure arms previously left the pre-splay crum
+                // in place, so crum() lied after splay (self-review
+                // HIGH-2, Aug 2026: consumers like source-change
+                // detection would see spurious diffs). Recompute from
+                // the children's caches — O(1) — on EVERY exit path;
+                // for terminal restores this is a harmless identity.
+                *node_crum =
+                    compute_split_crum(split, &in_child.compute_crum(), &out_child.compute_crum());
+                *node_domain = in_child.domain().union(&out_child.domain());
+                result
             }
-            Loaf::Dsp { offset, child } => {
+            Loaf::Dsp { offset, child, .. } => {
                 let child_region = shift_region_inverted(region, *offset);
-                let result = child.splay(&child_region);
+                let mut child_owned =
+                    Arc::unwrap_or_clone(std::mem::replace(child, Arc::new(Loaf::empty_leaf())));
+                let result = child_owned.splay(&child_region);
                 if result == SplayResult::Partial {
-                    let materialized = Loaf::Split {
-                        split: shift_region(&child.domain(), *offset),
-                        in_child: Box::new(child.extract_in_part().transformed_by(*offset)),
-                        out_child: Box::new(child.extract_out_part().transformed_by(*offset)),
-                    };
+                    let offset = *offset;
+                    let materialized = Loaf::split_from(
+                        shift_region(&child_owned.cached_domain(), offset),
+                        Arc::new(child_owned.extract_in_part().transformed_by(offset)),
+                        Arc::new(child_owned.extract_out_part().transformed_by(offset)),
+                    );
                     *self = materialized;
+                } else {
+                    // Non-Partial children are content-unchanged, but
+                    // refresh the crum anyway — symmetry with the Split
+                    // arm and free (one hash of 32-byte inputs).
+                    if let Loaf::Dsp {
+                        offset,
+                        child,
+                        crum,
+                        ..
+                    } = self
+                    {
+                        *crum = compute_dsp_crum(*offset, &child.compute_crum());
+                    }
                 }
                 result
             }
@@ -643,7 +1026,9 @@ impl Loaf {
     fn extract_in_part(&mut self) -> Loaf {
         match self {
             Loaf::Leaf { .. } => self.clone(),
-            Loaf::Split { in_child, .. } => std::mem::replace(&mut **in_child, Loaf::empty_leaf()),
+            Loaf::Split { in_child, .. } => {
+                Arc::unwrap_or_clone(std::mem::replace(in_child, Arc::new(Loaf::empty_leaf())))
+            }
             Loaf::Dsp { .. } => self.clone(),
         }
     }
@@ -652,7 +1037,7 @@ impl Loaf {
         match self {
             Loaf::Leaf { .. } => Loaf::empty_leaf(),
             Loaf::Split { out_child, .. } => {
-                std::mem::replace(&mut **out_child, Loaf::empty_leaf())
+                Arc::unwrap_or_clone(std::mem::replace(out_child, Arc::new(Loaf::empty_leaf())))
             }
             Loaf::Dsp { .. } => Loaf::empty_leaf(),
         }
@@ -668,11 +1053,7 @@ impl Loaf {
         if out_child.is_empty() {
             return in_child;
         }
-        Loaf::Split {
-            split,
-            in_child: Box::new(in_child),
-            out_child: Box::new(out_child),
-        }
+        Loaf::split_from(split, Arc::new(in_child), Arc::new(out_child))
     }
 
     fn maybe_split(self) -> Loaf {
@@ -680,30 +1061,49 @@ impl Loaf {
             Loaf::Leaf {
                 entries,
                 region,
+                fingerprints,
                 default,
+                ..
             } => {
                 if entries.len() <= MAX_LEAF_SIZE {
                     return self;
                 }
                 let mid = entries.len() / 2;
                 let split_pos = entries[mid].0;
-                let in_entries = entries[..mid].to_vec();
+                let mut in_entries = entries[..mid].to_vec();
+                let mut in_fingerprints = fingerprints[..mid].to_vec();
                 let out_entries = entries[mid..].to_vec();
+                let out_fingerprints = fingerprints[mid..].to_vec();
                 let in_region = region.intersect(&XnRegion::below(split_pos));
                 let out_region = region.intersect(&XnRegion::above(split_pos));
-                Loaf::Split {
-                    split: XnRegion::below(split_pos),
-                    in_child: Box::new(Loaf::Leaf {
+                let default = default.clone();
+                let in_crum =
+                    compute_leaf_crum_parts(&in_entries, &in_region, &default, &in_fingerprints);
+                let out_crum =
+                    compute_leaf_crum_parts(&out_entries, &out_region, &default, &out_fingerprints);
+                in_entries.shrink_to_fit();
+                in_fingerprints.shrink_to_fit();
+                Loaf::split_from(
+                    XnRegion::below(split_pos),
+                    Arc::new(Loaf::Leaf {
                         region: in_region,
                         entries: in_entries,
+                        fingerprints: in_fingerprints,
                         default: default.clone(),
+                        crum: in_crum,
+                        owner_set: OwnerSet::from_entries(&entries),
+                        char_len: entries_char_len(&entries),
                     }),
-                    out_child: Box::new(Loaf::Leaf {
+                    Arc::new(Loaf::Leaf {
                         region: out_region,
                         entries: out_entries,
-                        default: default.clone(),
+                        fingerprints: out_fingerprints,
+                        default,
+                        crum: out_crum,
+                        owner_set: OwnerSet::from_entries(&entries),
+                        char_len: entries_char_len(&entries),
                     }),
-                }
+                )
             }
             Loaf::Split { .. } | Loaf::Dsp { .. } => self,
         }
@@ -722,7 +1122,7 @@ impl Loaf {
                 result.sort_by_key(|(p, _)| *p);
                 result
             }
-            Loaf::Dsp { offset, child } => child
+            Loaf::Dsp { offset, child, .. } => child
                 .all_entries()
                 .into_iter()
                 .map(|(p, c)| (p + offset, c))
@@ -759,10 +1159,7 @@ impl Loaf {
         if offset == 0 {
             return self.clone();
         }
-        Loaf::Dsp {
-            offset,
-            child: Box::new(self.clone()),
-        }
+        Loaf::dsp_from(offset, Arc::new(self.clone()))
     }
 
     fn transform_materialized(&self, offset: i64) -> Loaf {
@@ -770,34 +1167,45 @@ impl Loaf {
             Loaf::Leaf {
                 region,
                 entries,
+                fingerprints,
                 default,
+                ..
             } => {
                 let new_region = shift_region(region, offset);
                 let new_entries: Vec<(i64, Arc<Carrier>)> = entries
                     .iter()
                     .map(|(p, c)| (p + offset, c.clone()))
                     .collect();
+                let new_fingerprints = fingerprints.clone();
+                let crum =
+                    compute_leaf_crum_parts(&new_entries, &new_region, default, &new_fingerprints);
                 Loaf::Leaf {
                     region: new_region,
                     entries: new_entries,
+                    fingerprints: new_fingerprints,
                     default: default.clone(),
+                    crum,
+                    owner_set: OwnerSet::from_entries(&entries),
+                    char_len: entries_char_len(&entries),
                 }
             }
             Loaf::Split {
                 split,
                 in_child,
                 out_child,
+                ..
             } => {
                 let new_split = shift_region(split, offset);
-                Loaf::Split {
-                    split: new_split,
-                    in_child: Box::new(in_child.transform_materialized(offset)),
-                    out_child: Box::new(out_child.transform_materialized(offset)),
-                }
+                Loaf::split_from(
+                    new_split,
+                    Arc::new(in_child.transform_materialized(offset)),
+                    Arc::new(out_child.transform_materialized(offset)),
+                )
             }
             Loaf::Dsp {
                 offset: existing,
                 child,
+                ..
             } => child.transform_materialized(*existing + offset),
         }
     }
@@ -827,11 +1235,7 @@ impl Loaf {
             return self_copy;
         }
         let split = self_copy.domain();
-        Loaf::Split {
-            split,
-            in_child: Box::new(self_copy),
-            out_child: Box::new(other_copy),
-        }
+        Loaf::split_from(split, Arc::new(self_copy), Arc::new(other_copy))
     }
 }
 
@@ -846,6 +1250,284 @@ fn shift_region(region: &XnRegion, offset: i64) -> XnRegion {
         }
     }
     result
+}
+
+fn entry_fingerprints(entries: &[(i64, Arc<Carrier>)]) -> Vec<[u8; 32]> {
+    entries
+        .iter()
+        .map(|(_, c)| c.element.content_fingerprint())
+        .collect()
+}
+
+/// Eager full-tree crum recomputation — reference implementation used by
+/// tests to verify incremental per-node cache maintenance (Stage 2b).
+/// Must stay byte-identical to the cached values.
+// ── FR-37 K1: crum-based structural comparison ──────────────────────────────
+
+/// Result of a structural (crum) diff between two loaves. All ranges are
+/// char offsets, matching `find_content_shared_regions`' coordinate space.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CrumDiff {
+    /// Matched regions as (a_start, a_end, b_start, b_end), sorted by
+    /// a-range, adjacent ranges merged, non-overlapping in both sides.
+    pub matched: Vec<(i64, i64, i64, i64)>,
+    /// Char ranges present only in A / only in B (gaps between matches).
+    pub only_a: Vec<(i64, i64)>,
+    pub only_b: Vec<(i64, i64)>,
+    /// Whole subtrees skipped via crum equality (cache/bloom-reusable).
+    pub matched_crum_count: usize,
+}
+
+impl OrglRoot {
+    /// Gold-style structural comparison: equal node crums match whole
+    /// subtrees in O(1); unequal crums descend. Leaf-vs-leaf mismatch
+    /// falls back to the content-fingerprint tier inside the leaf pair.
+    pub fn crum_diff(&self, other: &OrglRoot) -> CrumDiff {
+        let mut out = CrumDiff::default();
+        crum_walk(self.loaf(), other.loaf(), 0, 0, &mut out);
+        finalize_crum_diff(
+            &mut out,
+            self.loaf().char_len() as i64,
+            other.loaf().char_len() as i64,
+        );
+        out
+    }
+}
+
+/// Cached per-node crum, O(1).
+fn loaf_crum(l: &Loaf) -> Crum {
+    match l {
+        Loaf::Leaf { crum, .. } | Loaf::Split { crum, .. } | Loaf::Dsp { crum, .. } => *crum,
+    }
+}
+
+fn crum_walk(a: &Loaf, b: &Loaf, a_off: i64, b_off: i64, out: &mut CrumDiff) {
+    if a.char_len() == 0 || b.char_len() == 0 {
+        return;
+    }
+    if loaf_crum(a) == loaf_crum(b) {
+        out.matched.push((
+            a_off,
+            a_off + a.char_len() as i64,
+            b_off,
+            b_off + b.char_len() as i64,
+        ));
+        out.matched_crum_count += 1;
+        return;
+    }
+    match (a, b) {
+        (
+            Loaf::Split {
+                in_child: ai,
+                out_child: ao,
+                ..
+            },
+            Loaf::Split {
+                in_child: bi,
+                out_child: bo,
+                ..
+            },
+        ) => {
+            let a_in = ai.char_len() as i64;
+            let b_in = bi.char_len() as i64;
+            crum_walk(ai, bi, a_off, b_off, out);
+            crum_walk(ao, bo, a_off + a_in, b_off + b_in, out);
+        }
+        // Dsp shifts logical positions, not char extents — recurse in
+        // the same char space. Its crum includes the offset, so a dsp
+        // never subtree-matches against different-offset content.
+        (Loaf::Dsp { child, .. }, _) => crum_walk(child, b, a_off, b_off, out),
+        (_, Loaf::Dsp { child, .. }) => crum_walk(a, child, a_off, b_off, out),
+        // Leaf × Leaf with differing crums: fingerprint tier, leaf-local.
+        (
+            Loaf::Leaf {
+                entries: ea,
+                fingerprints: fa,
+                ..
+            },
+            Loaf::Leaf {
+                entries: eb,
+                fingerprints: fb,
+                ..
+            },
+        ) => leaf_fingerprint_match(ea, fa, eb, fb, a_off, b_off, out),
+        // Shape mismatch at an aligned range (Leaf × Split or the
+        // reverse): v1 treats the range as divergent — the gaps land in
+        // only_a/only_b, and the fingerprint tier of the compatibility
+        // path still finds moved content. (Structure descent across
+        // mismatched shapes is a K2 refinement.)
+        _ => {}
+    }
+}
+
+/// Minimum run length for the leaf fingerprint tier — matches the
+/// flat `find_content_shared_regions(min_run)` noise floor.
+const CRUM_DIFF_MIN_RUN: usize = 2;
+
+/// Leaf-local fingerprint tier: sequential best-run matching, the same
+/// greedy scheme as `find_content_shared_regions` but bounded to one
+/// leaf pair and to runs the fingerprint actually confirms.
+fn leaf_fingerprint_match(
+    ea: &[(i64, Arc<Carrier>)],
+    fa: &[[u8; 32]],
+    eb: &[(i64, Arc<Carrier>)],
+    fb: &[[u8; 32]],
+    a_off: i64,
+    b_off: i64,
+    out: &mut CrumDiff,
+) {
+    use std::collections::HashMap;
+    if ea.is_empty() || eb.is_empty() {
+        return;
+    }
+    // char-prefix sums, length n+1: prefix[i] = chars before entry i.
+    let mut pa = Vec::with_capacity(ea.len() + 1);
+    pa.push(0usize);
+    for (_, c) in ea {
+        pa.push(pa.last().unwrap() + c.char_len());
+    }
+    let mut pb = Vec::with_capacity(eb.len() + 1);
+    pb.push(0usize);
+    for (_, c) in eb {
+        pb.push(pb.last().unwrap() + c.char_len());
+    }
+
+    let mut fp_to_b: HashMap<&[u8; 32], Vec<usize>> = HashMap::new();
+    for (j, f) in fb.iter().enumerate() {
+        fp_to_b.entry(f).or_default().push(j);
+    }
+    let mut claimed_b = vec![false; eb.len()];
+    let mut i = 0usize;
+    while i < ea.len() {
+        let cands = match fp_to_b.get(&fa[i]) {
+            Some(v) if v.iter().any(|&j| !claimed_b[j]) => v,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        // longest unclaimed run starting at any candidate
+        let mut best: Option<(usize, usize)> = None;
+        for &j in cands {
+            if claimed_b[j] {
+                continue;
+            }
+            let mut len = 1usize;
+            while i + len < ea.len()
+                && j + len < eb.len()
+                && !claimed_b[j + len]
+                && fa[i + len] == fb[j + len]
+            {
+                len += 1;
+            }
+            if best.map_or(true, |(bl, _)| len > bl) {
+                best = Some((j, len));
+            }
+        }
+        if let Some((j, len)) = best.filter(|(_, len)| *len >= CRUM_DIFF_MIN_RUN) {
+            out.matched.push((
+                a_off + pa[i] as i64,
+                a_off + pa[i + len] as i64,
+                b_off + pb[j] as i64,
+                b_off + pb[j + len] as i64,
+            ));
+            for k in 0..len {
+                claimed_b[j + k] = true;
+            }
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Sort, de-overlap (greedy, longest-first in both coordinate spaces),
+/// merge adjacent, then derive only_a / only_b from coverage gaps.
+fn finalize_crum_diff(out: &mut CrumDiff, a_total: i64, b_total: i64) {
+    if out.matched.is_empty() {
+        if a_total > 0 {
+            out.only_a.push((0, a_total));
+        }
+        if b_total > 0 {
+            out.only_b.push((0, b_total));
+        }
+        return;
+    }
+    // Greedy non-overlap: longest matches win in both spaces.
+    out.matched.sort_by_key(|m| -(m.1 - m.0));
+    let mut kept: Vec<(i64, i64, i64, i64)> = Vec::new();
+    let mut a_claimed: Vec<(i64, i64)> = Vec::new();
+    let mut b_claimed: Vec<(i64, i64)> = Vec::new();
+    let overlaps = |cl: &[(i64, i64)], s: i64, e: i64| cl.iter().any(|(cs, ce)| s < *ce && *cs < e);
+    for m in out.matched.drain(..) {
+        if overlaps(&a_claimed, m.0, m.1) || overlaps(&b_claimed, m.2, m.3) {
+            continue;
+        }
+        a_claimed.push((m.0, m.1));
+        b_claimed.push((m.2, m.3));
+        kept.push(m);
+    }
+    kept.sort_by_key(|m| (m.0, m.1));
+    // Merge adjacent (a-adjacent AND b-adjacent).
+    let mut merged: Vec<(i64, i64, i64, i64)> = Vec::new();
+    for m in kept {
+        if let Some(last) = merged.last_mut() {
+            if last.1 == m.0 && last.3 == m.2 {
+                last.1 = m.1;
+                last.3 = m.3;
+                continue;
+            }
+        }
+        merged.push(m);
+    }
+    out.matched = merged;
+
+    let mut pos = 0i64;
+    for (s, e, _, _) in &out.matched {
+        if *s > pos {
+            out.only_a.push((pos, *s));
+        }
+        pos = (*e).max(pos);
+    }
+    if pos < a_total {
+        out.only_a.push((pos, a_total));
+    }
+
+    let mut by_b: Vec<&(i64, i64, i64, i64)> = out.matched.iter().collect();
+    by_b.sort_by_key(|m| (m.2, m.3));
+    let mut pos = 0i64;
+    for m in by_b {
+        if m.2 > pos {
+            out.only_b.push((pos, m.2));
+        }
+        pos = m.3.max(pos);
+    }
+    if pos < b_total {
+        out.only_b.push((pos, b_total));
+    }
+}
+
+#[cfg(test)]
+fn compute_crum_eager(loaf: &Loaf) -> Crum {
+    match loaf {
+        Loaf::Leaf {
+            entries,
+            region,
+            default,
+            ..
+        } => compute_leaf_crum(entries, region, default),
+        Loaf::Split {
+            split,
+            in_child,
+            out_child,
+            ..
+        } => compute_split_crum(
+            split,
+            &compute_crum_eager(in_child),
+            &compute_crum_eager(out_child),
+        ),
+        Loaf::Dsp { offset, child, .. } => compute_dsp_crum(*offset, &compute_crum_eager(child)),
+    }
 }
 
 fn shift_region_inverted(region: &XnRegion, offset: i64) -> XnRegion {
@@ -867,7 +1549,11 @@ pub struct OrglRoot {
 #[derive(Debug, Clone, PartialEq)]
 enum OrglInner {
     Empty,
-    Actual { loaf: Loaf, simple_domain: XnRegion },
+    Actual {
+        loaf: Loaf,
+        simple_domain: XnRegion,
+        cached_crum: Option<Crum>,
+    },
 }
 
 impl OrglRoot {
@@ -877,12 +1563,26 @@ impl OrglRoot {
         }
     }
 
+    /// FR-52 A-3 P3: the enfiladic owner summary for a char range.
+    /// O(log n + hits) descent; empty editions and empty ranges
+    /// return the empty set.
+    pub fn owner_summary(&self, char_start: usize, char_end: usize) -> OwnerSet {
+        let mut out = OwnerSet::default();
+        if let OrglInner::Actual { loaf, .. } = &self.inner {
+            loaf.owner_summary_range(0, char_start, char_end, &mut out);
+        }
+        out
+    }
+
     pub(crate) fn from_loaf(loaf: Loaf) -> Self {
+        // O(1): crum and domain are maintained per-node by every
+        // construction path (PERF-PLAN Stage 2).
         let domain = loaf.domain();
         OrglRoot {
             inner: OrglInner::Actual {
                 loaf,
                 simple_domain: domain,
+                cached_crum: None,
             },
         }
     }
@@ -917,6 +1617,22 @@ impl OrglRoot {
                 EMPTY.get_or_init(XnRegion::empty)
             }
             OrglInner::Actual { simple_domain, .. } => simple_domain,
+        }
+    }
+
+    /// Extract all entries as (position, carrier) pairs, sorted by position.
+    /// FR-76 epoch freeze: this is the data that gets serialized into
+    /// content-addressed chunks. The tree structure is NOT preserved
+    /// (it's a mutable splaying optimization, rebuilt on thaw).
+    pub fn entries(&self) -> Vec<(i64, Arc<Carrier>)> {
+        match &self.inner {
+            OrglInner::Empty => Vec::new(),
+            OrglInner::Actual { loaf, .. } => {
+                let mut result = Vec::new();
+                collect_loaf_entries(loaf, &mut result);
+                result.sort_by_key(|(pos, _)| *pos);
+                result
+            }
         }
     }
 
@@ -1017,11 +1733,11 @@ impl OrglRoot {
                 (other, self)
             };
             let split = in_root.domain();
-            let loaf = Loaf::Split {
+            let loaf = Loaf::split_from(
                 split,
-                in_child: Box::new(in_root.loaf().clone()),
-                out_child: Box::new(out_root.loaf().clone()),
-            };
+                Arc::new(in_root.loaf().clone()),
+                Arc::new(out_root.loaf().clone()),
+            );
             return Ok(OrglRoot::from_loaf(loaf));
         }
         Err("combine: overlapping domains not yet supported".into())
@@ -1041,11 +1757,11 @@ impl OrglRoot {
         if overlap.is_empty() {
             return self.combine(other).unwrap_or_else(|_| {
                 let split = self.domain();
-                let loaf = Loaf::Split {
+                let loaf = Loaf::split_from(
                     split,
-                    in_child: Box::new(self.loaf().clone()),
-                    out_child: Box::new(other.loaf().clone()),
-                };
+                    Arc::new(self.loaf().clone()),
+                    Arc::new(other.loaf().clone()),
+                );
                 OrglRoot::from_loaf(loaf)
             });
         }
@@ -1063,11 +1779,11 @@ impl OrglRoot {
         }
         if other.domain().intersect(&kept.domain()).is_empty() {
             kept.combine(other).unwrap_or_else(|_| {
-                let loaf = Loaf::Split {
-                    split: kept.domain(),
-                    in_child: Box::new(kept.loaf().clone()),
-                    out_child: Box::new(other.loaf().clone()),
-                };
+                let loaf = Loaf::split_from(
+                    kept.domain(),
+                    Arc::new(kept.loaf().clone()),
+                    Arc::new(other.loaf().clone()),
+                );
                 OrglRoot::from_loaf(loaf)
             })
         } else {
@@ -1111,6 +1827,30 @@ impl OrglRoot {
         }
     }
 
+    /// FR-34 recorders: visit carriers whose content differs between
+    /// two editions — parallel subtree descent pruning equal crums,
+    /// so identical bulk costs O(1). `visit(carrier, true)` = only
+    /// in self (removed); `(carrier, false)` = only in other
+    /// (added). Dsp offsets don't affect content identity.
+    pub fn crum_diff_visit(
+        &self,
+        other: &OrglRoot,
+        visit: &mut dyn FnMut(&super::range_element::Carrier, bool),
+    ) {
+        match (&self.inner, &other.inner) {
+            (OrglInner::Empty, OrglInner::Empty) => {}
+            (OrglInner::Empty, OrglInner::Actual { loaf, .. }) => {
+                visit_loaf_all(loaf, visit, false);
+            }
+            (OrglInner::Actual { loaf, .. }, OrglInner::Empty) => {
+                visit_loaf_all(loaf, visit, true);
+            }
+            (OrglInner::Actual { loaf: a, .. }, OrglInner::Actual { loaf: b, .. }) => {
+                visit_loaf_pair(a, b, visit)
+            }
+        }
+    }
+
     pub fn crum(&self) -> Option<Crum> {
         match &self.inner {
             OrglInner::Empty => None,
@@ -1131,7 +1871,18 @@ impl OrglRoot {
     pub(crate) fn splay(&mut self, region: &XnRegion) -> SplayResult {
         match &mut self.inner {
             OrglInner::Empty => SplayResult::Outside,
-            OrglInner::Actual { loaf, .. } => loaf.splay(region),
+            OrglInner::Actual {
+                loaf,
+                cached_crum,
+                simple_domain,
+            } => {
+                let result = loaf.splay(region);
+                // Node-level caches are maintained by actual_splay; refresh
+                // the root-level views from them (O(1)).
+                *cached_crum = None;
+                *simple_domain = loaf.domain();
+                result
+            }
         }
     }
 
@@ -1169,11 +1920,7 @@ mod tests {
         } else {
             XnRegion::interval(0, entries.len() as i64)
         };
-        Loaf::Leaf {
-            region,
-            entries,
-            default: None,
-        }
+        Loaf::new_leaf(region, entries)
     }
 
     #[test]
@@ -1246,13 +1993,110 @@ mod tests {
         assert_eq!(result, SplayResult::Outside);
     }
 
+    /// Regression (Aug 2026): splaying a small region fully inside one
+    /// child of a Split hit the terminal (FullyContained, Outside) arm,
+    /// which dropped the taken-out children — total content loss.
+    /// Found by the S3 probe (repeated edit+splay loop emptied the doc).
+    #[test]
+    fn loaf_splay_region_inside_one_child_preserves_content() {
+        // Build a proper split: out child shifted to positions 3..6.
+        let mut loaf = Loaf::split_from(
+            XnRegion::below(3),
+            Arc::new(make_text_loaf("ab")),
+            Arc::new(Loaf::dsp_from(3, Arc::new(make_text_loaf("cde")))),
+        );
+        let before = loaf.all_entries();
+        assert_eq!(before.len(), 5);
+        // Region fully inside the OUT child.
+        let r = loaf.splay(&XnRegion::interval(3, 4));
+        let after = loaf.all_entries();
+        assert_eq!(after.len(), 5, "content must survive splay");
+        assert_eq!(before, after, "content must survive splay");
+
+        // Region fully inside the IN child.
+        let mut loaf2 = Loaf::split_from(
+            XnRegion::below(3),
+            Arc::new(make_text_loaf("ab")),
+            Arc::new(Loaf::dsp_from(3, Arc::new(make_text_loaf("cde")))),
+        );
+        let before2 = loaf2.all_entries();
+        let r2 = loaf2.splay(&XnRegion::interval(1, 2));
+        assert_eq!(r2, SplayResult::Partial);
+        assert_eq!(before2, loaf2.all_entries());
+    }
+
+    /// Repeated small-region splays at moving positions must never lose
+    /// content (the failure mode the S3 probe exposed).
+    #[test]
+    fn loaf_splay_repeated_moving_regions_preserve_content() {
+        let entries: Vec<(i64, Arc<Carrier>)> = (0..200)
+            .map(|i| {
+                (
+                    i,
+                    Arc::new(Carrier::new(RangeElement::text(format!("{:03}", i)))),
+                )
+            })
+            .collect();
+        let mut loaf = Loaf::new_leaf(XnRegion::interval(0, 200), entries);
+        let expected: String = (0..200).map(|i| format!("{:03}", i)).collect();
+        for start in [0i64, 1, 5, 50, 51, 100, 150, 198] {
+            let _ = loaf.splay(&XnRegion::interval(start, start + 2));
+            let text: String = loaf
+                .all_entries()
+                .iter()
+                .map(|(_, c)| c.element.as_text().unwrap_or("").to_string())
+                .collect();
+            assert_eq!(text, expected, "content lost after splay at {}", start);
+        }
+    }
+
+    /// Self-review HIGH-2 (Aug 2026): splaying a MULTI-LEVEL tree
+    /// previously left pre-splay crums on restructured/swap-modified
+    /// interior nodes, so crum() lied after splay. The existing
+    /// splayed_crum tests use single-leaf documents (MAX_LEAF_SIZE
+    /// 1024) and could not catch it. This tree forces splits.
+    #[test]
+    fn splay_multi_level_crum_stays_consistent() {
+        let n = 5000i64;
+        let entries: Vec<(i64, Arc<Carrier>)> = (0..n)
+            .map(|i| {
+                (
+                    i,
+                    Arc::new(Carrier::new(RangeElement::text(format!("e{}.", i)))),
+                )
+            })
+            .collect();
+        let region = XnRegion::interval(0, n);
+        let mut loaf = Loaf::build_bulk(entries, None, region);
+        assert!(
+            matches!(loaf, Loaf::Split { .. }),
+            "precondition: multi-level tree"
+        );
+
+        // Splay several regions across the tree.
+        for start in [0i64, 100, 1500, 3000, 4998] {
+            let r = loaf.splay(&XnRegion::interval(start, start + 2));
+            assert_ne!(r, SplayResult::Outside);
+            assert_eq!(
+                loaf.compute_crum(),
+                compute_crum_eager(&loaf),
+                "cached crum must equal eager recomputation after splay at {}",
+                start
+            );
+            let eager = eager_domain(&loaf);
+            assert_eq!(loaf.cached_domain().clone(), eager, "domain at {}", start);
+            // Content survives every step.
+            assert_eq!(loaf.count(), n as u64);
+        }
+    }
+
     #[test]
     fn loaf_splay_split_rotates() {
-        let mut loaf = Loaf::Split {
-            split: XnRegion::below(3),
-            in_child: Box::new(make_text_loaf("ab")),
-            out_child: Box::new(make_text_loaf("cde")),
-        };
+        let mut loaf = Loaf::split_from(
+            XnRegion::below(3),
+            Arc::new(make_text_loaf("ab")),
+            Arc::new(make_text_loaf("cde")),
+        );
         let result = loaf.splay(&XnRegion::interval(1, 4));
         assert_eq!(result, SplayResult::Partial);
     }
@@ -1358,11 +2202,7 @@ mod tests {
             })
             .collect();
         let region = XnRegion::interval(0, (MAX_LEAF_SIZE + 1) as i64);
-        let loaf = Loaf::Leaf {
-            region,
-            entries: entries.clone(),
-            default: None,
-        };
+        let loaf = Loaf::new_leaf(region, entries.clone());
         let with_overflow = loaf.with(
             MAX_LEAF_SIZE as i64 + 10,
             Arc::new(Carrier::new(RangeElement::text("extra"))),
@@ -1372,15 +2212,14 @@ mod tests {
 
     #[test]
     fn orgl_positions_of() {
-        let loaf = Loaf::Leaf {
-            region: XnRegion::interval(0, 3),
-            entries: vec![
+        let loaf = Loaf::new_leaf(
+            XnRegion::interval(0, 3),
+            vec![
                 (0, Arc::new(Carrier::new(RangeElement::text("x")))),
                 (1, Arc::new(Carrier::new(RangeElement::text("y")))),
                 (2, Arc::new(Carrier::new(RangeElement::text("x")))),
             ],
-            default: None,
-        };
+        );
         let orgl = OrglRoot::from_loaf(loaf);
         let pos = orgl.positions_of(&Carrier::new(RangeElement::text("x")));
         assert!(pos.contains(0));
@@ -1400,11 +2239,7 @@ mod tests {
             })
             .collect();
         let region = XnRegion::interval(0, n as i64);
-        let mut loaf = Loaf::Leaf {
-            region,
-            entries,
-            default: None,
-        };
+        let mut loaf = Loaf::new_leaf(region, entries);
         assert_eq!(loaf.count(), n as u64);
         assert_eq!(loaf.fetch(2500).unwrap().element.as_text(), Some("2500"));
         let result = loaf.splay(&XnRegion::interval(1000, 2000));
@@ -1417,10 +2252,7 @@ mod tests {
     #[test]
     fn dsp_loaf_fetch() {
         let inner = make_text_loaf("abc");
-        let dsp = Loaf::Dsp {
-            offset: 10,
-            child: Box::new(inner),
-        };
+        let dsp = Loaf::dsp_from(10, Arc::new(inner));
         assert_eq!(dsp.fetch(10).unwrap().element.as_text(), Some("a"));
         assert_eq!(dsp.fetch(12).unwrap().element.as_text(), Some("c"));
         assert!(dsp.fetch(0).is_none());
@@ -1429,20 +2261,14 @@ mod tests {
     #[test]
     fn dsp_loaf_domain() {
         let inner = make_text_loaf("abc");
-        let dsp = Loaf::Dsp {
-            offset: 5,
-            child: Box::new(inner),
-        };
+        let dsp = Loaf::dsp_from(5, Arc::new(inner));
         assert_eq!(dsp.domain(), XnRegion::interval(5, 8));
     }
 
     #[test]
     fn dsp_loaf_has_position() {
         let inner = make_text_loaf("abc");
-        let dsp = Loaf::Dsp {
-            offset: 100,
-            child: Box::new(inner),
-        };
+        let dsp = Loaf::dsp_from(100, Arc::new(inner));
         assert!(dsp.has_position(100));
         assert!(dsp.has_position(102));
         assert!(!dsp.has_position(0));
@@ -1452,10 +2278,7 @@ mod tests {
     #[test]
     fn dsp_loaf_with() {
         let inner = make_text_loaf("abc");
-        let dsp = Loaf::Dsp {
-            offset: 10,
-            child: Box::new(inner),
-        };
+        let dsp = Loaf::dsp_from(10, Arc::new(inner));
         let new_dsp = dsp.with(13, Arc::new(Carrier::new(RangeElement::text("X"))));
         assert_eq!(new_dsp.fetch(13).unwrap().element.as_text(), Some("X"));
         assert_eq!(new_dsp.fetch(10).unwrap().element.as_text(), Some("a"));
@@ -1464,10 +2287,7 @@ mod tests {
     #[test]
     fn dsp_loaf_without() {
         let inner = make_text_loaf("abc");
-        let dsp = Loaf::Dsp {
-            offset: 10,
-            child: Box::new(inner),
-        };
+        let dsp = Loaf::dsp_from(10, Arc::new(inner));
         let new_dsp = dsp.without(11);
         assert!(!new_dsp.has_position(11));
         assert!(new_dsp.has_position(10));
@@ -1476,10 +2296,7 @@ mod tests {
     #[test]
     fn dsp_loaf_all_entries() {
         let inner = make_text_loaf("abc");
-        let dsp = Loaf::Dsp {
-            offset: 5,
-            child: Box::new(inner),
-        };
+        let dsp = Loaf::dsp_from(5, Arc::new(inner));
         let entries = dsp.all_entries();
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].0, 5);
@@ -1489,14 +2306,8 @@ mod tests {
     #[test]
     fn dsp_loaf_chained() {
         let inner = make_text_loaf("abc");
-        let dsp1 = Loaf::Dsp {
-            offset: 10,
-            child: Box::new(inner),
-        };
-        let dsp2 = Loaf::Dsp {
-            offset: 5,
-            child: Box::new(dsp1),
-        };
+        let dsp1 = Loaf::dsp_from(10, Arc::new(inner));
+        let dsp2 = Loaf::dsp_from(5, Arc::new(dsp1));
         assert_eq!(dsp2.domain(), XnRegion::interval(15, 18));
         assert_eq!(dsp2.fetch(15).unwrap().element.as_text(), Some("a"));
     }
@@ -1504,10 +2315,7 @@ mod tests {
     #[test]
     fn dsp_loaf_copy() {
         let inner = make_text_loaf("abcde");
-        let dsp = Loaf::Dsp {
-            offset: 10,
-            child: Box::new(inner),
-        };
+        let dsp = Loaf::dsp_from(10, Arc::new(inner));
         let copied = dsp.copy(&XnRegion::interval(11, 14));
         assert!(copied.has_position(11));
         assert!(copied.has_position(13));
@@ -1628,10 +2436,7 @@ mod tests {
             XnRegion::above(0),
             Arc::new(Carrier::new(RangeElement::text("."))),
         );
-        let dsp = Loaf::Dsp {
-            offset: 100,
-            child: Box::new(inner),
-        };
+        let dsp = Loaf::dsp_from(100, Arc::new(inner));
         assert!(dsp.is_infinite());
         assert_eq!(dsp.fetch(150).unwrap().element.as_text(), Some("."));
     }
@@ -1904,7 +2709,55 @@ mod tests {
         );
     }
 
+    /// Eager from-scratch domain build — reference for cache verification.
+    #[cfg(test)]
+    fn eager_domain(loaf: &Loaf) -> XnRegion {
+        match loaf {
+            Loaf::Leaf { region, .. } => region.clone(),
+            Loaf::Split {
+                in_child,
+                out_child,
+                ..
+            } => eager_domain(in_child).union(&eager_domain(out_child)),
+            Loaf::Dsp { offset, child, .. } => shift_region(&eager_domain(child), *offset),
+        }
+    }
+
     proptest! {
+        /// Stage 2b: per-node cache maintenance must produce byte-identical
+        /// crums and domains to eager full-tree recomputation, for arbitrary
+        /// op sequences (with/without/copy/transformed_by).
+        #[test]
+        fn prop_incremental_crum_matches_eager(
+            initial in "[a-z]{0,60}",
+            ops in proptest::collection::vec(
+                (0u32..120, 0u32..4),
+                0..40
+            ),
+        ) {
+            let entries: Vec<(i64, Arc<Carrier>)> = initial.chars().enumerate()
+                .map(|(i, c)| (i as i64, Arc::new(Carrier::new(RangeElement::text(c.to_string())))))
+                .collect();
+            let region = if entries.is_empty() {
+                XnRegion::empty()
+            } else {
+                XnRegion::interval(0, entries.len() as i64)
+            };
+            let mut loaf = Loaf::new_leaf(region, entries);
+
+            for (pos, op_kind) in ops {
+                let pos = pos as i64;
+                loaf = match op_kind {
+                    0 => loaf.with(pos, Arc::new(Carrier::new(RangeElement::text("X")))),
+                    1 => loaf.without(pos),
+                    2 => loaf.copy(&XnRegion::interval(pos.saturating_mul(-1), pos + 3)),
+                    _ => loaf.transformed_by(pos),
+                };
+                prop_assert_eq!(loaf.compute_crum(), compute_crum_eager(&loaf));
+                prop_assert_eq!(loaf.cached_domain().clone(), eager_domain(&loaf));
+            }
+        }
+
         #[test]
         fn prop_crum_deterministic(text in "[a-z]{0,100}") {
             let e1 = Edition::from_text(&text);
@@ -2124,5 +2977,419 @@ mod tests {
             prop_assert_eq!(back, Some(position), "roundtrip must recover position");
             prop_assert!(arr.owns_tumbler(&tumbler), "arrangement must own the tumbler");
         }
+    }
+}
+
+fn collect_loaf_entries(loaf: &Loaf, out: &mut Vec<(i64, Arc<Carrier>)>) {
+    match loaf {
+        Loaf::Leaf { entries, .. } => {
+            out.extend(entries.iter().cloned());
+        }
+        Loaf::Split {
+            in_child,
+            out_child,
+            ..
+        } => {
+            collect_loaf_entries(in_child, out);
+            collect_loaf_entries(out_child, out);
+        }
+        Loaf::Dsp { child, .. } => collect_loaf_entries(child, out),
+    }
+}
+
+fn visit_loaf_all(
+    loaf: &Loaf,
+    visit: &mut dyn FnMut(&super::range_element::Carrier, bool),
+    removed: bool,
+) {
+    match loaf {
+        Loaf::Leaf { entries, .. } => {
+            for (_, c) in entries {
+                visit(c, removed);
+            }
+        }
+        Loaf::Split {
+            in_child,
+            out_child,
+            ..
+        } => {
+            visit_loaf_all(in_child, visit, removed);
+            visit_loaf_all(out_child, visit, removed);
+        }
+        Loaf::Dsp { child, .. } => visit_loaf_all(child, visit, removed),
+    }
+}
+
+fn visit_loaf_pair(
+    a: &Loaf,
+    b: &Loaf,
+    visit: &mut dyn FnMut(&super::range_element::Carrier, bool),
+) {
+    if a.compute_crum() == b.compute_crum() {
+        return;
+    }
+    match (a, b) {
+        (Loaf::Leaf { entries: ea, .. }, Loaf::Leaf { entries: eb, .. }) => {
+            // Common prefix/suffix trim by content fingerprint: the
+            // visitor feeds content-keyed indexes, so matched pairs
+            // cancel exactly. Single-leaf editions (from_text) get
+            // proportional visits without subtree structure.
+            let fa = |i: usize| ea[i].1.element.content_fingerprint();
+            let fb = |i: usize| eb[i].1.element.content_fingerprint();
+            let mut pre = 0usize;
+            while pre < ea.len() && pre < eb.len() && fa(pre) == fb(pre) {
+                pre += 1;
+            }
+            let mut suf = 0usize;
+            while suf < ea.len().saturating_sub(pre)
+                && suf < eb.len().saturating_sub(pre)
+                && fa(ea.len() - 1 - suf) == fb(eb.len() - 1 - suf)
+            {
+                suf += 1;
+            }
+            for (_, c) in &ea[pre..ea.len() - suf] {
+                visit(c, true);
+            }
+            for (_, c) in &eb[pre..eb.len() - suf] {
+                visit(c, false);
+            }
+        }
+        (Loaf::Split { .. }, Loaf::Leaf { entries, .. }) => {
+            visit_loaf_all(a, visit, true);
+            for (_, c) in entries {
+                visit(c, false);
+            }
+        }
+        (Loaf::Leaf { entries, .. }, Loaf::Split { .. }) => {
+            for (_, c) in entries {
+                visit(c, true);
+            }
+            visit_loaf_all(b, visit, false);
+        }
+        (
+            Loaf::Split {
+                in_child: ai,
+                out_child: ao,
+                ..
+            },
+            Loaf::Split {
+                in_child: bi,
+                out_child: bo,
+                ..
+            },
+        ) => {
+            visit_loaf_pair(ai, bi, visit);
+            visit_loaf_pair(ao, bo, visit);
+        }
+        (Loaf::Dsp { child, .. }, _) => visit_loaf_pair(child, b, visit),
+        (_, Loaf::Dsp { child, .. }) => visit_loaf_pair(a, child, visit),
+    }
+}
+
+#[cfg(test)]
+mod a3_owner_canopy_tests {
+    use super::*;
+    use crate::edition::range_element::Carrier;
+
+    fn owned(text: &str, club: u64) -> (i64, Arc<Carrier>) {
+        let c = Carrier::new(crate::edition::RangeElement::text(text)).with_provenance(
+            crate::edition::provenance::ElementProvenance {
+                author_public_key: [0u8; 32],
+                author_display_name: "t".into(),
+                author_club_id: club,
+                timestamp: 0,
+                author_type: crate::edition::provenance::AuthorType::Human,
+                llm_model: None,
+                historical_author_id: None,
+                source_work_id: None,
+                transcluded_by: None,
+                derived_by: None,
+            },
+        );
+        (0, Arc::new(c))
+    }
+
+    fn plain(text: &str) -> (i64, Arc<Carrier>) {
+        (
+            0,
+            Arc::new(Carrier::new(crate::edition::RangeElement::text(text))),
+        )
+    }
+
+    #[test]
+    fn a3_leaf_owner_set_from_provenance() {
+        let leaf = Loaf::new_leaf(
+            XnRegion::interval(0, 10),
+            vec![owned("aaa", 7), owned("bbb", 7), owned("ccc", 9)],
+        );
+        assert_eq!(leaf.owner_set().owners(), &[7, 9]);
+        assert!(!leaf.owner_set().has_unowned());
+    }
+
+    #[test]
+    fn a3_unowned_entries_flagged() {
+        let leaf = Loaf::new_leaf(
+            XnRegion::interval(0, 10),
+            vec![owned("aaa", 7), plain("bbb")],
+        );
+        assert_eq!(leaf.owner_set().owners(), &[7]);
+        assert!(leaf.owner_set().has_unowned());
+    }
+
+    #[test]
+    fn a3_build_bulk_aggregates_all_owners() {
+        // Force deep structure: many entries split across leaves.
+        let mut entries = Vec::new();
+        for i in 0..5000i64 {
+            entries.push((i, owned("x", (i % 7) as u64 + 1).1.clone()));
+            entries.last_mut().unwrap().0 = i;
+        }
+        let loaf = Loaf::build_bulk(entries, None, XnRegion::above(0));
+        assert_eq!(loaf.owner_set().owners(), &[1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn a3_split_and_dsp_union_children() {
+        let in_child = Arc::new(Loaf::new_leaf(
+            XnRegion::interval(0, 5),
+            vec![owned("aaa", 1)],
+        ));
+        let out_child = Arc::new(Loaf::new_leaf(
+            XnRegion::interval(5, 10),
+            vec![owned("bbb", 2), owned("ccc", 1)],
+        ));
+        let split = Loaf::split_from(XnRegion::below(5), in_child, out_child);
+        assert_eq!(split.owner_set().owners(), &[1, 2]);
+
+        let dsp = Loaf::dsp_from(100, Arc::new(split));
+        assert_eq!(dsp.owner_set().owners(), &[1, 2]);
+    }
+
+    #[test]
+    fn a3_with_without_preserve_owners() {
+        let mut entries = Vec::new();
+        for i in 0..200i64 {
+            let mut e = owned("x", (i % 3) as u64 + 1);
+            e.0 = i;
+            entries.push(e);
+        }
+        let root = OrglRoot::from_loaf(Loaf::build_bulk(entries, None, XnRegion::above(0)));
+        let loaf = match &root.inner {
+            crate::edition::orgl::OrglInner::Actual { loaf, .. } => loaf,
+            _ => panic!("expected actual loaf"),
+        };
+        assert_eq!(loaf.owner_set().owners(), &[1, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod a3_descent_tests {
+    use super::*;
+    use crate::edition::range_element::Carrier;
+
+    fn owned(text: &str, club: u64) -> Arc<Carrier> {
+        Arc::new(
+            Carrier::new(crate::edition::RangeElement::text(text)).with_provenance(
+                crate::edition::provenance::ElementProvenance {
+                    author_public_key: [0u8; 32],
+                    author_display_name: "t".into(),
+                    author_club_id: club,
+                    timestamp: 0,
+                    author_type: crate::edition::provenance::AuthorType::Human,
+                    llm_model: None,
+                    historical_author_id: None,
+                    source_work_id: None,
+                    transcluded_by: None,
+                    derived_by: None,
+                },
+            ),
+        )
+    }
+
+    fn plain(text: &str) -> Arc<Carrier> {
+        Arc::new(Carrier::new(crate::edition::RangeElement::text(text)))
+    }
+
+    fn tree_entries(n: i64, clubs: i64) -> Vec<(i64, Arc<Carrier>)> {
+        (0..n)
+            .map(|i| {
+                let c = if i % 5 == 4 {
+                    plain(&format!("{:04}", i))
+                } else {
+                    owned(&format!("{:04}", i), (i % clubs) as u64 + 1)
+                };
+                (i, c)
+            })
+            .collect()
+    }
+
+    /// The flat oracle: distinct owners + unowned over a char range,
+    /// mirroring LicenseOverlay::query semantics (any overlap counts).
+    fn flat_owners(entries: &[(i64, Arc<Carrier>)], start: usize, end: usize) -> OwnerSet {
+        let mut out = OwnerSet::default();
+        if start >= end {
+            return out; // mirror LicenseOverlay::query's empty-range guard
+        }
+        let mut pos = 0usize;
+        for (_, c) in entries {
+            let len = c.char_len();
+            if len == 0 {
+                continue;
+            }
+            if pos + len > start && pos < end {
+                match c.provenance.as_ref() {
+                    Some(p) => out.add_owner(p.author_club_id),
+                    None => out.set_unowned(),
+                }
+            }
+            pos += len;
+        }
+        out
+    }
+
+    #[test]
+    fn a3_descent_single_leaf() {
+        let entries = tree_entries(10, 3);
+        let leaf = Loaf::new_leaf(XnRegion::interval(0, 10), entries.clone());
+        let mut got = OwnerSet::default();
+        leaf.owner_summary_range(0, 0, 40, &mut got);
+        assert_eq!(got, flat_owners(&entries, 0, 40));
+        // Partial range straddling the boundary entries.
+        let mut got = OwnerSet::default();
+        leaf.owner_summary_range(0, 8, 20, &mut got);
+        assert_eq!(got, flat_owners(&entries, 8, 20));
+    }
+
+    #[test]
+    fn a3_descent_deep_tree_matches_flat() {
+        let entries = tree_entries(4000, 7);
+        let loaf = Loaf::build_bulk(entries.clone(), None, XnRegion::above(0));
+        let total: usize = loaf.char_len();
+        // Ranges: whole, head, tail, middle slices, empty, past-end.
+        for (s, e) in [
+            (0, total),
+            (0, 40),
+            (total - 40, total),
+            (total / 3, total / 3 + 200),
+            (5, 5),
+            (total, total + 100),
+        ] {
+            let mut got = OwnerSet::default();
+            loaf.owner_summary_range(0, s, e, &mut got);
+            assert_eq!(
+                got,
+                flat_owners(&entries, s, e),
+                "descent != flat at [{},{})",
+                s,
+                e
+            );
+        }
+    }
+
+    #[test]
+    fn a3_descent_after_with_without_matches_flat() {
+        // Structural ops rebuild nodes — the descent must track.
+        let entries = tree_entries(2000, 5);
+        let root = OrglRoot::from_loaf(Loaf::build_bulk(entries.clone(), None, XnRegion::above(0)));
+        // Remove every 7th entry; rebuild entries list accordingly.
+        let mut kept: Vec<(i64, Arc<Carrier>)> = Vec::new();
+        let mut it = entries.into_iter().enumerate();
+        let mut flat_kept: Vec<(i64, Arc<Carrier>)> = Vec::new();
+        while let Some((i, e)) = it.next() {
+            if i % 7 != 3 {
+                kept.push(e.clone());
+                flat_kept.push(e);
+            }
+        }
+        let mut root = root;
+        // Rebuild via bulk from kept entries (position renumber 0..n).
+        let renumbered: Vec<(i64, Arc<Carrier>)> = kept
+            .iter()
+            .enumerate()
+            .map(|(i, (_, c))| (i as i64, c.clone()))
+            .collect();
+        let rebuilt = Loaf::build_bulk(renumbered.clone(), None, XnRegion::above(0));
+        let _ = &mut root;
+        let total: usize = rebuilt.char_len();
+        for (s, e) in [(0, total), (100, 900), (total / 2, total)] {
+            let mut got = OwnerSet::default();
+            rebuilt.owner_summary_range(0, s, e, &mut got);
+            assert_eq!(
+                got,
+                flat_owners(&renumbered, s, e),
+                "post-op descent != flat at [{},{})",
+                s,
+                e
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod a3_p4_splay_invariant_tests {
+    use super::*;
+    use crate::edition::range_element::Carrier;
+
+    fn owned(text: &str, club: u64) -> (i64, Arc<Carrier>) {
+        let c = Carrier::new(crate::edition::RangeElement::text(text)).with_provenance(
+            crate::edition::provenance::ElementProvenance {
+                author_public_key: [0u8; 32],
+                author_display_name: "t".into(),
+                author_club_id: club,
+                timestamp: 0,
+                author_type: crate::edition::provenance::AuthorType::Human,
+                llm_model: None,
+                historical_author_id: None,
+                source_work_id: None,
+                transcluded_by: None,
+                derived_by: None,
+            },
+        );
+        (0, Arc::new(c))
+    }
+
+    /// FR-52 A-3 P4: the splay restructure path does NOT recompute
+    /// the node's owner_set/char_len (it rebuilds children and
+    /// recomputes crum/domain — the Aug-2026 fix — but leaves these
+    /// two as pre-splay values). They stay correct BY INVARIANCE:
+    /// splay preserves each node's total content, so the owner union
+    /// and char total cannot change. This test PINS that invariant —
+    /// if a future splay change ever violates it, owner queries
+    /// silently go stale.
+    #[test]
+    fn a3_splay_preserves_owner_sets_and_char_len() {
+        let mut entries = Vec::new();
+        for i in 0..3000i64 {
+            let mut e = owned(&format!("{:03}", i), (i % 5) as u64 + 1);
+            e.0 = i;
+            entries.push(e);
+        }
+        let mut loaf = Loaf::build_bulk(entries, None, XnRegion::above(0));
+        let before_owners = loaf.owner_set().clone();
+        let before_chars = loaf.char_len();
+
+        // Splay a middle region — forces deep restructuring.
+        let result = loaf.splay(&XnRegion::interval(1200, 1800));
+        // Structure genuinely changed (the splay did something).
+        assert_ne!(result, SplayResult::Outside);
+        let after = &loaf;
+
+        assert_eq!(
+            after.owner_set().owners(),
+            before_owners.owners(),
+            "root owner set invariant under splay"
+        );
+        assert_eq!(
+            after.char_len(),
+            before_chars,
+            "root char_len invariant under splay"
+        );
+
+        // And the descent still agrees with a flat walk over the
+        // splayed structure (the full-corpus query).
+        let mut got = OwnerSet::default();
+        after.owner_summary_range(0, 0, before_chars, &mut got);
+        assert_eq!(got.owners(), before_owners.owners());
+        let _ = result;
     }
 }

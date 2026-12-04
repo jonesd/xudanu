@@ -25,6 +25,8 @@ interface CompoundBuilderProps {
   onPlaceTransclusion: (sourceWorkId: number, sourceWorkTitle: string, start: number, end: number, text: string) => void;
   onReloadCompound: () => void;
   onFetchSourceText?: (workId: number) => Promise<string | null>;
+  onRemoveSpan?: (sourceWorkId: number, charStart: number, charEnd: number) => Promise<boolean>;
+  onPrint?: () => void;
 }
 
 interface SourceDoc {
@@ -42,41 +44,6 @@ const BRIDGE_COLORS = [
 
 import { escapeHtml } from "../utils/escape";
 
-function renderCompoundText(
-  text: string,
-  spans: SpanRangePayload[],
-  sourceTitles: Record<number, string>,
-  searchTerm?: string,
-): string {
-  if (spans.length === 0) {
-    return highlightSearch(escapeHtml(text), searchTerm ?? "");
-  }
-  const sorted = [...spans].sort((a, b) => a.flat_start - b.flat_start);
-  let html = "";
-  let pos = 0;
-  for (let i = 0; i < sorted.length; i++) {
-    const span = sorted[i];
-    const start = span.flat_start;
-    const end = Math.min(span.flat_end, text.length);
-    if (start < pos) continue;
-    if (start > pos) {
-      html += highlightSearch(escapeHtml(text.slice(pos, start)), searchTerm ?? "");
-    }
-    const title = sourceTitles[span.source_work_id] || `Work ${span.source_work_id.toString(16)}`;
-    const color = BRIDGE_COLORS[i % BRIDGE_COLORS.length];
-    const changedBadge = span.source_changed ? ' <span style="color:#d29922;font-size:10px;">&#x26A0;</span>' : "";
-    html += `<span class="cb-transclusion-span" style="background:${color}20;border-left:3px solid ${color};padding-left:4px;margin-left:-4px;" title="From: ${escapeHtml(title)}${span.source_changed ? ' (source changed)' : ''} — click to highlight source" data-span-idx="${i}">`;
-    html += escapeHtml(text.slice(start, end));
-    html += changedBadge;
-    html += `</span>`;
-    pos = Math.max(pos, end);
-  }
-  if (pos < text.length) {
-    html += highlightSearch(escapeHtml(text.slice(pos)), searchTerm ?? "");
-  }
-  return html;
-}
-
 function highlightSearch(html: string, term: string): string {
   if (!term || term.length < 2) return html;
   const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -91,12 +58,14 @@ export function CompoundBuilder({
   compoundSourceTitles,
   works,
   client,
-  identity,
-  authenticated,
+  identity: _identity,
+  authenticated: _authenticated,
   onClose,
   onPlaceTransclusion,
   onReloadCompound,
+  onRemoveSpan,
   onFetchSourceText,
+  onPrint,
 }: CompoundBuilderProps) {
   void onFetchSourceText;
   const [sources, setSources] = useState<SourceDoc[]>([]);
@@ -108,9 +77,42 @@ export function CompoundBuilder({
   const [placementMode, setPlacementMode] = useState<"inline" | "block" | "auto">("auto");
   const sourceTextRef = useRef<HTMLDivElement>(null);
 
+
   useEffect(() => {
     onReloadCompound();
   }, [onReloadCompound]);
+
+  // Content preview index: the source picker used to match titles/IDs
+  // only, so searching body text found nothing. Index the first ~200
+  // chars of each work once (lazily, first search keystroke) and match
+  // against them too.
+  const [contentIndex, setContentIndex] = useState<Record<number, string> | null>(null);
+  const contentIndexStarted = useRef(false);
+  const ensureContentIndex = useCallback(() => {
+    if (contentIndexStarted.current || !client) return;
+    contentIndexStarted.current = true;
+    (async () => {
+      const idx: Record<number, string> = {};
+      const targets = works.filter((w) => w.work_id !== centerWorkId).slice(0, 100);
+      const results = await Promise.all(
+        targets.map(async (w) => {
+          try {
+            const resp = await client.sendRequest("work_get_edition", { work_id: w.work_id });
+            const val = resp as Record<string, unknown>;
+            const inner = (val && "value" in val) ? val.value as Record<string, unknown> : val;
+            const text = (inner?.text as string) || "";
+            return [w.work_id, text.slice(0, 500)] as const;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const r of results) {
+        if (r) idx[r[0]] = r[1];
+      }
+      setContentIndex(idx);
+    })();
+  }, [client, works, centerWorkId]);
 
   const addSource = useCallback(async (workId: number) => {
     if (sources.some((s) => s.workId === workId)) return;
@@ -213,14 +215,6 @@ export function CompoundBuilder({
     setTimeout(() => onReloadCompound(), 500);
   }, [selectedText, activeSourceId, sources, onPlaceTransclusion, onReloadCompound]);
 
-  const handleTransclusionClick = useCallback((span: SpanRangePayload) => {
-    const workId = span.source_work_id;
-    if (!sources.some((s) => s.workId === workId)) {
-      void addSource(workId);
-    }
-    setActiveSourceId(workId);
-  }, [sources, addSource]);
-
   const handleEDLExport = useCallback(() => {
     const sorted = [...compoundSpanRanges].sort((a, b) => a.flat_start - b.flat_start);
     const entries: Array<Record<string, unknown>> = [];
@@ -267,9 +261,13 @@ export function CompoundBuilder({
   }, [works]);
 
   const structure = useMemo(() => {
-    const items: Array<{ type: "original" | "transclusion"; label: string; preview: string; changed?: boolean; origin?: string; sectionNum?: number; duplicate?: boolean }> = [];
+    const items: Array<{ type: "original" | "transclusion"; label: string; preview: string; changed?: boolean; origin?: string; sectionNum?: number; duplicate?: boolean; span?: SpanRangePayload }> = [];
     if (compoundSpanRanges.length === 0) {
-      items.push({ type: "original", label: "Original", preview: centerText.slice(0, 60) });
+      items.push(
+      centerText.trim()
+        ? { type: "original", label: "Your text", preview: centerText.slice(0, 60) }
+        : { type: "original", label: "Empty", preview: "Include a passage from a source to begin your document" },
+    );
       return items;
     }
     const sorted = [...compoundSpanRanges].sort((a, b) => a.flat_start - b.flat_start);
@@ -279,7 +277,7 @@ export function CompoundBuilder({
     for (let i = 0; i < sorted.length; i++) {
       const span = sorted[i];
       if (span.flat_start > pos) {
-        items.push({ type: "original", label: "Original", preview: centerText.slice(pos, Math.min(pos + 60, span.flat_start)) });
+        items.push({ type: "original", label: "Your text", preview: centerText.slice(pos, Math.min(pos + 60, span.flat_start)) });
       }
       transclusionNum++;
       const title = compoundSourceTitles[span.source_work_id] || `Work ${span.source_work_id.toString(16)}`;
@@ -288,11 +286,11 @@ export function CompoundBuilder({
       const rangeKey = `${span.source_work_id}:${span.char_start}:${span.char_end}`;
       const duplicate = seenRanges.has(rangeKey);
       seenRanges.add(rangeKey);
-      items.push({ type: "transclusion", label: title, preview, changed: span.source_changed, origin, sectionNum: transclusionNum, duplicate });
+      items.push({ type: "transclusion", label: title, preview, changed: span.source_changed, origin, sectionNum: transclusionNum, duplicate, span });
       pos = Math.max(pos, span.flat_end);
     }
     if (pos < centerText.length) {
-      items.push({ type: "original", label: "Original", preview: centerText.slice(pos, Math.min(pos + 60, centerText.length)) });
+      items.push({ type: "original", label: "Your text", preview: centerText.slice(pos, Math.min(pos + 60, centerText.length)) });
     }
     return items;
   }, [compoundSpanRanges, compoundSourceTitles, centerText, sourceOriginMap]);
@@ -319,7 +317,9 @@ export function CompoundBuilder({
         if (!q) return true;
         const title = (w.title || "").toLowerCase();
         const hexId = `0x${w.work_id.toString(16)}`;
-        return title.includes(q) || hexId.includes(q) || w.work_id.toString().includes(q);
+        if (title.includes(q) || hexId.includes(q) || w.work_id.toString().includes(q)) return true;
+        const preview = (contentIndex?.[w.work_id] || "").toLowerCase();
+        return preview.includes(q);
       })
       .sort((a, b) => {
         const aIsSource = transclusionSourceIds.has(a.work_id) ? 1 : 0;
@@ -327,7 +327,7 @@ export function CompoundBuilder({
         if (aIsSource !== bIsSource) return bIsSource - aIsSource;
         return (b.updated_at ?? b.work_id) - (a.updated_at ?? a.work_id);
       });
-  }, [works, centerWorkId, sources, sourceFilter, transclusionSourceIds]);
+  }, [works, centerWorkId, sources, sourceFilter, transclusionSourceIds, contentIndex]);
   const activeSource = sources.find((s) => s.workId === activeSourceId);
 
   // Memoize source HTML so re-renders (from selectedText state change)
@@ -339,25 +339,56 @@ export function CompoundBuilder({
       : escapeHtml(activeSource.text);
     return { __html: html };
   }, [activeSource?.text, sourceSearch]);
+
   const transclusionCount = compoundSpanRanges.length;
-  const isEmpty = transclusionCount === 0 && sources.length === 0;
+
+  // FR-55 T5: live preview — resolve segments through the server
+  // (compound_resolve_segments) and render with drift/placeholder
+  // badges. Falls back silently when unavailable.
+  const [previewRenders, setPreviewRenders] = useState<Array<{
+    kind: "text" | "drifted" | "placeholder";
+    text: string;
+  }> | null>(null);
+
+  useEffect(() => {
+    if (!client || centerWorkId == null) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const resp = (await client.sendRequest("compound_resolve_segments", {
+          work_id: centerWorkId,
+        })) as Record<string, unknown>;
+        const val =
+          resp && typeof resp === "object" && "value" in resp
+            ? (resp.value as Record<string, unknown>)
+            : resp;
+        const renders = (val as { renders?: Array<Record<string, unknown>> })?.renders;
+        if (!Array.isArray(renders) || cancelled) return;
+        setPreviewRenders(
+          renders.map((r) => {
+            const text = String(r.text ?? "");
+            if (r.kind === "drifted") return { kind: "drifted" as const, text };
+            if (r.kind === "placeholder") return { kind: "placeholder" as const, text };
+            return { kind: "text" as const, text };
+          }),
+        );
+      } catch {
+        setPreviewRenders(null); // older server — builder works without
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, centerWorkId, transclusionCount, onReloadCompound]);
 
   return (
-    <div className="cb-overlay">
+    <div className="cb-dock">
       <div className="cb-header">
         <div className="cb-header-left">
-          <span className="cb-title">Compound Builder</span>
+          <span className="cb-title">Builder</span>
           <span className="cb-doc-title">{centerTitle}</span>
           {transclusionCount > 0 && (
             <span className="cb-count-badge">{transclusionCount} transclusion{transclusionCount !== 1 ? "s" : ""}</span>
-          )}
-          <span className={`cb-identity-badge ${authenticated ? "" : "anonymous"}`}>
-            {authenticated && identity ? identity.display_name : "Anonymous"}
-          </span>
-          {!authenticated && (
-            <button type="button" className="cb-btn-primary" onClick={onClose} title="Exit to log in">
-              Log in
-            </button>
           )}
         </div>
         <div className="cb-header-actions">
@@ -368,7 +399,7 @@ export function CompoundBuilder({
                 <button type="button" className={effectiveMode === "block" ? "active" : ""} onClick={() => setPlacementMode("block")} title="Place on its own line">Block</button>
               </div>
               <button type="button" className="cb-btn-primary" onClick={handleInclude}>
-                Include passage ({effectiveMode})
+                Include ({effectiveMode})
               </button>
             </>
           )}
@@ -376,16 +407,23 @@ export function CompoundBuilder({
           <button type="button" className="cb-btn-primary" onClick={onClose}>Done</button>
         </div>
       </div>
+      <div className="cb-dock-hint">
+        Write your own text in the document (left). Search, read, and quote sources here.
+      </div>
 
-      <div className="cb-body">
-        {/* Left: Source Pool */}
-        <div className="cb-source-panel">
+      <div className="cb-dock-body">
+        {/* Source pool + active source reader */}
+        <div className="cb-source-panel cb-dock-sources">
           <div className="cb-panel-header">Sources</div>
           <div className="cb-source-list">
             {sources.length === 0 && !sourceFilter && (
               <div className="cb-source-empty">
-                No sources yet.
-                <br />Search below to start building.
+                <strong>No sources yet.</strong>
+                <br />
+                Search a document title below, open it in the reader,
+                <br />
+                select a passage, and tap <strong>Include</strong> to
+                quote it here by reference.
               </div>
             )}
             {sources.map((src, i) => {
@@ -409,24 +447,25 @@ export function CompoundBuilder({
             <input
               type="text"
               className="cb-source-search"
-              placeholder="Search to add source..."
+              placeholder="Search, or pick a document below…"
               value={sourceFilter}
-              onChange={(e) => { setSourceFilter(e.target.value); setSourceHighlight(0); }}
+              onFocus={ensureContentIndex}
+              onChange={(e) => { setSourceFilter(e.target.value); setSourceHighlight(0); ensureContentIndex(); }}
               onKeyDown={(e) => {
                 if (e.key === "ArrowDown") { e.preventDefault(); setSourceHighlight((h) => Math.min(h + 1, Math.min(otherWorks.length, 20) - 1)); }
                 else if (e.key === "ArrowUp") { e.preventDefault(); setSourceHighlight((h) => Math.max(h - 1, 0)); }
-                else if (e.key === "Enter") { e.preventDefault(); const w = otherWorks[sourceHighlight]; if (w) { void addSource(w.work_id); setSourceFilter(""); } }
+                else if (e.key === "Enter") { e.preventDefault(); const w = otherWorks[sourceHighlight]; if (w) { void addSource(w.work_id); setActiveSourceId(w.work_id); setSourceFilter(""); } }
                 else if (e.key === "Escape") { setSourceFilter(""); }
               }}
             />
-            {sourceFilter && otherWorks.length > 0 && (
+            {otherWorks.length > 0 && (
               <div className="cb-add-source-results">
                 {otherWorks.slice(0, 20).map((w, idx) => (
                   <div
                     key={w.work_id}
                     className={`cb-add-source-item ${idx === sourceHighlight ? "highlighted" : ""}`}
                     onMouseEnter={() => setSourceHighlight(idx)}
-                    onClick={() => { void addSource(w.work_id); setSourceFilter(""); }}
+                    onClick={() => { void addSource(w.work_id); setActiveSourceId(w.work_id); setSourceFilter(""); }}
                   >
                     <span className="cb-source-name">
                       {transclusionSourceIds.has(w.work_id) && <span className="cb-source-tag" title="Already a transclusion source">T</span>}
@@ -435,11 +474,15 @@ export function CompoundBuilder({
                     <span className="cb-source-id">0x{w.work_id.toString(16)}</span>
                   </div>
                 ))}
-                {otherWorks.length > 20 && <div className="cb-add-source-more">+ {otherWorks.length - 20} more — refine search</div>}
+                {otherWorks.length > 20 && <div className="cb-add-source-more">+ {otherWorks.length - 20} more — search to refine</div>}
               </div>
             )}
             {sourceFilter && otherWorks.length === 0 && (
-              <div className="cb-add-source-no-results">No matching documents</div>
+              <div className="cb-add-source-no-results">
+                {contentIndex === null
+                  ? "Indexing documents for text search…"
+                  : "No matching documents"}
+              </div>
             )}
           </div>
           {/* Active source text */}
@@ -494,59 +537,58 @@ export function CompoundBuilder({
           )}
         </div>
 
-        {/* Center: Compound Document */}
-        <div className="cb-compound-panel">
-          {isEmpty ? (
-            <div className="cb-welcome">
-              <h2>Build a document from transclusions</h2>
-              <ol>
-                <li><strong>Add a source</strong> — in the left panel, search for a document and click to add it</li>
-                <li><strong>Select text</strong> — highlight a passage in the source reader (left panel, below sources)</li>
-                <li><strong>Include passage</strong> — click the green button at the top to transclude it into this document</li>
-                <li><strong>Repeat</strong> — add more sources and build your compound document</li>
-              </ol>
-              <p className="cb-welcome-hint">
-                Transcluded content maintains its link to the source.
-                If the original is edited, you&apos;ll see a warning here.
-              </p>
-            </div>
-          ) : (
-            <div
-              className="cb-compound-doc"
-              onClick={(e) => {
-                const target = e.target as HTMLElement;
-                const idx = target?.getAttribute?.("data-span-idx");
-                if (idx !== null && idx !== undefined) {
-                  const sorted = [...compoundSpanRanges].sort((a, b) => a.flat_start - b.flat_start);
-                  const span = sorted[parseInt(idx, 10)];
-                  if (span) handleTransclusionClick(span);
-                }
-              }}
-            >
-              <div className="cb-compound-title">{centerTitle}</div>
-              <div
-                className="cb-compound-text"
-                dangerouslySetInnerHTML={{ __html: renderCompoundText(centerText, compoundSpanRanges, compoundSourceTitles) }}
-              />
-            </div>
-          )}
+        {/* Quoted passages (manifest) */}
+        <div className="cb-panel-resizer cb-dock-vresizer">
+          <span />
         </div>
-
-        {/* Right: Structure Outline */}
-        <div className="cb-structure-panel">
-          <div className="cb-panel-header">Structure</div>
+        <div className="cb-preview-panel cb-dock-preview">
+          <div className="cb-panel-header">Live preview</div>
+          <div className="cb-panel-sub">
+            Resolved now — <span className="cb-badge-drift">&#x26A0; drifted</span>{" "}
+            <span className="cb-badge-ph">&#x2026; awaiting</span>
+          </div>
+          <div className="cb-preview-text">
+            {previewRenders == null && (
+              <div className="cb-preview-empty">
+                {centerText.slice(0, 400) || "Write or include a passage to begin."}
+              </div>
+            )}
+            {previewRenders?.map((r, i) =>
+              r.kind === "text" ? (
+                <span key={i}>{r.text}</span>
+              ) : r.kind === "drifted" ? (
+                <mark key={i} className="cb-preview-drift" title="Source changed since inclusion">
+                  {r.text}
+                </mark>
+              ) : (
+                <mark key={i} className="cb-preview-ph" title="Source unavailable or span deleted">
+                  {r.text}
+                </mark>
+              ),
+            )}
+          </div>
+        </div>
+        <div className="cb-panel-resizer cb-dock-vresizer">
+          <span />
+        </div>
+        <div className="cb-structure-panel cb-dock-structure">
+          <div className="cb-panel-header">Quoted passages</div>
+          <div className="cb-panel-sub">In document order — click to scroll, × to remove</div>
           <div className="cb-structure-list">
             {structure.map((item, i) => (
               <div
                 key={i}
                 className={`cb-structure-item ${item.type}`}
                 onClick={() => {
-                  const el = document.querySelector(".cb-compound-text");
-                  if (el) {
-                    const spans = el.querySelectorAll("[data-span-idx]");
-                    if (item.type === "transclusion" && spans[i]) {
-                      (spans[i] as HTMLElement).scrollIntoView({ behavior: "smooth", block: "center" });
-                    }
+                  // Scroll the quoted passage into view in the live
+                  // editor (left). Spans are ordered; jump by flat_start.
+                  if (item.type === "transclusion" && item.span) {
+                    window.history.replaceState(
+                      null,
+                      "",
+                      window.location.pathname + window.location.search + `#C${item.span.flat_start}`,
+                    );
+                    window.dispatchEvent(new HashChangeEvent("hashchange"));
                   }
                 }}
               >
@@ -557,12 +599,41 @@ export function CompoundBuilder({
                 </div>
                 {item.origin && <div className="cb-structure-origin" title={item.origin}>{item.origin}</div>}
                 <div className="cb-structure-preview">{item.preview}</div>
+                {item.type === "transclusion" && item.span && onRemoveSpan && (
+                  <button
+                    type="button"
+                    className="cb-structure-remove"
+                    title="Remove this quoted passage (the source document is untouched)"
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      const span = item.span!;
+                      const ok = await onRemoveSpan(span.source_work_id, span.char_start, span.char_end);
+                      if (ok) onReloadCompound();
+                    }}
+                  >
+                    &times; remove
+                  </button>
+                )}
               </div>
             ))}
           </div>
           <div className="cb-structure-footer">
             {stats.totalWords} words ({stats.percent}% transcluded) &middot;
             {" "}from {stats.sourceCount} source{stats.sourceCount !== 1 ? "s" : ""}
+            {onPrint && (
+              <button
+                type="button"
+                onClick={onPrint}
+                title="Print / Save as PDF — the assembled document with every quotation cited"
+                style={{
+                  marginLeft: 10, padding: "1px 10px", fontSize: 11,
+                  background: "transparent", color: "inherit",
+                  border: "1px solid rgba(255,255,255,0.25)", borderRadius: 6, cursor: "pointer",
+                }}
+              >
+                {"\u2399"} Print / PDF
+              </button>
+            )}
           </div>
         </div>
       </div>
