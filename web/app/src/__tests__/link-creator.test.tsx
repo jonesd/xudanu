@@ -115,7 +115,7 @@ describe("LinkCreator", () => {
     renderCreator();
     fireEvent.click(screen.getByText("Link to an entire document"));
     fireEvent.click(screen.getByText("Reviewer Notes"));
-    expect(screen.getByText("Link type")).toBeTruthy();
+    expect(screen.getByText(/kind of connection/i)).toBeTruthy();
     expect(screen.getByText("Comment")).toBeTruthy();
     expect(screen.getByText("Reference")).toBeTruthy();
     expect(screen.getByText("Disagreement")).toBeTruthy();
@@ -207,5 +207,27 @@ describe("LinkCreator", () => {
       expect(csr.tumbler).toBe('"alice.example.com".5.3.10.7');
       expect(csr.content_hash).toBe("ab".repeat(32));
     });
+  });
+
+  it("pre-fills the web URL when the selected text is a URL", async () => {
+    const client = mkClient();
+    renderCreator({
+      client,
+      source: { workId: 0x10, workTitle: "My Essay", start: 0, end: 24, text: "https://electricmind.com" },
+    });
+
+    fireEvent.click(screen.getByText("Link to a website"));
+
+    const input = screen.getByPlaceholderText("https://example.com/article") as HTMLInputElement;
+    expect(input.value).toBe("https://electricmind.com");
+  });
+
+  it("does not pre-fill the web URL when the selected text is not a URL", async () => {
+    renderCreator({});
+
+    fireEvent.click(screen.getByText("Link to a website"));
+
+    const input = screen.getByPlaceholderText("https://example.com/article") as HTMLInputElement;
+    expect(input.value).toBe("");
   });
 });

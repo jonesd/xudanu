@@ -2,13 +2,16 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum LlmFeature {
     Narration,
     AutoTitle,
     WritingFeedback,
     FindRelated,
     LinkSuggestion,
+    /// FR-86: LLM as reader-critic — proposed typed connections
+    /// entering the argument chain after human confirmation.
+    ArgumentProposal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +100,7 @@ impl LlmUsageTracker {
                         LlmFeature::WritingFeedback => "writing_feedback",
                         LlmFeature::FindRelated => "find_related",
                         LlmFeature::LinkSuggestion => "link_suggestion",
+                        LlmFeature::ArgumentProposal => "argument_proposal",
                     };
                     (key.to_string(), v.clone())
                 })
@@ -191,15 +195,15 @@ struct OllamaResponse {
     response: String,
     #[allow(dead_code)]
     done: bool,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     model: Option<String>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     created_at: Option<String>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     eval_count: Option<u64>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     prompt_eval_count: Option<u64>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     total_duration: Option<u64>,
 }
 
@@ -261,6 +265,166 @@ impl LlmClient {
         }
     }
 
+    /// Construct with an explicit backend. The enum is public; tests
+    /// (and embedders) use this to point the Ollama backend at a
+    /// local server instead of the default host.
+    pub fn with_backend(backend: LlmBackend) -> Self {
+        LlmClient { backend }
+    }
+
+    /// FR-86: LLM as reader-critic. Given a work's text and the
+    /// texts of its connected works, propose typed connections a
+    /// critical reader would make. Returns structured proposals for
+    /// human confirm/edit/reject — the LLM proposes, the human
+    /// decides.
+    pub async fn propose_connections(
+        &self,
+        work_text: &str,
+        work_title: &str,
+        far_ends: &[(u64, String, String)],
+        existing_links: &[ExistingLinkSummary],
+        library_titles: &[String],
+    ) -> Result<Vec<ProposedConnection>, LlmError> {
+        let mut context = format!(
+            "=== Document under review ===\n\"{}\"\n\n{}\n",
+            work_title, work_text
+        );
+
+        if !existing_links.is_empty() {
+            context.push_str("\n\n=== Already-connected passages (DO NOT duplicate) ===\n");
+            for link in existing_links.iter().take(15) {
+                context.push_str(&format!(
+                    "  [{}] \"{}\" <-> \"{}\"\n",
+                    link.type_name,
+                    truncate_char_safe(&link.origin_excerpt, 60),
+                    truncate_char_safe(&link.dest_excerpt, 60),
+                ));
+            }
+        }
+
+        if !far_ends.is_empty() {
+            context
+                .push_str("\n\n=== Connected works (the literature this document lives in) ===\n");
+            for (i, (_, title, text)) in far_ends.iter().take(5).enumerate() {
+                context.push_str(&format!(
+                    "\n--- Work {}: \"{}\" ---\n{}\n",
+                    i + 1,
+                    title,
+                    truncate_char_safe(text, 4000)
+                ));
+            }
+        }
+
+        if !library_titles.is_empty() {
+            context.push_str("\n\n=== Library catalog (potential connection targets) ===\n");
+            for title in library_titles.iter().take(20) {
+                context.push_str(&format!("  - \"{}\"\n", title));
+            }
+        }
+
+        let prompt = format!(
+            r#"You are a critical reader in a hypertext system with fine-grained bidirectional typed connections. You can see the document, its existing connections, the connected works' text, and the library catalog.
+
+{}
+
+=== Connection types ===
+  1. Comment — a note about the passage
+  2. Reference — points to related content
+  3. Disagreement — disputes the passage's claim (cite evidence)
+  4. Quotation — cites this passage elsewhere
+  5. See Also — suggests related reading
+
+=== Task ===
+Identify passages in the main document that a critical reader would connect to other content. Consider:
+- Claims contradicted by evidence in connected works (Disagreement)
+- Concepts appearing in multiple works that should be cross-referenced (Reference)
+- Important passages deserving commentary (Comment)
+- Related works from the library not yet connected (See Also)
+
+DO NOT propose connections that already exist (listed above).
+
+Format each proposal as JSON, one per line:
+{{"excerpt": "<passage text verbatim from document>", "type": <1-5>, "reasoning": "<why this matters, citing evidence>", "far_end_title": "<target work title, or null for same-document>"}}
+
+Rules:
+- Passages must appear VERBATIM in the document text
+- Quality over quantity: at most 3 proposals
+- Disagreements MUST cite specific evidence from connected works
+- Respond with ONLY the JSON lines, no other text"#,
+            context
+        );
+
+        let response = self.generate(&prompt).await?;
+        usage_tracker().record(
+            LlmFeature::ArgumentProposal,
+            prompt.len() as u64,
+            response.len() as u64,
+        );
+
+        // Normalize the model's output before parsing: strip code
+        // fences, then accept EITHER a JSON array of proposals
+        // (mistral-nemo and friends wrap everything in [...] on one
+        // line) OR line-by-line JSON objects. The experiments'
+        // parser learned this; the server parser must match or the
+        // proposals silently vanish.
+        let cleaned = response
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("```"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut candidates: Vec<serde_json::Value> = Vec::new();
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+            match parsed {
+                serde_json::Value::Array(items) => candidates = items,
+                obj @ serde_json::Value::Object(_) => candidates.push(obj),
+                _ => {}
+            }
+        }
+        if candidates.is_empty() {
+            // Prose-wrapped output: scan for object lines instead.
+            for line in cleaned.lines() {
+                if line.starts_with('{') {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        candidates.push(v);
+                    }
+                }
+            }
+        }
+
+        let mut proposals = Vec::new();
+        for v in candidates {
+            let excerpt = v["excerpt"].as_str().unwrap_or("");
+            let type_id = v["type"].as_u64().unwrap_or(0);
+            let reasoning = v["reasoning"].as_str().unwrap_or("");
+            // Small-model quirk: JSON null sometimes arrives as
+            // the STRING "null" (also quoted titles, padding
+            // whitespace) — normalize to a real title or None.
+            let far_title = v["far_end_title"]
+                .as_str()
+                .map(|t| t.trim().trim_matches('"').trim().to_string())
+                .filter(|t| {
+                    !t.is_empty()
+                        && !t.eq_ignore_ascii_case("null")
+                        && !t.eq_ignore_ascii_case("none")
+                });
+            if excerpt.is_empty() || type_id < 1 || type_id > 5 {
+                continue;
+            }
+            let start = work_text.find(excerpt);
+            if let Some(s) = start {
+                proposals.push(ProposedConnection {
+                    excerpt: excerpt.to_string(),
+                    start: s,
+                    end: s + excerpt.len(),
+                    type_id: type_id as u64,
+                    reasoning: reasoning.to_string(),
+                    far_end_title: far_title,
+                });
+            }
+        }
+        Ok(proposals)
+    }
     pub async fn generate(&self, prompt: &str) -> Result<String, LlmError> {
         match &self.backend {
             LlmBackend::OpenRouter { api_key, model } => {
@@ -366,7 +530,7 @@ impl LlmClient {
         tracing::info!("{} response body_len={}", label, raw.len());
 
         let chat: ChatResponse = serde_json::from_str(&raw)
-            .map_err(|e| LlmError::Parse(format!("{}: {}", e, &raw[..raw.len().min(200)])))?;
+            .map_err(|e| LlmError::Parse(format!("{}: {}", e, truncate_char_safe(&raw, 200))))?;
 
         chat.choices
             .first()
@@ -499,6 +663,46 @@ impl LlmClient {
     }
 }
 
+/// FR-86: summary of an existing connection (shown to the LLM
+/// so it doesn't propose duplicates).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExistingLinkSummary {
+    pub link_id: u64,
+    pub type_name: String,
+    pub origin_excerpt: String,
+    pub dest_excerpt: String,
+}
+
+/// FR-86: builtin link-type names (the prompt's own type table).
+/// Custom registered types render as "Type N" — the summary only
+/// needs a coarse label for "don't duplicate this".
+pub fn builtin_type_name(t: u64) -> &'static str {
+    match t {
+        1 => "Comment",
+        2 => "Reference",
+        3 => "Disagreement",
+        4 => "Quotation",
+        5 => "See Also",
+        _ => "Type",
+    }
+}
+
+/// FR-86: a structured connection proposal from the LLM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProposedConnection {
+    /// The passage text (verbatim from the work).
+    pub excerpt: String,
+    /// Resolved span in the work text.
+    pub start: usize,
+    pub end: usize,
+    /// Link type (1=Comment, 2=Reference, 3=Disagreement, 4=Quotation, 5=See Also).
+    pub type_id: u64,
+    /// The LLM's reasoning for this connection.
+    pub reasoning: String,
+    /// Far-end work title (if connecting to another work).
+    pub far_end_title: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum LlmError {
     Connection(String),
@@ -540,8 +744,23 @@ What changed?"#
     )
 }
 
+/// FR-86 hardening: byte-index truncation on multi-byte UTF-8
+/// panics (a far-end work with emoji cut at byte 4000 killed the
+/// dispatch task — the client saw a silent timeout, the log showed
+/// nothing). Walk back to the nearest char boundary instead.
+pub fn truncate_char_safe(s: &str, n: usize) -> &str {
+    if s.len() <= n {
+        return s;
+    }
+    let mut i = n;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    &s[..i]
+}
+
 pub fn build_writing_feedback_prompt(content: &str) -> String {
-    let truncated = &content[..content.len().min(4000)];
+    let truncated = truncate_char_safe(content, 4000);
     format!(
         r#"You are a writing coach reviewing a document. Provide constructive feedback in 3-5 bullet points. Focus on clarity, structure, and persuasiveness. Be specific — quote passages that could be improved. If the writing is strong, say so and explain why.
 
@@ -557,7 +776,7 @@ Provide your feedback:"#
 }
 
 pub fn build_title_prompt(content: &str) -> String {
-    let truncated = &content[..content.len().min(2000)];
+    let truncated = truncate_char_safe(content, 2000);
     format!(
         r#"Generate a short document title (max 8 words) for the following content. Return ONLY the title, nothing else.
 
@@ -566,7 +785,7 @@ pub fn build_title_prompt(content: &str) -> String {
 }
 
 pub fn build_categorization_prompt(content: &str, existing_concepts: &[String]) -> String {
-    let truncated = &content[..content.len().min(2000)];
+    let truncated = truncate_char_safe(content, 2000);
     let concepts_list = if existing_concepts.is_empty() {
         "(none yet)".to_string()
     } else {
@@ -671,6 +890,25 @@ mod tests {
     }
 
     #[test]
+    fn truncate_char_safe_never_splits_multibyte() {
+        // Emoji are 4 bytes each: any cut inside must land on a
+        // boundary. This exact shape panicked the dispatch task in
+        // the live demo (silent client timeout).
+        let s = "😀".repeat(2000);
+        for n in [0, 1, 2, 3, 4, 5, 7, 8, 4000] {
+            let cut = truncate_char_safe(&s, n);
+            assert!(s.starts_with(cut));
+            assert!(cut.len() % 4 == 0, "cut at {} leaked a partial char", n);
+        }
+        // Mixed content: ASCII prefix + multi-byte tail.
+        let mixed = format!("{}{}", "abc".repeat(10), "héllo wörld é".repeat(500));
+        let cut = truncate_char_safe(&mixed, 100);
+        assert!(mixed.starts_with(cut));
+        // Short strings pass through untouched.
+        assert_eq!(truncate_char_safe("short", 100), "short");
+    }
+
+    #[test]
     fn llm_error_display_api() {
         let err = LlmError::Api("500 Internal Server Error".to_string());
         assert_eq!(format!("{}", err), "llm api: 500 Internal Server Error");
@@ -710,5 +948,140 @@ mod tests {
             50,
             "recent list should be capped at 50"
         );
+    }
+
+    // ── HTTP-backed paths: a local Ollama double ──────────────────────
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use std::sync::Arc;
+
+    struct OllamaDouble {
+        status: u16,
+        body: String,
+        digest_body: String,
+    }
+
+    async fn spawn_double(d: OllamaDouble) -> String {
+        let d = Arc::new(d);
+        let gen = d.clone();
+        let tags = d.clone();
+        let app = Router::new()
+            .route(
+                "/api/generate",
+                post(move || {
+                    let d = gen.clone();
+                    async move {
+                        let code = StatusCode::from_u16(d.status).unwrap_or(StatusCode::OK);
+                        (code, d.body.clone())
+                    }
+                }),
+            )
+            .route(
+                "/api/tags",
+                get(move || {
+                    let d = tags.clone();
+                    async move { (StatusCode::OK, d.digest_body.clone()) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{}", addr)
+    }
+
+    fn client_at(base: &str) -> LlmClient {
+        LlmClient::with_backend(LlmBackend::Ollama {
+            base_url: base.to_string(),
+            model: "llama3.1".to_string(),
+        })
+    }
+
+    #[tokio::test]
+    async fn generate_trims_the_response() {
+        let base = spawn_double(OllamaDouble {
+            status: 200,
+            body: r#"{"response":"  hello there \n","done":true}"#.into(),
+            digest_body: "{}".into(),
+        })
+        .await;
+        let out = client_at(&base).generate("hi").await.unwrap();
+        assert_eq!(out, "hello there");
+    }
+
+    #[tokio::test]
+    async fn generate_maps_http_error_to_api_error() {
+        let base = spawn_double(OllamaDouble {
+            status: 500,
+            body: "boom".into(),
+            digest_body: "{}".into(),
+        })
+        .await;
+        match client_at(&base).generate("hi").await {
+            Err(LlmError::Api(msg)) => assert!(msg.contains("500"), "msg: {msg}"),
+            other => panic!("expected Api error, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_maps_bad_json_to_parse_error() {
+        let base = spawn_double(OllamaDouble {
+            status: 200,
+            body: "definitely not json".into(),
+            digest_body: "{}".into(),
+        })
+        .await;
+        match client_at(&base).generate("hi").await {
+            Err(LlmError::Parse(_)) => {}
+            other => panic!("expected Parse error, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_maps_refused_connection() {
+        // Port 9 (discard) on loopback: nothing listens, fails fast.
+        let client = client_at("http://127.0.0.1:9");
+        match client.generate("hi").await {
+            Err(LlmError::Connection(_)) => {}
+            other => panic!("expected Connection error, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn attestation_carries_usage_and_model_digest() {
+        let base = spawn_double(OllamaDouble {
+            status: 200,
+            body: r#"{"response":"ok","done":true,"model":"llama3.1","created_at":"2026-10-08T00:00:00Z","eval_count":7,"prompt_eval_count":3}"#.into(),
+            digest_body: r#"{"models":[{"name":"llama3.1","digest":"sha256:abc"}]}"#.into(),
+        })
+        .await;
+        let (text, att) = client_at(&base)
+            .generate_with_attestation("hi")
+            .await
+            .unwrap();
+        assert_eq!(text, "ok");
+        assert_eq!(att.backend, "ollama");
+        assert_eq!(att.model, "llama3.1");
+        assert_eq!(att.model_digest.as_deref(), Some("sha256:abc"));
+        assert_eq!(att.eval_count, Some(7));
+        assert_eq!(att.prompt_eval_count, Some(3));
+        assert!(att.created_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn backend_labels_name_each_variant() {
+        let gh = LlmClient::with_backend(LlmBackend::GitHub {
+            api_key: "k".into(),
+            model: "gpt".into(),
+        });
+        assert_eq!(gh.backend_label(), "github-models");
+        assert_eq!(gh.model_name(), "gpt");
+        let or_ = LlmClient::with_backend(LlmBackend::OpenRouter {
+            api_key: "k".into(),
+            model: "m".into(),
+        });
+        assert_eq!(or_.backend_label(), "openrouter");
     }
 }

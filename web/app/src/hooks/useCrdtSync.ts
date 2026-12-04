@@ -1,13 +1,21 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { storageGet, storageSet, storageRemove } from "../safe-storage";
 import { CrdtSyncClient, type AwarenessState, type ContentMatch, type AttributionSpan, type AttributionLogStatus, type WhoAmIEntry, type WorkListEntry, type AnnotationEntry, type ChangeHighlight, type LlmUsageSummary, type SaveState } from "../api/crdt_sync";
+import { rebaseAttributionSpans, rebaseAnnotations } from "../api/span-sync";
 
 export interface CrdtSyncState {
   text: string;
   saveState: SaveState;
   connected: boolean;
   authenticated: boolean;
+  /** Current document is served from the offline mirror (read-only). */
+  offlineReading: boolean;
   reconnectAttempt: number;
   switchingWork: boolean;
+  /** Work id the server refused to open for this session (private work),
+   * or null. Surfaced so the UI can say "no access" instead of showing
+   * an empty, dead editor. */
+  accessDeniedWorkId: number | null;
   awareness: AwarenessState[];
   setText: (text: string) => void;
   setTextLocal: (text: string) => void;
@@ -24,7 +32,8 @@ export interface CrdtSyncState {
   identity: WhoAmIEntry | null;
   login: (clubName: string, password: string) => Promise<void>;
   createIdentity: (displayName: string, password: string) => Promise<void>;
-  createWork: () => Promise<number | null>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  createWork: () => Promise<number>;
   shareWork: () => Promise<void>;
   unshareWork: () => Promise<void>;
   narrateDiff: () => Promise<{ text: string; model: string; updatedText: string }>;
@@ -45,9 +54,29 @@ export interface CrdtSyncState {
   createAnnotation: (kind: string, payload: string, charStart: number, charEnd: number, isPrivate?: boolean) => Promise<void>;
   deleteAnnotation: (annotationId: number) => Promise<void>;
   connectionEpoch: number;
+  switchError: string | null;
   isAdmin: boolean;
   canEdit: boolean;
   recentChanges: ChangeHighlight[];
+}
+
+/**
+ * Extract a work id from a work_create response. The v2 wire
+ * envelope tags the value ({type:"id", value:N}); some paths wrap
+ * once more ({value: N}) or use {work_id: N}. Returns null when no
+ * id can be found — callers must treat that as a loud failure, never
+ * a silent no-op (the editor would keep showing the previous work).
+ */
+export function parseWorkCreateResponse(resp: unknown): number | null {
+  const r = resp as Record<string, unknown> | null;
+  const val =
+    r && typeof r === "object" && "value" in r ? r.value : resp;
+  if (typeof val === "number") return val;
+  if (val && typeof val === "object" && "work_id" in val) {
+    const wid = (val as Record<string, unknown>).work_id;
+    if (typeof wid === "number") return wid;
+  }
+  return null;
 }
 
 export function useCrdtSync(
@@ -58,7 +87,11 @@ export function useCrdtSync(
   const [text, setTextState] = useState("");
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [connected, setConnected] = useState(false);
+  const [offlineReading, setOfflineReading] = useState(false);
+  const [accessDeniedWorkId, setAccessDeniedWorkId] = useState<number | null>(null);
   const [switchingWork, setSwitchingWork] = useState(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const connectedOnceRef = useRef(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const disconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [awareness, setAwareness] = useState<AwarenessState[]>([]);
@@ -70,7 +103,7 @@ export function useCrdtSync(
   const [attributionLogStatus, setAttributionLogStatus] = useState<AttributionLogStatus | null>(null);
   const [identity, setIdentity] = useState<WhoAmIEntry | null>(() => {
     try {
-      const cached = localStorage.getItem("xudanu_identity_cache");
+      const cached = storageGet("xudanu_identity_cache");
       if (cached) return JSON.parse(cached) as WhoAmIEntry;
     } catch { /* parse error */ }
     return null;
@@ -80,16 +113,28 @@ export function useCrdtSync(
   const [llmUsage, setLlmUsage] = useState<LlmUsageSummary | null>(null);
   const [publicClubId, setPublicClubId] = useState(0);
   const [authenticated, setAuthenticated] = useState(() => {
-    return !!localStorage.getItem("xudanu_session_ticket");
+    return !!storageGet("xudanu_session_ticket");
   });
   const [annotations, setAnnotations] = useState<AnnotationEntry[]>([]);
   const [connectionEpoch, setConnectionEpoch] = useState(0);
   const epochRef = useRef(0);
   const [canEdit, setCanEdit] = useState(false);
+  const identityEpochRef = useRef(0);
+  const [identityEpoch, setIdentityEpoch] = useState(0);
   const [recentChanges, setRecentChanges] = useState<ChangeHighlight[]>([]);
   const authInitiatedRef = useRef(false);
   const attributionEpochRef = useRef(0);
   const annotationEpochRef = useRef(0);
+  /** Post-open refreshes — set once the callbacks exist (they are
+   * defined below this effect), invoked when switchWork resolves so
+   * per-work data loads against LOADED text, never racing the open.
+   * The old path fired on the workBeId/switchingWork effect, whose
+   * stale-closure ordering let annotation_list beat crdt_sync_open. */
+  const postOpenRef = useRef<() => void>(() => {});
+  /** Live workBeId for listeners subscribed in the [wsUrl] effect
+   * (which intentionally does not re-run on work changes). */
+  const workBeIdRef = useRef<number | null>(null);
+  workBeIdRef.current = workBeId;
   useEffect(() => {
     if (!wsUrl) return;
 
@@ -106,7 +151,11 @@ export function useCrdtSync(
 
     const unsubText = client.onTextChange(setTextState);
     const unsubSave = client.onSaveStateChange(setSaveState);
+    const unsubDenied = client.onAccessDenied((deniedWorkId) => {
+      if (deniedWorkId === (workBeId ?? -1)) setAccessDeniedWorkId(deniedWorkId);
+    });
     const unsubConn = client.onConnectionChange((isConnected) => {
+      setOfflineReading(client.offlineReading);
       if (isConnected) {
         if (disconnectTimerRef.current) {
           clearTimeout(disconnectTimerRef.current);
@@ -141,10 +190,27 @@ export function useCrdtSync(
     const unsubIdentity = client.onIdentityChange((id) => {
       setIdentity(id);
       if (id) setAuthenticated(true);
-      try { localStorage.setItem("xudanu_identity_cache", JSON.stringify(id)); } catch { /* no-op */ }
+      try { storageSet("xudanu_identity_cache", JSON.stringify(id)); } catch { /* no-op */ }
       setIsAdmin(client!.getIsAdmin());
+      // Permissions are identity-scoped: signing in/out must re-check
+      // canEdit for the currently open work, or the UI keeps stale
+      // greyed-out controls until the user reloads.
+      identityEpochRef.current += 1;
+      setIdentityEpoch(identityEpochRef.current);
     });
     const unsubChanges = client.onChangeHighlights(setRecentChanges);
+    // Per-work span data loads when the client says the work truly
+    // opened (tryOpenWork completion — initial open AND switches).
+    const unsubWorkOpened = client.onWorkOpened((workId) => {
+      if (workId === (workBeIdRef.current ?? -1)) postOpenRef.current();
+    });
+    // Optimistic overlay rebase: attribution spans and annotations
+    // shift the instant text moves; the periodic server re-query
+    // confirms/corrects. No-op while the lists are empty.
+    const unsubDelta = client.onTextDeltaApplied((ops) => {
+      setAttributionSpans((prev) => (prev.length ? rebaseAttributionSpans(prev, ops) : prev));
+      setAnnotations((prev) => (prev.length ? rebaseAnnotations(prev, ops) : prev));
+    });
 
     const unsubConn2 = client.onConnectionChange((isConnected) => {
       if (isConnected) {
@@ -160,12 +226,15 @@ export function useCrdtSync(
       clearInterval(reconnectPoll);
       unsubText();
       unsubSave();
+      unsubDenied();
       unsubConn();
       unsubConn2();
       unsubAware();
       unsubMatch();
       unsubIdentity();
       unsubChanges();
+      unsubWorkOpened();
+      unsubDelta();
       if (disconnectTimerRef.current) {
         clearTimeout(disconnectTimerRef.current);
         disconnectTimerRef.current = null;
@@ -189,13 +258,42 @@ export function useCrdtSync(
 
   // Switch works — text loads first, everything else waits
   useEffect(() => {
-    if (!connected || workBeId === null) return;
+    if (workBeId === null) return;
+    if (!connected) {
+      // A navigation that lands while disconnected must not vanish
+      // silently (the URL changes but the editor never switches).
+      // Show the pending switch; when the connection returns this
+      // effect re-runs and completes the navigation. NOT on initial
+      // page load (URL work before first connect) — that is the
+      // normal boot sequence, not a lost connection.
+      if (connectedOnceRef.current) {
+        setSwitchingWork(true);
+        setSwitchError("Connection lost — the document will open when it returns.");
+      }
+      return;
+    }
+    connectedOnceRef.current = true;
+    setAccessDeniedWorkId(null);
+    setSwitchError(null);
     setSwitchingWork(true);
     const client = clientRef.current;
     if (client) {
-      client.switchWork(workBeId).finally(() => {
-        setSwitchingWork(false);
-      });
+      client
+        .switchWork(workBeId)
+        .then(() => {
+          // Post-open refreshes fire via onWorkOpened (see the
+          // [wsUrl] subscription) — the TRUE end of tryOpenWork.
+        })
+        .catch((e: unknown) => {
+          // A failed switch must never leave the user silently
+          // viewing the previous work's text.
+          setSwitchError(
+            e instanceof Error ? e.message : String(e),
+          );
+        })
+        .finally(() => {
+          setSwitchingWork(false);
+        });
     }
     // Send initial presence so other sessions see us immediately
     const t = setTimeout(() => {
@@ -208,7 +306,14 @@ export function useCrdtSync(
   // failed during the anonymous window)
   useEffect(() => {
     if (!connected || !authenticated || workBeId === null || switchingWork) return;
-    clientRef.current?.switchWork(workBeId);
+    // Late-auth: a denial shown during the anonymous window is stale the
+    // moment identity arrives — clear it so the retry's result (success or
+    // a fresh denial) renders without the old message sticking.
+    setAccessDeniedWorkId(null);
+    clientRef.current
+      ?.switchWork(workBeId)
+      .then(() => postOpenRef.current())
+      .catch(() => {});
   }, [authenticated, connected, workBeId, switchingWork]);
 
   // Low-frequency awareness reconciliation (30s safety net).
@@ -252,8 +357,9 @@ export function useCrdtSync(
       if (id) {
         setAuthenticated(true);
         setIdentity(id);
-        try { localStorage.setItem("xudanu_identity_cache", JSON.stringify(id)); } catch { /* no-op */ }
+        try { storageSet("xudanu_identity_cache", JSON.stringify(id)); } catch { /* no-op */ }
       } else {
+        console.warn("[focus] checkWhoAmI returned null -> authenticated=false");
         setAuthenticated(false);
       }
       setIsAdmin(client.getIsAdmin());
@@ -299,9 +405,16 @@ export function useCrdtSync(
     const client = clientRef.current;
     if (!client) return;
     let cancelled = false;
-    client.canEdit(workBeId).then((ok) => { if (!cancelled) setCanEdit(ok); }).catch(() => {});
+    client.canEdit(workBeId).then((ok) => {
+      if (!cancelled) {
+        if (!ok) console.warn("[focus] canEdit probe -> FALSE (work_can_revise denied)");
+        setCanEdit(ok);
+      }
+    }).catch(() => {});
     return () => { cancelled = true; };
-  }, [connected, workBeId, authenticated]);
+    // identityEpoch: re-check when the session's identity changes (sign
+    // in/out) — permissions are per-identity.
+  }, [connected, workBeId, authenticated, identityEpoch]);
 
   const setText = useCallback((newText: string) => {
     clientRef.current?.setText(newText);
@@ -348,7 +461,21 @@ export function useCrdtSync(
     const epoch = ++attributionEpochRef.current;
     client
       .attributionQueryResolved(workBeId)
-      .then((spans) => { if (epoch === attributionEpochRef.current) setAttributionSpans(spans); })
+      .then((spans) => {
+        if (epoch !== attributionEpochRef.current) return;
+        if (spans.length === 0) {
+          // Resolved can be legitimately empty for a transclusion-free
+          // doc, but also silently empty if the server-side merge came up
+          // short. Fall back to the plain (own-coordinates) query rather
+          // than showing nothing.
+          client
+            .attributionQuery(workBeId)
+            .then((s) => { if (epoch === attributionEpochRef.current) setAttributionSpans(s); })
+            .catch(() => {});
+        } else {
+          setAttributionSpans(spans);
+        }
+      })
       .catch(() => {
         client.attributionQuery(workBeId)
           .then((spans) => { if (epoch === attributionEpochRef.current) setAttributionSpans(spans); })
@@ -375,7 +502,7 @@ export function useCrdtSync(
       const body = await resp.json().catch(() => ({}));
       throw new Error(body.error || "login failed");
     }
-    try { localStorage.setItem("xudanu_login_club", clubName); } catch { /* no-op */ }
+    try { storageSet("xudanu_login_club", clubName); } catch { /* no-op */ }
     void password;
     const client = clientRef.current;
     if (client && client.isConnected()) {
@@ -389,7 +516,7 @@ export function useCrdtSync(
       if (ticket) {
         try {
           const b64 = btoa(String.fromCharCode(...ticket));
-          localStorage.setItem("xudanu_session_ticket", b64);
+          storageSet("xudanu_session_ticket", b64);
         } catch { /* no-op */ }
       }
     } catch (e) {
@@ -413,7 +540,7 @@ export function useCrdtSync(
       if (ticket) {
         try {
           const b64 = btoa(String.fromCharCode(...ticket));
-          localStorage.setItem("xudanu_session_ticket", b64);
+          storageSet("xudanu_session_ticket", b64);
         } catch { /* no-op */ }
       }
     } catch (e) {
@@ -421,18 +548,38 @@ export function useCrdtSync(
     }
   }, []);
 
-  const createWork = useCallback(async (): Promise<number | null> => {
+  const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
     const client = clientRef.current;
-    if (!client || !client.isConnected()) return null;
-    const resp = await client.sendRequest("work_create", {
-      edition: { text: "" },
+    if (!client || !client.isConnected() || !identity) throw new Error("not signed in");
+    // Verify the current password first: re-auth on a fresh sub-session
+    // path so a wrong current password fails before we touch anything.
+    // club_set_password itself requires session authority over the club,
+    // which we have; the check keeps the failure mode honest.
+    await client.sendRequest("session_login_by_name", { club_name: identity.display_name });
+    await client.sendRequest("session_authenticate", {
+      credential: { password: Array.from(new TextEncoder().encode(currentPassword)) },
     });
-    const r = resp as Record<string, unknown>;
-    const val = (r && typeof r === "object" && "value" in r) ? r.value : resp;
-    if (typeof val === "number") return val;
-    if (val && typeof val === "object" && "work_id" in val) return (val as Record<string, unknown>).work_id as number;
-    return null;
-  }, []);
+    await client.clubSetPassword(identity.club_id, newPassword);
+  }, [identity]);
+
+  const createWork = useCallback(async (): Promise<number> => {
+  const client = clientRef.current;
+  if (!client || !client.isConnected()) {
+    throw new Error(
+      "Not connected — the document was not created. Try again once the connection is back.",
+    );
+  }
+  const resp = await client.sendRequest("work_create", {
+    edition: { text: "" },
+  });
+  const id = parseWorkCreateResponse(resp);
+  if (id === null) {
+    throw new Error(
+      "Unexpected work_create response — the document may exist; check the library.",
+    );
+  }
+  return id;
+}, []);
 
   const shareWork = useCallback(async (): Promise<void> => {
     const client = clientRef.current;
@@ -565,10 +712,14 @@ export function useCrdtSync(
   const logout = useCallback(() => {
     setAuthenticated(false);
     setIdentity(null);
+    setCanEdit(false);
+    // Authority dies with the session — never let a stale admin flag
+    // survive sign-out (the reconnect re-probes, this covers the gap).
+    setIsAdmin(false);
     try {
-      localStorage.removeItem("xudanu_session_ticket");
-      localStorage.removeItem("xudanu_identity_cache");
-      localStorage.removeItem("xudanu_login_club");
+      storageRemove("xudanu_session_ticket");
+      storageRemove("xudanu_identity_cache");
+      storageRemove("xudanu_login_club");
     } catch { /* no-op */ }
     fetch("/auth/logout", { method: "POST" }).catch(() => {});
     const client = clientRef.current;
@@ -577,6 +728,10 @@ export function useCrdtSync(
       client.connect();
     }
   }, []);
+
+  postOpenRef.current = () => {
+    refreshAnnotations();
+  };
 
   const refreshAnnotations = useCallback(() => {
     const client = clientRef.current;
@@ -628,11 +783,13 @@ export function useCrdtSync(
   }, [workBeId, annotations, refreshAnnotations]);
 
   return {
-    text, saveState, connected, authenticated, reconnectAttempt, switchingWork, awareness, setText, setTextLocal, sendCursor, sendSelection,
+    text, saveState, connected, authenticated, reconnectAttempt, switchingWork, switchError, awareness, setText, setTextLocal, sendCursor, sendSelection,
+    offlineReading,
+    accessDeniedWorkId,
     contentMatches, watchEnabled, toggleWatch, clientRef,
     attributionSpans, attributionLogStatus, refreshAttribution,
     refreshAwareness,
-    identity, login, createIdentity, createWork, shareWork, unshareWork, narrateDiff,
+    identity, login, createIdentity, changePassword, createWork, shareWork, unshareWork, narrateDiff,
     getWritingFeedback, llmEnabled, llmUsage, suggestTitle, setWorkTitle, autoTag, fetchWorkList,     setVisibility, getReadClub, getEditClub, publicClubId, logout,
     annotations, refreshAnnotations, createAnnotation, deleteAnnotation,
     connectionEpoch,

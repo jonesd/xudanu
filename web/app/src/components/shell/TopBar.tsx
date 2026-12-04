@@ -88,9 +88,17 @@ export function TopBar({
 
   return (
     <div className="top-bar">
-      <div className="top-bar-brand" style={{ cursor: "pointer" }} onClick={() => { window.history.pushState({}, "", "/"); window.dispatchEvent(new PopStateEvent("popstate")); }}>
+      <div
+        className="top-bar-brand"
+        style={{ cursor: "pointer" }}
+        title="Back to the welcome page"
+        onClick={() => {
+          window.history.pushState({}, "", "/");
+          window.dispatchEvent(new PopStateEvent("popstate"));
+        }}
+      >
         <Logo size={18} />
-        <span>xudanu</span>
+        <span className="ws-brand-text">Xuda<span className="ws-brand-nu">nu</span></span>
       </div>
       <div className="search-trigger" onClick={onOpenSearch}>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
