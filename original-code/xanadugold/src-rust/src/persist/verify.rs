@@ -10,6 +10,8 @@ fn make_work_entry(
     work_ref: WorkChunkRef,
 ) -> manifest::WorkEntry {
     manifest::WorkEntry {
+        trace_branch: None,
+        trace_position: None,
         be_id,
         work_ref,
         is_source: false,
@@ -23,6 +25,8 @@ fn make_work_entry(
         history_club: None,
         kind: crate::edition::WorkKind::Document,
         license: crate::edition::License::AllRightsReserved,
+        custom_title: None,
+        title: String::new(),
     }
 }
 
@@ -89,24 +93,9 @@ fn collect_edition_ref_hashes(
     hashes: &mut HashSet<[u8; 32]>,
 ) {
     hashes.insert(ed_ref.root_hash);
-    if let Ok(data) = store.read_chunk(&ed_ref.root_hash) {
-        if let Ok((_, payload)) = crate::persist::chunk_store::untag_chunk_data(&data) {
-            if let Ok(root) = postcard::from_bytes::<EditionRootChunkFull>(payload) {
-                for h in &root.entry_chunk_hashes {
-                    hashes.insert(*h);
-                }
-            }
-        }
+    if let Ok(children) = crate::persist::edition_chunks::collect_edition_hashes(ed_ref, store) {
+        hashes.extend(children);
     }
-}
-
-#[derive(serde::Deserialize)]
-struct EditionRootChunkFull {
-    default: Option<crate::edition::range_element::RangeElement>,
-    domain_start: Option<i64>,
-    domain_infinite_above: bool,
-    entry_count: u32,
-    entry_chunk_hashes: Vec<[u8; 32]>,
 }
 
 pub fn verify_store(data_dir: &Path) -> Result<VerifyReport, String> {
@@ -540,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn chunk_store_cleanup_stale_tmp_on_open() {
+    fn chunk_store_cleanup_tmp_beyond_cutoff() {
         let dir = temp_dir();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -554,15 +543,18 @@ mod tests {
         .unwrap();
         std::fs::write(chunks_dir.join("ab").join("other.tmp"), b"another stale").unwrap();
 
-        let store = ChunkStore::open(&dir).unwrap();
+        // A cutoff in the future treats freshly written .tmp files as
+        // beyond the grace window (equivalent to real staleness).
+        let future_cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        ChunkStore::cleanup_tmp_files_with_cutoff(&chunks_dir, future_cutoff);
 
         assert!(
             !chunks_dir.join("ab").join("abcdef123456.tmp").exists(),
-            "stale tmp should be cleaned up on open"
+            "tmp beyond the cutoff should be cleaned up"
         );
         assert!(
             !chunks_dir.join("ab").join("other.tmp").exists(),
-            "stale tmp should be cleaned up on open"
+            "tmp beyond the cutoff should be cleaned up"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -581,6 +573,8 @@ mod tests {
 
         let mut m = create_empty_manifest(test_system_clubs(), 100);
         m.works.push(crate::persist::manifest::WorkEntry {
+            trace_branch: None,
+            trace_position: None,
             be_id: 1,
             work_ref: wr1.clone(),
             is_source: false,
@@ -594,6 +588,8 @@ mod tests {
             history_club: None,
             kind: crate::edition::WorkKind::Document,
             license: crate::edition::License::AllRightsReserved,
+            custom_title: None,
+            title: String::new(),
         });
         let path = manifest::manifest_path(&dir);
 
@@ -608,6 +604,8 @@ mod tests {
         drop(store2);
 
         m.works.push(crate::persist::manifest::WorkEntry {
+            trace_branch: None,
+            trace_position: None,
             be_id: 2,
             work_ref: wr2,
             is_source: false,
@@ -621,6 +619,8 @@ mod tests {
             history_club: None,
             kind: crate::edition::WorkKind::Document,
             license: crate::edition::License::AllRightsReserved,
+            title: String::new(),
+            custom_title: None,
         });
         manifest::write_manifest(&mut m, &path).unwrap();
         let b2 = manifest::backup_manifest_path(&dir, m.sequence);
@@ -654,6 +654,8 @@ mod tests {
 
         let mut m = create_empty_manifest(test_system_clubs(), 100);
         m.works.push(crate::persist::manifest::WorkEntry {
+            trace_branch: None,
+            trace_position: None,
             be_id: 5,
             work_ref: work_ref,
             is_source: false,
@@ -666,7 +668,9 @@ mod tests {
             lifecycle_history: Vec::new(),
             history_club: None,
             kind: crate::edition::WorkKind::Document,
+            title: String::new(),
             license: crate::edition::License::AllRightsReserved,
+            custom_title: None,
         });
         let path = manifest::manifest_path(&dir);
         manifest::write_manifest(&mut m, &path).unwrap();

@@ -10,19 +10,19 @@ use crate::edition::range_element::{Carrier, RangeElement};
 use crate::edition::work::Work;
 use crate::edition::xn_region::XnRegion;
 use crate::persist::engine::StorageError;
-use crate::persist::persistent::{FlockId, FlockInfo};
+use crate::persist::flock::{FlockId, FlockInfo};
 use crate::persist::traits::Persistent;
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EditionSnapshot {
     pub entries: Vec<(i64, RangeElement)>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub provenances: Vec<Option<ElementProvenance>>,
     pub default: Option<RangeElement>,
     pub domain_start: Option<i64>,
     pub domain_infinite_above: bool,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub span_provenance: Vec<SpanProvenance>,
 }
 

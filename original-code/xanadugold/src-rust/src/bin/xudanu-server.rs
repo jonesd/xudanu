@@ -65,9 +65,20 @@ fn usage() {
     eprintln!("  init <data-dir>          Initialize a new data directory");
     eprintln!("  run [addr] [data-dir]    Run the server (default: 127.0.0.1:8080)");
     eprintln!("  verify <data-dir>        Verify data integrity");
+    eprintln!("  hg-profile <data-dir>    Print the H(G) hypertextuality profile as JSON");
+    eprintln!("      [--region <club-id>] [--region-prefix 2.1]  scope to a region");
     eprintln!("  rebuild-manifest <dir>   Rebuild manifest from chunks");
-    eprintln!("  verify-security-log <dir> Verify security log chain integrity");
+    eprintln!(
+        "  verify-security-log <dir> Verify security + attribution log chains and checkpoints"
+    );
+    eprintln!("  checkpoint-logs <dir>    Write signed checkpoints for both audit logs now");
+    eprintln!(
+        "                           (needs --key-passphrase / XUDANU_KEY_PASSPHRASE if encrypted)"
+    );
     eprintln!("  preflight <data-dir>     Check data dir is safe to start (no port binding)");
+    eprintln!("  recover <data-dir> [--list|--rollback <hash>|--unarchive]");
+    eprintln!("                           Inspect recoverable state or roll back to a");
+    eprintln!("                           previous root (run without the server running)");
     eprintln!();
     eprintln!("Run options:");
     eprintln!("  --static-dir <dir>       Serve frontend from directory instead of embedded HTML");
@@ -75,13 +86,26 @@ fn usage() {
     eprintln!("  --tls-key <path>         TLS private key PEM file");
     eprintln!("  --peer <addr>            Federation peer address (repeatable, e.g. ws://host:port/federation)");
     eprintln!("  --federation-mode <mode> Federation mode: closed (default) or open");
+    eprintln!("  --network <on|off>        Xudanu network toggle (default off = single-player;");
     eprintln!("  --trusted-peer-key <hex> Trusted peer Ed25519 verifying key (repeatable)");
     eprintln!("  --allowed-origin <url>   Allowed WebSocket origin (repeatable, e.g. https://example.com)");
     eprintln!(
         "  --trusted-registry <path>  Trusted server registry file for attestation verification"
     );
     eprintln!("  --csrf-token             Require CSRF token for WebSocket connections");
+    eprintln!("  --lattice-shadow         Enable the FR-51 dual-write lattice shadow (admin enrolls works)");
+    eprintln!("  --no-auto-migrate        Refuse older-format data with instructions instead of");
+    eprintln!("                           auto-migrating at startup (default: auto-migrate)");
+    eprintln!("  --log-checkpoint-entries <n> Attribution checkpoint threshold (default 10000)");
+    eprintln!("  --log-retention <n>      Keep files covered by the newest N checkpoints (default 0 = all)");
+    eprintln!("  --log-retention-mode <m> Compaction mode: archive (default) or delete");
     eprintln!("  --key-passphrase <pw>   Passphrase for encrypted server key file");
+    eprintln!(
+        "  --admin-passphrase <pw>  Admin passphrase (prefer XUDANU_ADMIN_PASSPHRASE env var)"
+    );
+    eprintln!(
+        "                          (CLI args are visible in `ps` — use the env var or a file)"
+    );
     eprintln!("                         (can also set XUDANU_KEY_PASSPHRASE env var)");
     eprintln!("  --github-client-id <id>      GitHub OAuth app client ID");
     eprintln!("  --github-client-secret <key> GitHub OAuth app client secret");
@@ -101,6 +125,81 @@ fn usage() {
     eprintln!("Ted Nelson, Project Xanadu, or the Udanax development team.");
 }
 
+/// Migration upgrade: backs up the data directory, applies format
+/// migrations if needed, verifies all data is intact, then stamps the
+/// new version. Refuses to proceed if verification fails. Thin CLI
+/// wrapper over the shared pipeline in xudanu::server::upgrade —
+/// startup auto-migration runs the identical code.
+fn cmd_upgrade(data_dir: &str) {
+    use xudanu::server::upgrade::{run_upgrade, UpgradeError};
+    let dir = std::path::PathBuf::from(data_dir);
+    println!("xudanu upgrade — checking {}", dir.display());
+
+    match run_upgrade(&dir) {
+        Ok(report) => {
+            println!(
+                "  Data version: {} (format v{}), binary: {} (format v{})",
+                report.data_version, report.from_format, report.binary_version, report.to_format
+            );
+            if report.already_current {
+                println!(
+                    "  Already at format v{} — no migration needed.",
+                    report.to_format
+                );
+                return;
+            }
+            if let Some(ref backup) = report.backup_dir {
+                println!("  Backed up to {}.", backup.display());
+            }
+            println!(
+                "  Migrated format v{} → v{} ({} step(s)).",
+                report.from_format, report.to_format, report.steps_applied
+            );
+            println!(
+                "  Verified: {} works, {} links, {} trails — all OK",
+                report.work_count, report.link_count, report.trail_count
+            );
+            println!(
+                "  Stamped: v{} (format v{})",
+                report.binary_version, report.to_format
+            );
+            println!("  Upgrade complete. Start the server normally.");
+        }
+        Err(UpgradeError::NotADataDir(p)) => {
+            eprintln!(
+                "ERROR: {} does not exist or is not a xudanu data directory",
+                p.display()
+            );
+            std::process::exit(1);
+        }
+        Err(UpgradeError::NewerThanBinary {
+            data_format,
+            binary_format,
+        }) => {
+            eprintln!(
+                "ERROR: data is format v{} but this binary supports v{}. Upgrade xudanu-server first.",
+                data_format, binary_format
+            );
+            std::process::exit(1);
+        }
+        Err(UpgradeError::LockHeld(p)) => {
+            eprintln!("ERROR: {}", p.display());
+            eprintln!("  Another migration holds the lock. Wait for it to finish.");
+            std::process::exit(1);
+        }
+        Err(UpgradeError::RolledBack { reason, backup }) => {
+            eprintln!("ERROR: {}", reason);
+            eprintln!("  Rolling back from {}...", backup.display());
+            eprintln!("  Rollback complete. Original data intact.");
+            std::process::exit(1);
+        }
+        Err(UpgradeError::Io(e)) => {
+            eprintln!("ERROR: upgrade io failure: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
 fn cmd_init(data_dir: &str, passphrase: Option<&[u8]>) {
     let path = std::path::PathBuf::from(data_dir);
     if path.join("manifest.json").exists() || path.join("server.json").exists() {
@@ -111,10 +210,77 @@ fn cmd_init(data_dir: &str, passphrase: Option<&[u8]>) {
     server
         .init_data_dir(&path, passphrase)
         .expect("failed to initialize data directory");
+    // Fresh deployments ship a published, public-read demo work so the
+    // welcome-page button works for anonymous visitors. Library callers
+    // (tests, programmatic init) get a clean dir.
+    // The core set (demo + Getting Started) is the first-run content;
+    // --no-onboarding suppresses it for operators who want a blank slate.
+    let no_onboarding = std::env::args().any(|a| a == "--no-onboarding");
+    if !no_onboarding {
+        server.seed_demo_work();
+        server.restore_examples_public();
+    }
+    if let Err(e) = server.checkpoint_to_store() {
+        eprintln!("Warning: demo seed checkpoint failed: {}", e);
+    } else {
+        tracing::info!("Seeded interactive demo work (published, public-read)");
+    }
+    // Migration: stamp VERSION so the upgrade command knows this
+    // data's format from the very first boot.
+    let _ = xudanu::persist::root_chunk::VersionStamp::current().write(&path);
+}
+
+fn cmd_hg_profile(data_dir: &str, region: Option<u64>, region_prefix: Option<Vec<u64>>) {
+    let path = PathBuf::from(data_dir);
+    if !path.join("root_manifest.json").exists() && !path.join("manifest.json").exists() {
+        eprintln!("Error: no manifest found at {}", path.display());
+        std::process::exit(1);
+    }
+    let mut server = xudanu::server::server::Server::new();
+    if let Err(e) = server.restore_from_data_dir(&path, None) {
+        eprintln!("Error: restore failed: {}", e);
+        std::process::exit(1);
+    }
+    let profile = if let Some(prefix) = region_prefix {
+        xudanu::server::hg_profile::hg_profile_prefix(&server, &prefix)
+    } else {
+        xudanu::server::hg_profile::hg_profile_region(&server, region)
+    };
+    match serde_json::to_string_pretty(&profile) {
+        Ok(json) => println!("{}", json),
+        Err(e) => {
+            eprintln!("Error: serializing profile: {}", e);
+            std::process::exit(1);
+        }
+    }
 }
 
 fn cmd_verify(data_dir: &str) {
     let path = PathBuf::from(data_dir);
+    // FR-60: anchoring section first — cheap, informative.
+    let anchoring = path.join("anchoring");
+    if let Ok(meta) = std::fs::read(anchoring.join("meta.json")) {
+        if let Ok(m) = serde_json::from_slice::<serde_json::Value>(&meta) {
+            println!("Timestamp anchoring (OpenTimestamps):");
+            println!(
+                "  status: {} (bitcoin_height: {})",
+                m.get("status").and_then(|v| v.as_str()).unwrap_or("?"),
+                m.get("bitcoin_height")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none yet".into())
+            );
+            println!(
+                "  anchored chain head: {}",
+                m.get("digest").and_then(|v| v.as_str()).unwrap_or("?")
+            );
+            println!(
+                "  receipt: {} (verify externally with the `ots` tool + Bitcoin headers)",
+                anchoring.join("receipt.ots").display()
+            );
+        }
+    } else {
+        println!("Timestamp anchoring: none (disabled or not yet run)");
+    }
     if !path.join("manifest.json").exists() {
         eprintln!(
             "Error: no manifest.json found at {}",
@@ -204,83 +370,131 @@ fn cmd_rebuild_manifest(data_dir: &str) {
 }
 
 fn cmd_verify_security_log(data_dir: &str) {
-    use xudanu::server::transport::chained_log::ChainedLogWriter;
-    let path = PathBuf::from(data_dir);
-    let seed_path = path.join("security.log.seed");
+    use xudanu::server::transport::log_checkpoint;
 
-    let seed = match std::fs::read_to_string(&seed_path) {
-        Ok(s) => s.trim().to_string(),
+    let path = PathBuf::from(data_dir);
+    if !path.is_dir() {
+        eprintln!("Error: not a directory: {}", path.display());
+        std::process::exit(1);
+    }
+
+    let history = match log_checkpoint::load_key_history(&path) {
+        Ok(h) => {
+            if let Err(e) = h.verify_rotation_chain() {
+                println!("key history rotation chain: FAIL ({})", e);
+                std::process::exit(1);
+            }
+            println!("key history: {} key(s), rotation chain OK", h.entry_count());
+            Some(h)
+        }
         Err(e) => {
-            eprintln!("Error: cannot read {}: {}", seed_path.display(), e);
-            std::process::exit(1);
+            println!("key history unavailable: {}", e);
+            None
         }
     };
 
-    let mut log_files: Vec<PathBuf> = std::fs::read_dir(&path)
-        .unwrap_or_else(|e| {
-            eprintln!("Error: cannot read {}: {}", path.display(), e);
-            std::process::exit(1);
-        })
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.starts_with("security.log") && !name.ends_with(".seed")
-        })
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
-
-    if log_files.is_empty() {
-        println!("No security log files found in {}", path.display());
-        return;
+    println!();
+    println!("security log:");
+    let sec = log_checkpoint::verify_security_log(&path, history.as_ref());
+    for line in &sec.lines {
+        println!("  {}", line);
     }
+    println!();
+    println!("attribution log:");
+    let attr = log_checkpoint::verify_attribution_log(&path, history.as_ref());
+    for line in &attr.lines {
+        println!("  {}", line);
+    }
+    println!();
 
-    log_files.sort();
+    if sec.ok && attr.ok {
+        println!("Verification passed");
+    } else {
+        println!("Verification FAILED");
+        std::process::exit(1);
+    }
+}
 
-    let mut total_lines = 0;
-    let mut errors = 0;
-    let mut chain_seed = seed;
-    for log_file in &log_files {
-        let content = std::fs::read_to_string(log_file).unwrap_or_else(|e| {
-            eprintln!("Error: cannot read {}: {}", log_file.display(), e);
-            std::process::exit(1);
-        });
-        match ChainedLogWriter::<std::fs::File>::verify_log(&content, &chain_seed) {
-            Ok((count, final_hash)) => {
-                println!(
-                    "  {}  {} lines  OK",
-                    log_file.file_name().unwrap_or_default().to_string_lossy(),
-                    count
-                );
-                total_lines += count;
-                chain_seed = final_hash;
-            }
+fn cmd_checkpoint_logs(data_dir: &str, passphrase: Option<&[u8]>) {
+    use xudanu::server::transport::log_checkpoint;
+
+    let path = PathBuf::from(data_dir);
+    let key_path = path.join("server.key");
+    if !key_path.exists() {
+        eprintln!("Error: no server key at {}", key_path.display());
+        std::process::exit(1);
+    }
+    let keypair =
+        match xudanu::crypto::keys::ServerKeyPair::load_from_file_auto(&key_path, passphrase) {
+            Ok(kp) => kp,
             Err(e) => {
-                println!(
-                    "  {}  FAIL at line {}",
-                    log_file.file_name().unwrap_or_default().to_string_lossy(),
-                    e.line_number
+                eprintln!(
+                    "Error: cannot load server key ({}): {}",
+                    key_path.display(),
+                    e
                 );
-                println!("    {}", e);
-                errors += 1;
+                std::process::exit(1);
             }
+        };
+
+    match log_checkpoint::checkpoint_security_log(&path, &keypair, true) {
+        Ok(outcomes) => {
+            if outcomes.is_empty() {
+                println!("security log: nothing new to checkpoint");
+            }
+            for o in &outcomes {
+                println!(
+                    "security checkpoint {} covering {} ({} entries)",
+                    o.seq,
+                    o.files_covered.join(","),
+                    o.entries
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("Error: security checkpoint failed: {}", e);
+            std::process::exit(1);
         }
     }
 
-    println!();
-    if errors == 0 {
-        println!(
-            "Verification passed: {} log lines, {} files, chain intact",
-            total_lines,
-            log_files.len()
-        );
-    } else {
-        println!(
-            "Verification FAILED: {} error(s) in {} files",
-            errors,
-            log_files.len()
-        );
-        std::process::exit(1);
+    let attr_dir = path.join("attribution");
+    let mut prev = std::fs::read_to_string(attr_dir.join("attribution.log.seed"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let mut entries = 0u64;
+    for f in log_checkpoint::attribution_files_with_archives(&path) {
+        if let Ok(content) = std::fs::read_to_string(&f) {
+            if let Ok((count, head)) = xudanu::server::transport::chained_log::ChainedLogWriter::<
+                std::fs::File,
+            >::verify_log(&content, &prev)
+            {
+                entries += count as u64;
+                prev = head;
+            } else {
+                eprintln!(
+                    "Error: attribution chain verification failed at {}",
+                    f.display()
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+    match log_checkpoint::checkpoint_attribution_log(&path, &keypair, entries, &prev) {
+        Ok(Some(cp)) => {
+            println!("attribution checkpoint {} ({} entries)", cp.seq, cp.entries);
+            let archive = attr_dir.join(format!("attribution.log.{:06}", cp.seq));
+            if attr_dir.join("attribution.log").exists() && !archive.exists() {
+                if let Err(e) = std::fs::rename(attr_dir.join("attribution.log"), &archive) {
+                    eprintln!("Error: attribution rotate failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(None) => println!("attribution log: nothing to checkpoint"),
+        Err(e) => {
+            eprintln!("Error: attribution checkpoint failed: {}", e);
+            std::process::exit(1);
+        }
     }
 }
 
@@ -297,6 +511,134 @@ fn cmd_preflight(data_dir: &str) {
         std::process::exit(0);
     } else {
         std::process::exit(1);
+    }
+}
+
+fn cmd_recover(data_dir: &str, mode: &str, arg: Option<&str>) {
+    use xudanu::persist::chunk_store::ChunkStore;
+    use xudanu::persist::root_chunk;
+
+    let path = PathBuf::from(data_dir);
+    println!("xudanu-server {} recovery", env!("CARGO_PKG_VERSION"));
+    println!();
+
+    let store = match ChunkStore::open(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "Error: cannot open chunk store at {}: {}",
+                path.display(),
+                e
+            );
+            std::process::exit(1);
+        }
+    };
+
+    match mode {
+        "--list" | "list" => {
+            let roots = match root_chunk::recover_list_roots(&path, &store) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            println!("Known roots (newest first), from root_manifest.json:");
+            println!();
+            for (i, r) in roots.iter().enumerate() {
+                let label = if i == 0 {
+                    "current "
+                } else if i == 1 {
+                    "previous"
+                } else {
+                    "history "
+                };
+                if r.readable {
+                    println!(
+                        "  [{}] {}  seq {:>6}  works {:>3}  clubs {:>2}",
+                        label, r.hex, r.sequence, r.work_count, r.club_count
+                    );
+                } else {
+                    println!(
+                        "  [{}] {}  UNREADABLE: {}",
+                        label,
+                        r.hex,
+                        r.error.as_deref().unwrap_or("unknown error")
+                    );
+                }
+            }
+            println!();
+            let archived = store.archived_chunk_count();
+            if archived > 0 {
+                println!(
+                    "  Archive tier: {} archived chunk(s) on disk (past GC grace)",
+                    archived
+                );
+            }
+            println!("  Roll back with: xudanu-server recover <dir> --rollback <root-hash>");
+            println!("  Restore archived chunks with: xudanu-server recover <dir> --unarchive");
+        }
+        "--rollback" | "rollback" => {
+            let target = match arg {
+                Some(t) => t.to_string(),
+                None => {
+                    eprintln!("Usage: xudanu-server recover <data-dir> --rollback <root-hash>");
+                    eprintln!(
+                        "       Find candidate hashes with: xudanu-server recover <dir> --list"
+                    );
+                    std::process::exit(1);
+                }
+            };
+            match root_chunk::recover_rollback(&path, &store, &target, false) {
+                Ok(()) => println!(
+                    "Rolled back to root {}. Restart the server to load it.",
+                    &target[..16]
+                ),
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    eprintln!(
+                        "(Use --force-rollback to override the safety check if intentional.)"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        "--force-rollback" => {
+            let target = match arg {
+                Some(t) => t.to_string(),
+                None => {
+                    eprintln!(
+                        "Usage: xudanu-server recover <data-dir> --force-rollback <root-hash>"
+                    );
+                    std::process::exit(1);
+                }
+            };
+            match root_chunk::recover_rollback(&path, &store, &target, true) {
+                Ok(()) => println!(
+                    "Rolled back to root {} (forced). Restart the server to load it.",
+                    &target[..16]
+                ),
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "--unarchive" | "unarchive" => {
+            let restored = store.restore_all_archived();
+            match restored {
+                Ok(n) => println!("Restored {} archived chunk(s) to the live store.", n),
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        other => {
+            eprintln!("Unknown recover mode: {}", other);
+            eprintln!("Modes: --list | --rollback <hash> | --force-rollback <hash> | --unarchive");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -328,7 +670,12 @@ fn cmd_migrate_compound(data_dir: &str) {
     }
 
     if total_migrated > 0 {
-        let _ = server.checkpoint_to_store();
+        if let Err(e) = server.checkpoint_to_store() {
+            eprintln!(
+                "FATAL: final checkpoint failed — data since last autosave may be lost: {}",
+                e
+            );
+        }
         println!(
             "Done: {} spans migrated across {} works",
             total_migrated,
@@ -349,22 +696,26 @@ async fn main() {
     }
 
     let data_dir_for_tracing = match args[1].as_str() {
-        "run" => args
-            .iter()
-            .position(|a| !a.starts_with('-') && !a.contains(':'))
-            .and_then(|p| args.get(p + 1).cloned())
-            .or_else(|| {
-                args.get(2).and_then(|a| {
-                    if !a.starts_with('-') && !a.contains(':') {
-                        Some(a.clone())
-                    } else {
-                        None
-                    }
-                })
-            }),
-        "init" | "verify" | "rebuild-manifest" | "verify-security-log" | "preflight" => {
-            args.get(2).cloned()
-        }
+        "run" => match (args.get(2), args.get(3)) {
+            (Some(a), _) if a.starts_with('-') => None,
+            (Some(a), Some(d)) if a.contains(':') => {
+                if d.starts_with('-') {
+                    None
+                } else {
+                    Some(d.clone())
+                }
+            }
+            (Some(a), _) if !a.contains(':') => Some(a.clone()),
+            _ => None,
+        },
+        "init"
+        | "verify"
+        | "rebuild-manifest"
+        | "verify-security-log"
+        | "checkpoint-logs"
+        | "preflight"
+        | "recover"
+        | "upgrade" => args.get(2).cloned(),
         _ => None,
     };
     init_tracing(data_dir_for_tracing.as_deref());
@@ -381,6 +732,53 @@ async fn main() {
             let passphrase = std::env::var("XUDANU_KEY_PASSPHRASE").ok();
             cmd_init(data_dir, passphrase.as_deref().map(|s| s.as_bytes()));
         }
+        "upgrade" => {
+            let data_dir = args.get(2).map(|s| s.as_str()).unwrap_or("./data");
+            cmd_upgrade(data_dir);
+        }
+        "hg-profile" => {
+            let region = args
+                .iter()
+                .position(|a| a == "--region")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|v| v.parse::<u64>().ok());
+            let region_prefix = args
+                .iter()
+                .position(|a| a == "--region-prefix")
+                .and_then(|i| args.get(i + 1))
+                .map(|v| {
+                    v.split('.')
+                        .filter_map(|p| p.parse::<u64>().ok())
+                        .collect::<Vec<u64>>()
+                })
+                .filter(|v| !v.is_empty());
+            cmd_hg_profile(
+                args.get(2).map(String::as_str).unwrap_or(""),
+                region,
+                region_prefix,
+            );
+        }
+        "forensics" => {
+            let data_dir = args.get(2).map(|s| s.as_str()).unwrap_or("./data");
+            let path = PathBuf::from(data_dir);
+            if !path.join("root_manifest.json").exists() && !path.join("manifest.json").exists() {
+                eprintln!("Error: no manifest found at {}", path.display());
+                std::process::exit(1);
+            }
+            let mut server = xudanu::server::server::Server::new();
+            if let Err(e) = server.restore_from_data_dir(&path, None) {
+                eprintln!("Error: restore failed: {}", e);
+                std::process::exit(1);
+            }
+            let report = xudanu::server::forensics::forensics(&server);
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) => println!("{}", json),
+                Err(e) => {
+                    eprintln!("Error: serializing report: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
         "verify" => {
             let data_dir = args.get(2).map(|s| s.as_str()).unwrap_or("./data");
             cmd_verify(data_dir);
@@ -393,9 +791,20 @@ async fn main() {
             let data_dir = args.get(2).map(|s| s.as_str()).unwrap_or("./data");
             cmd_verify_security_log(data_dir);
         }
+        "checkpoint-logs" => {
+            let data_dir = args.get(2).map(|s| s.as_str()).unwrap_or("./data");
+            let passphrase = std::env::var("XUDANU_KEY_PASSPHRASE").ok();
+            cmd_checkpoint_logs(data_dir, passphrase.as_deref().map(|s| s.as_bytes()));
+        }
         "preflight" => {
             let data_dir = args.get(2).map(|s| s.as_str()).unwrap_or("./data");
             cmd_preflight(data_dir);
+        }
+        "recover" => {
+            let data_dir = args.get(2).map(|s| s.as_str()).unwrap_or("./data");
+            let mode = args.get(3).map(|s| s.as_str()).unwrap_or("--list");
+            let arg = args.get(4).map(|s| s.as_str());
+            cmd_recover(data_dir, mode, arg);
         }
         "migrate-compound" => {
             let data_dir = args.get(2).map(|s| s.as_str()).unwrap_or("./data");
@@ -410,11 +819,18 @@ async fn main() {
             let mut tls_key: Option<PathBuf> = None;
             let mut federation_peers: Vec<String> = Vec::new();
             let mut federation_mode = "closed".to_string();
+            let mut pinned_members_path: Option<String> = None;
+            let mut network_flag: Option<bool> = None;
             let mut trusted_peer_keys: Vec<String> = Vec::new();
             let mut allowed_origins: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             let mut csrf_enabled = false;
+            let mut lattice_shadow_enabled = false;
             let mut dev_mode = false;
+            let mut ots_anchor = false;
+            let mut log_checkpoint_entries: u64 = 10_000;
+            let mut log_retention_keep: usize = 0;
+            let mut log_retention_mode = "archive".to_string();
             let mut key_passphrase: Option<String> = std::env::var("XUDANU_KEY_PASSPHRASE").ok();
             let mut github_client_id: Option<String> =
                 std::env::var("XUDANU_GITHUB_CLIENT_ID").ok();
@@ -433,6 +849,18 @@ async fn main() {
                 .ok()
                 .and_then(|s| s.parse().ok());
             let mut public_address: Option<String> = std::env::var("XUDANU_PUBLIC_ADDRESS").ok();
+            // FR-40: seed the built-in links demo (course, trail,
+            // companions) at startup — ships with the binary so end
+            // users can recreate the demo with one flag.
+            let mut seed_links_demo = false;
+            let mut seed_gallery = false;
+            let mut seed_compound_demo_flag = false;
+            let mut edit_policy: Option<xudanu::server::EditPolicy> =
+                std::env::var("XUDANU_EDIT_POLICY")
+                    .ok()
+                    .and_then(|s| xudanu::server::EditPolicy::parse(&s));
+            let mut admin_passphrase: Option<String> =
+                std::env::var("XUDANU_ADMIN_PASSPHRASE").ok();
             let mut allow_loopback = false;
             let mut i = 2;
             while i < args.len() {
@@ -479,6 +907,29 @@ async fn main() {
                             std::process::exit(1);
                         });
                     }
+                    "--pin-members" => {
+                        i += 1;
+                        pinned_members_path = args.get(i).cloned();
+                        if pinned_members_path.is_none() {
+                            eprintln!("Error: --pin-members requires a path to a JSON member list");
+                            std::process::exit(1);
+                        }
+                    }
+                    "--network" => {
+                        i += 1;
+                        let v = args.get(i).map(|s| s.to_string()).unwrap_or_else(|| {
+                            eprintln!("Error: --network requires on|off");
+                            std::process::exit(1);
+                        });
+                        network_flag = Some(match v.as_str() {
+                            "on" | "true" | "1" => true,
+                            "off" | "false" | "0" => false,
+                            other => {
+                                eprintln!("Error: --network expects on|off, got '{}'", other);
+                                std::process::exit(1);
+                            }
+                        });
+                    }
                     "--trusted-peer-key" => {
                         i += 1;
                         let key = args.get(i).map(|s| s.to_string()).unwrap_or_else(|| {
@@ -506,8 +957,47 @@ async fn main() {
                     "--csrf-token" => {
                         csrf_enabled = true;
                     }
+                    "--lattice-shadow" => {
+                        lattice_shadow_enabled = true;
+                    }
                     "--dev" => {
                         dev_mode = true;
+                    }
+                    "--no-auto-migrate" => {
+                        // FR-82: refuse older-format data with
+                        // instructions instead of auto-migrating at
+                        // startup (operators, scripted upgrades).
+                        xudanu::server::upgrade::set_no_auto_migrate(true);
+                    }
+                    "--ots-anchor" => {
+                        ots_anchor = true;
+                    }
+                    "--log-checkpoint-entries" => {
+                        i += 1;
+                        log_checkpoint_entries =
+                            args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                                eprintln!("Error: --log-checkpoint-entries requires a number");
+                                std::process::exit(1);
+                            });
+                    }
+                    "--log-retention" => {
+                        i += 1;
+                        log_retention_keep =
+                            args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                                eprintln!("Error: --log-retention requires a number");
+                                std::process::exit(1);
+                            });
+                    }
+                    "--log-retention-mode" => {
+                        i += 1;
+                        log_retention_mode = match args.get(i).map(|s| s.as_str()) {
+                            Some("archive") => "archive".to_string(),
+                            Some("delete") => "delete".to_string(),
+                            _ => {
+                                eprintln!("Error: --log-retention-mode must be archive or delete");
+                                std::process::exit(1);
+                            }
+                        };
                     }
                     "--key-passphrase" => {
                         i += 1;
@@ -584,6 +1074,40 @@ async fn main() {
                                 std::process::exit(1);
                             }));
                     }
+                    "--seed-compound-demo" => {
+                        seed_compound_demo_flag = true;
+                    }
+                    "--seed-links-demo" => {
+                        seed_links_demo = true;
+                    }
+                    "--seed-gallery" => {
+                        seed_gallery = true;
+                    }
+                    "--edit-policy" => {
+                        i += 1;
+                        let raw = args.get(i).map(|s| s.clone()).unwrap_or_else(|| {
+                            eprintln!("Error: --edit-policy requires a value");
+                            std::process::exit(1);
+                        });
+                        match xudanu::server::EditPolicy::parse(&raw) {
+                            Some(p) => edit_policy = Some(p),
+                            None => {
+                                eprintln!(
+                                    "Error: invalid --edit-policy '{}' (expected owner-only or public-sandbox)",
+                                    raw
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    "--admin-passphrase" => {
+                        i += 1;
+                        admin_passphrase =
+                            Some(args.get(i).map(|s| s.clone()).unwrap_or_else(|| {
+                                eprintln!("Error: --admin-passphrase requires a value");
+                                std::process::exit(1);
+                            }));
+                    }
                     "--allow-loopback" => {
                         allow_loopback = true;
                     }
@@ -602,10 +1126,18 @@ async fn main() {
             let mut server = if let Some(ref dir) = data_dir {
                 let path = PathBuf::from(dir);
                 let manifest_path = path.join("manifest.json");
+                let root_manifest_path = path.join("root_manifest.json");
                 let legacy_path = path.join("server.json");
 
-                if manifest_path.exists() {
-                    tracing::info!("Restoring from {}", manifest_path.display());
+                if manifest_path.exists() || root_manifest_path.exists() {
+                    tracing::info!(
+                        "Restoring from {}",
+                        if root_manifest_path.exists() {
+                            root_manifest_path.display()
+                        } else {
+                            manifest_path.display()
+                        }
+                    );
 
                     let preflight = xudanu::persist::manifest::preflight_check(&path);
                     tracing::info!("{}", preflight);
@@ -633,6 +1165,10 @@ async fn main() {
                         );
                         std::process::exit(1);
                     }
+                    // FR-83 slice 3: the schema-drift self-heal
+                    // checkpoint is deferred to post-bind (see the
+                    // self-heal task below) — restore must not block
+                    // the port on write work.
                     let elapsed = start.elapsed();
                     tracing::info!(
                         "Restored in {:.2}ms: {}",
@@ -656,6 +1192,22 @@ async fn main() {
                 Server::new()
             };
 
+            if seed_compound_demo_flag {
+                xudanu::server::seed_compound_demo::seed_compound_demo(&mut server);
+            }
+            if seed_links_demo {
+                xudanu::server::seed_demo::seed_links_demo(&mut server);
+                // The base demo gets everything: the gallery rides
+                // along with the links course.
+                xudanu::server::seed_gallery::seed_gallery(&mut server);
+            }
+            if seed_gallery {
+                xudanu::server::seed_gallery::seed_gallery(&mut server);
+            }
+            if lattice_shadow_enabled {
+                server.enable_lattice_shadow();
+                tracing::info!("FR-51 lattice shadow enabled (enroll works via admin op 0x0353)");
+            }
             if let Some(ref name) = server_name {
                 server.set_server_name(name.clone());
                 tracing::info!("Server name: {}", name);
@@ -676,8 +1228,53 @@ async fn main() {
                 server.set_public_address(Some(addr.clone()));
                 tracing::info!("Public address: {} (tumbler prefix: \"{}\")", addr, addr);
             }
+            match edit_policy {
+                Some(policy) => {
+                    server.set_edit_policy(policy);
+                    tracing::info!("Edit policy: {} (operator-set)", policy.as_str());
+                }
+                None => {
+                    if server.edit_policy_restored() {
+                        // The persisted policy wins over the default —
+                        // restarting a public-sandbox or frozen server
+                        // without repeating the flag must not silently
+                        // lock it down (or open it up).
+                        tracing::info!(
+                            "Edit policy: {} (persisted; kept)",
+                            server.edit_policy().as_str()
+                        );
+                    } else {
+                        // Fresh server: strict by default — only
+                        // signed-in identities can create/edit works.
+                        server.set_edit_policy(xudanu::server::EditPolicy::OwnerOnly);
+                        tracing::info!(
+                            "Edit policy: owner-only (default; anonymous sessions cannot create or edit works. \
+                             Pass --edit-policy public-sandbox for a wiki-style server.)"
+                        );
+                    }
+                }
+            }
+            if let Some(enabled) = network_flag {
+                server.set_network_enabled_startup(enabled);
+                tracing::info!(
+                    "Xudanu network (cross-server): {} (operator-set via --network; persisted)",
+                    if enabled { "ON" } else { "OFF" }
+                );
+            }
+            if let Some(pw) = &admin_passphrase {
+                match server.set_admin_passphrase(pw.as_bytes()) {
+                    Ok(()) => tracing::info!(
+                        "Admin passphrase installed — break-glass admin sign-in enabled (name: admin)"
+                    ),
+                    Err(e) => {
+                        eprintln!("Error: admin passphrase rejected: {e:?}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             if allow_loopback {
                 server.allow_loopback_cross_server = true;
+                xudanu::server::server::set_allow_loopback(true);
                 tracing::warn!("Loopback addresses allowed for cross-server (testing only — do not use in production)");
             }
 
@@ -707,11 +1304,39 @@ async fn main() {
                     "open" => xudanu::server::federation::FederationMode::Open,
                     _ => xudanu::server::federation::FederationMode::Closed,
                 };
+                // FR-75 follow-up: genesis pinning — a JSON file of
+                // PinnedMember records makes peer admission strict.
+                let pinned_members = match &pinned_members_path {
+                    Some(path) => {
+                        match std::fs::read_to_string(path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|text| {
+                                serde_json::from_str::<
+                                    Vec<xudanu::server::federation::PinnedMember>,
+                                >(&text)
+                                .map_err(|e| e.to_string())
+                            }) {
+                            Ok(members) => {
+                                tracing::info!(
+                                    "Genesis pinning ACTIVE: {} pinned member(s) — strict peer admission",
+                                    members.len()
+                                );
+                                members
+                            }
+                            Err(e) => {
+                                eprintln!("Error: --pin-members file {path} unreadable: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    None => Vec::new(),
+                };
                 let config = xudanu::server::federation::FederationConfig {
                     enabled: true,
                     peers,
                     mode,
                     min_endorsements: 2,
+                    pinned_members,
                 };
                 tracing::info!(
                     "Federation enabled with {} peer(s), mode={}",
@@ -783,6 +1408,64 @@ async fn main() {
                 if dev_mode {
                     server.dev_mode = true;
                 }
+                if ots_anchor {
+                    server.ots_anchor_bootstrap_enable();
+                    tracing::info!(
+                        "[ots] OpenTimestamps anchoring enabled (attribution chain head -> Bitcoin)"
+                    );
+                }
+                // FR-156: disclose license posture at boot — what this
+                // build opted into, and what it declined. Descriptive
+                // only; the registry mirrors Cargo/config choices.
+                tracing::info!(
+                    "license posture: {}",
+                    xudanu::server::license::startup_line()
+                );
+                if log_checkpoint_entries != 10_000 || log_retention_keep > 0 {
+                    server.log_checkpoint_configure(
+                        log_checkpoint_entries,
+                        log_retention_keep,
+                        match log_retention_mode.as_str() {
+                            "delete" => {
+                                xudanu::server::transport::log_checkpoint::RetentionMode::Delete
+                            }
+                            _ => xudanu::server::transport::log_checkpoint::RetentionMode::Archive,
+                        },
+                    );
+                }
+                // Release layouts ship the web app beside the binary —
+                // serve it without asking (found via the new-user
+                // walkthrough: the spartan embedded page greeted every
+                // downloader while dist/ sat unused).
+                let static_dir = match static_dir {
+                    Some(dir) => Some(dir),
+                    None => {
+                        let local = std::path::PathBuf::from("dist");
+                        let beside_exe = std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(|d| d.join("dist")));
+                        if local.is_dir() {
+                            tracing::info!("Serving frontend from ./dist (auto-detected)");
+                            Some(local)
+                        } else if let Some(dist) = beside_exe.filter(|p| p.is_dir()) {
+                            tracing::info!(
+                                "Serving frontend from {} (beside binary, auto-detected)",
+                                dist.display()
+                            );
+                            Some(dist)
+                        } else {
+                            tracing::warn!(
+                                "┌─ Web UI: serving the BUILT-IN MINIMAL PAGE\n\
+                                 │ The full web app was not found (no --static-dir, no ./dist beside\n\
+                                 │ the binary or working directory).\n\
+                                 │ FIX: extract the release archive fully so `dist/` sits next to\n\
+                                 │ `xudanu-server`, run the server from that directory, or pass\n\
+                                 │ `--static-dir <path-to-dist>`."
+                            );
+                            None
+                        }
+                    }
+                };
                 let app = AppState::new(server);
                 let app = match static_dir {
                     Some(ref dir) => {
@@ -849,6 +1532,10 @@ async fn main() {
                 addr,
                 if tls_cert.is_some() { " (TLS)" } else { "" }
             );
+            tracing::info!(
+                "agents welcome: xudanu-mcp --server ws://{}  (read-only; guide: https://dgjones.info/xudanu/mcp-guide.html)",
+                addr
+            );
 
             let shutdown_state = state.clone();
             let shutdown_data_dir = data_dir.clone();
@@ -880,6 +1567,13 @@ async fn main() {
                 if let Some(ref _dir) = shutdown_data_dir {
                     shutdown_state.server.with_server(|server| {
                         let start = std::time::Instant::now();
+                        let drained = server.lattice_drain_deferred();
+                        if drained > 0 {
+                            tracing::info!(
+                                "[lattice-drain] flushed {} deferred op(s) at shutdown",
+                                drained
+                            );
+                        }
                         if server.chunk_store().is_some() {
                             match server.checkpoint_to_store() {
                                 Ok(()) => tracing::info!(
@@ -898,18 +1592,70 @@ async fn main() {
                                 Err(e) => tracing::error!("Checkpoint failed: {}", e),
                             }
                         }
+                        for note in server.log_checkpoint_maybe(true) {
+                            tracing::info!("[log-checkpoint] {}", note);
+                        }
                     });
                 }
                 let _ = shutdown_tx.send(());
             });
 
             {
+                // FR-83 slice 3: run the deferred schema-drift self-heal
+                // checkpoint post-bind. checkpoint_async slices the write
+                // lock, so serving interleaves instead of stalling; the
+                // pending flag (and /health `self_heal`) clears on commit.
+                // The short delay lets first clients connect and read
+                // before the write bursts begin (readers would otherwise
+                // queue behind the write-preferring rwlock).
+                let heal_state = state.clone();
+                tokio::spawn(async move {
+                    if !heal_state
+                        .server
+                        .with_server_ref(|srv| srv.self_heal_pending())
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                    tracing::info!("[self-heal] schema-drift checkpoint running post-bind");
+                    if let Err(e) = heal_state.server.checkpoint_async().await {
+                        tracing::warn!("[self-heal] schema-drift checkpoint failed: {}", e);
+                    }
+                });
+                let ots_state = state.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    loop {
+                        interval.tick().await;
+                        ots_state.server.ots_anchor_round().await;
+                    }
+                });
+                let lcp_state = state.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    loop {
+                        interval.tick().await;
+                        let notes = lcp_state
+                            .server
+                            .with_server(|srv| srv.log_checkpoint_maybe(false));
+                        for note in notes {
+                            tracing::info!("[log-checkpoint] {}", note);
+                        }
+                    }
+                });
                 let autosave_state = state.clone();
                 tokio::spawn(async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
                     loop {
                         interval.tick().await;
                         let saved = autosave_state.server.with_server(|srv| {
+                            let drained = srv.lattice_drain_deferred();
+                            if drained > 0 {
+                                tracing::debug!(
+                                    "[lattice-drain] applied {} deferred op(s)",
+                                    drained
+                                );
+                            }
                             let pruned = srv.prune_disconnected_sessions();
                             if pruned > 0 {
                                 tracing::debug!("pruned {} disconnected sessions", pruned);
@@ -920,21 +1666,34 @@ async fn main() {
                             tracing::info!("auto-save: materialized {} work(s)", saved);
                         }
 
-                        let should_checkpoint = autosave_state.server.with_server_ref(|srv| {
-                            if srv.chunk_store().is_some() {
-                                let now = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_secs();
-                                let elapsed = now.saturating_sub(srv.last_checkpoint_time());
-                                elapsed >= 5
-                            } else {
-                                false
+                        // Checkpoint when there are dirty works (full checkpoint).
+                        // Session tickets use a lightweight sidecar file save —
+                        // no full checkpoint needed for ticket-only changes.
+                        let tickets_dirty = autosave_state
+                            .server
+                            .with_server(|srv| srv.take_tickets_dirty());
+                        if tickets_dirty {
+                            if let Err(err) = autosave_state.server.save_ticket_nonces() {
+                                tracing::warn!("ticket nonce save failed: {}", err);
                             }
-                        });
-                        if should_checkpoint {
-                            if let Err(_e) = autosave_state.server.checkpoint_async().await {
-                                tracing::error!("periodic checkpoint failed");
+                        }
+                        if saved > 0 {
+                            let should_checkpoint = autosave_state.server.with_server_ref(|srv| {
+                                if srv.chunk_store().is_some() {
+                                    let now = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
+                                    let elapsed = now.saturating_sub(srv.last_checkpoint_time());
+                                    elapsed >= 5
+                                } else {
+                                    false
+                                }
+                            });
+                            if should_checkpoint {
+                                if let Err(_e) = autosave_state.server.checkpoint_async().await {
+                                    tracing::error!("periodic checkpoint failed");
+                                }
                             }
                         }
                     }

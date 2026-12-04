@@ -12,8 +12,18 @@ interface IdentityPanelProps {
   connected: boolean;
   onLogin: (clubName: string, password: string) => Promise<void>;
   onCreateIdentity: (displayName: string, password: string) => Promise<void>;
+  onChangePassword?: (currentPassword: string, newPassword: string) => Promise<void>;
   onLogout: () => void;
+  oauthProviders?: { github: boolean; google: boolean };
   rosters?: Record<number, Roster>;
+  llmEnabled?: boolean;
+  llmUsage?: {
+    total_requests: number;
+    total_prompt_chars: number;
+    total_response_chars: number;
+    by_feature?: Record<string, { requests?: number; prompt_chars?: number; response_chars?: number; count?: number }>;
+    recent?: Array<{ feature: string; prompt_chars: number; response_chars: number; timestamp_secs: number }>;
+  } | null;
 }
 
 const MIN_PASSWORD_LENGTH = 10;
@@ -39,7 +49,7 @@ export function passwordStrength(pw: string): { score: number; label: string; co
   return { score, label: "Strong", color: "#27ae60" };
 }
 
-export function IdentityPanel({ identity, connected, onLogin, onCreateIdentity, onLogout, rosters }: IdentityPanelProps) {
+export function IdentityPanel({ identity, connected, onLogin, onCreateIdentity, onChangePassword, onLogout, oauthProviders, rosters, llmEnabled, llmUsage }: IdentityPanelProps) {
   const [mode, setMode] = useState<"closed" | "login" | "create">("closed");
   const [clubName, setClubName] = useState("");
   const [password, setPassword] = useState("");
@@ -47,6 +57,12 @@ export function IdentityPanel({ identity, connected, onLogin, onCreateIdentity, 
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [pwOpen, setPwOpen] = useState(false);
+  const [pwCurrent, setPwCurrent] = useState("");
+  const [pwNew, setPwNew] = useState("");
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwDone, setPwDone] = useState(false);
 
   if (identity) {
     const clubHex = identity.club_id.toString(16).padStart(4, "0");
@@ -113,6 +129,128 @@ export function IdentityPanel({ identity, connected, onLogin, onCreateIdentity, 
           Your private signing key is encrypted at rest and never shown. Your
           public verifying key can be shared so others can confirm your signatures.
         </div>
+        <div className="llm-usage-panel">
+          <div className="llm-usage-header">
+            <span className="llm-usage-title">LLM Activity</span>
+            <span className={`llm-usage-badge ${llmEnabled ? "active" : "inactive"}`}>
+              {llmEnabled ? "Enabled" : "Disabled"}
+            </span>
+          </div>
+          {llmEnabled && llmUsage ? (
+            <>
+              <div className="llm-usage-stats">
+                <div className="llm-usage-stat">
+                  <span className="llm-usage-stat-value">{llmUsage.total_requests}</span>
+                  <span className="llm-usage-stat-label">requests</span>
+                </div>
+                <div className="llm-usage-stat">
+                  <span className="llm-usage-stat-value">{Math.round(llmUsage.total_prompt_chars / 4)}</span>
+                  <span className="llm-usage-stat-label">tokens sent</span>
+                </div>
+                <div className="llm-usage-stat">
+                  <span className="llm-usage-stat-value">{Math.round(llmUsage.total_response_chars / 4)}</span>
+                  <span className="llm-usage-stat-label">tokens received</span>
+                </div>
+              </div>
+              {llmUsage.by_feature && Object.keys(llmUsage.by_feature).length > 0 && (
+                <div className="llm-usage-features">
+                  {Object.entries(llmUsage.by_feature).map(([feature, data]) => (
+                    <div key={feature} className="llm-usage-feature">
+                      <span className="llm-usage-feature-name">{feature}</span>
+                      <span className="llm-usage-feature-count">{data.count}x</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <p className="llm-usage-disclaimer">Token counts are estimates (~4 chars/token). Per-feature breakdown shows usage by LLM capability.</p>
+            </>
+          ) : (
+            <p className="llm-usage-disabled">Enable with <code>--ollama-url</code> flag on the server.</p>
+          )}
+        </div>
+        {onChangePassword && (
+          <div className="identity-pw-change">
+            {!pwOpen ? (
+              <button
+                type="button"
+                className="identity-btn identity-btn-secondary"
+                onClick={() => { setPwOpen(true); setPwError(null); setPwDone(false); }}
+              >
+                Change Password
+              </button>
+            ) : (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setPwError(null);
+                  const pwErr = validatePassword(pwNew);
+                  if (pwErr) { setPwError(pwErr); return; }
+                  setPwBusy(true);
+                  try {
+                    await onChangePassword(pwCurrent, pwNew);
+                    setPwDone(true);
+                    setPwCurrent("");
+                    setPwNew("");
+                    setTimeout(() => { setPwOpen(false); setPwDone(false); }, 1500);
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    setPwError(
+                      /lock failed|credential/i.test(msg)
+                        ? "Current password is incorrect."
+                        : msg
+                    );
+                  } finally {
+                    setPwBusy(false);
+                  }
+                }}
+                style={{ display: "flex", flexDirection: "column", gap: "8px" }}
+              >
+                <div className="identity-form-title" style={{ fontSize: "0.9em" }}>Change Password</div>
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="Current password"
+                  value={pwCurrent}
+                  onChange={(e) => setPwCurrent(e.target.value)}
+                  className="identity-input"
+                  disabled={pwBusy}
+                />
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="New password"
+                  value={pwNew}
+                  onChange={(e) => setPwNew(e.target.value)}
+                  className="identity-input"
+                  disabled={pwBusy}
+                />
+                {pwNew && (
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "0.8em" }}>
+                    <div style={{ flex: 1, height: "4px", background: "#eee", borderRadius: "2px", overflow: "hidden" }}>
+                      <div style={{ height: "100%", width: `${(passwordStrength(pwNew).score / 5) * 100}%`, background: passwordStrength(pwNew).color, transition: "width 0.2s" }} />
+                    </div>
+                    <span style={{ color: passwordStrength(pwNew).color }}>{passwordStrength(pwNew).label}</span>
+                  </div>
+                )}
+                {pwError && <div className="identity-error">{pwError}</div>}
+                {pwDone && <div style={{ color: "#27ae60", fontSize: "0.85em" }}>Password updated ✓</div>}
+                <div style={{ display: "flex", gap: "8px" }}>
+                  <button type="submit" className="identity-submit" disabled={pwBusy || !pwCurrent || !pwNew} style={{ flex: 1 }}>
+                    {pwBusy ? "..." : "Update"}
+                  </button>
+                  <button
+                    type="button"
+                    className="identity-btn identity-btn-secondary"
+                    onClick={() => { setPwOpen(false); setPwCurrent(""); setPwNew(""); setPwError(null); }}
+                    disabled={pwBusy}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
         <button type="button" className="identity-logout" onClick={onLogout}>Sign Out</button>
       </div>
     );
@@ -187,7 +325,7 @@ export function IdentityPanel({ identity, connected, onLogin, onCreateIdentity, 
         <input
           type="text"
           name="username"
-          autoComplete="username"
+          autoComplete="off"
           placeholder={isCreate ? "Display name" : "Identity name"}
           value={clubName}
           onChange={(e) => setClubName(e.target.value)}
@@ -250,6 +388,21 @@ export function IdentityPanel({ identity, connected, onLogin, onCreateIdentity, 
             <>No identity yet? <button type="button" className="identity-link" onClick={() => { setMode("create"); setError(null); setShowPassword(true); }}>Create one</button></>
           )}
         </p>
+        {(oauthProviders?.github || oauthProviders?.google) && (
+          <div className="identity-oauth" style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ fontSize: 11, color: "var(--text-muted)", textAlign: "center" }}>or sign in with</div>
+            {oauthProviders?.github && (
+              <a href="/auth/github" className="identity-submit" style={{ display: "block", textAlign: "center", textDecoration: "none", boxSizing: "border-box" }}>
+                GitHub
+              </a>
+            )}
+            {oauthProviders?.google && (
+              <a href="/auth/google" className="identity-submit" style={{ display: "block", textAlign: "center", textDecoration: "none", boxSizing: "border-box" }}>
+                Google
+              </a>
+            )}
+          </div>
+        )}
       </form>
     </div>
   );

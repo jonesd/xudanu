@@ -1,9 +1,9 @@
-import { useEffect, useRef } from "react";
-import { Logo } from "../../logo";
+import { type RefObject, useEffect, useRef } from "react";
+import "../../workspace.css";
 import { PALETTES } from "../../theme";
 import type { ThemeMode, ThemePalette } from "../../theme";
 
-type WorkspaceNavTab = "explore" | "library" | "compose";
+export type WorkspaceNavTab = "explore" | "library" | "compose";
 
 interface WorkspaceTopBarProps {
   connected: boolean;
@@ -12,10 +12,29 @@ interface WorkspaceTopBarProps {
   activeNav: WorkspaceNavTab;
   onNavChange: (tab: WorkspaceNavTab) => void;
   onOpenSearch: () => void;
+  searchQuery: string;
+  onSearchChange: (q: string) => void;
+  searchInputRef?: RefObject<HTMLInputElement | null>;
   onOpenIdentity: () => void;
   onOpenAdmin: () => void;
+  onHome: () => void;
   isAdmin: boolean;
+  /** Server runs the Frozen edit policy (museum/demo mode): the
+   *  Create affordance becomes a read-only notice. */
+  readOnlyDemo?: boolean;
+  /** Back along the reading path (work + position stack). Rendered
+   *  only when provided; disabled when the path is empty. */
+  onGoBack?: () => void;
+  canGoBack?: boolean;
+  backToTitle?: string | null;
+  /** Forward twin of the back path (populated by going back). */
+  onGoForward?: () => void;
+  canGoForward?: boolean;
+  fwdTitle?: string | null;
   onCreateWork: () => void;
+  /** FR-144: open the current work in the classic (Xanadu) client.
+   *  Rendered only when a work is open. */
+  classicWorkId?: number | null;
   themeMode: ThemeMode;
   themePickerOpen: boolean;
   onToggleThemePicker: () => void;
@@ -53,10 +72,22 @@ export function WorkspaceTopBar({
   activeNav,
   onNavChange,
   onOpenSearch,
+  searchQuery,
+  onSearchChange,
+  searchInputRef,
   onOpenIdentity,
   onOpenAdmin,
+  onHome,
   isAdmin,
+  readOnlyDemo,
+  onGoBack,
+  canGoBack,
+  backToTitle,
+  onGoForward,
+  canGoForward,
+  fwdTitle,
   onCreateWork,
+  classicWorkId,
   themeMode,
   themePickerOpen,
   onToggleThemePicker,
@@ -90,15 +121,51 @@ export function WorkspaceTopBar({
 
   return (
     <div className="ws-top-bar">
+      {/* Reading-path navigation — left of the brand, browser-style:
+          ‹ back / › forward through the works you've opened (the
+          browser's own back would leave the app: work navigation is
+          replaceState, not history entries). */}
+      <div className="ws-nav-history">
+        {onGoBack && (
+          <button
+            className="ws-nav-back"
+            onClick={onGoBack}
+            disabled={!canGoBack}
+            title={backToTitle ? `Back — ${backToTitle}` : "Back along your reading path"}
+            aria-label="Back"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M19 12H5" />
+              <path d="m12 19-7-7 7-7" />
+            </svg>
+          </button>
+        )}
+        {onGoForward && (
+          <button
+            className="ws-nav-back"
+            onClick={onGoForward}
+            disabled={!canGoForward}
+            title={fwdTitle ? `Forward — ${fwdTitle}` : "Forward along your reading path"}
+            aria-label="Forward"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M5 12h14" />
+              <path d="m12 5 7 7-7 7" />
+            </svg>
+          </button>
+        )}
+      </div>
+
       <div
         className="ws-brand"
-        onClick={() => {
-          window.history.pushState({}, "", "/");
-          window.dispatchEvent(new PopStateEvent("popstate"));
-        }}
+        onClick={onHome}
+        title="Back to the welcome page"
+        role="button"
+        aria-label="Xudanu home"
       >
-        <Logo size={18} />
-        <span>xudanu</span>
+        <span className="ws-brand-text">
+          Xuda<span className="ws-brand-nu">nu</span>
+        </span>
       </div>
 
       <div className="ws-search-trigger" onClick={onOpenSearch}>
@@ -106,17 +173,36 @@ export function WorkspaceTopBar({
           <circle cx="11" cy="11" r="8" />
           <path d="m21 21-4.3-4.3" />
         </svg>
-        Search content, authors, topics…
+        <input
+          ref={searchInputRef}
+          type="search"
+          className="ws-search-input"
+          placeholder="Search content, authors, topics…"
+          value={searchQuery}
+          onChange={(e) => onSearchChange(e.target.value)}
+          onFocus={onOpenSearch}
+          aria-label="Search works"
+        />
         <kbd>⌘K</kbd>
       </div>
 
       <nav className="ws-nav">
-        <button className="ws-nav-create" onClick={onCreateWork} title="Create a new work">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-            <path d="M12 5v14M5 12h14" />
-          </svg>
-          Create
-        </button>
+        {readOnlyDemo ? (
+          <span
+            className="ws-nav-create"
+            title="This demo server is read-only — browse the gallery, follow connections, compare ends"
+            style={{ opacity: 0.75, cursor: "default" }}
+          >
+            Read-only demo
+          </span>
+        ) : (
+          <button className="ws-nav-create" onClick={onCreateWork} title="Create a new work">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+            Create
+          </button>
+        )}
         <button
           className={`ws-nav-tab ${activeNav === "explore" ? "active" : ""}`}
           onClick={() => onNavChange("explore")}
@@ -135,6 +221,14 @@ export function WorkspaceTopBar({
         >
           Compose
         </button>
+        <a
+          className="ws-nav-tab"
+          href={classicWorkId != null ? `/classic/index.html#w${classicWorkId}` : "/classic/"}
+          title={classicWorkId != null ? "Open this work in the Parallel view" : "Open the Parallel view"}
+          style={{ textDecoration: "none" }}
+        >
+          Parallel&nbsp;↗
+        </a>
       </nav>
 
       <div className="ws-top-bar-actions">
@@ -235,4 +329,4 @@ export function WorkspaceTopBar({
   );
 }
 
-export type { WorkspaceNavTab };
+

@@ -90,6 +90,13 @@ pub async fn dial_and_maintain(peer_addr: String, state: SharedState, pool: Peer
     const MAX_BACKOFF_SECS: u64 = 30;
 
     loop {
+        // Network toggle: when single-player mode is on, idle instead of
+        // dialing. Checked every cycle so an admin can disable the network
+        // at runtime without restarting the server.
+        if !state.server.with_server_ref(|srv| srv.network_enabled()) {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            continue;
+        }
         match dial_peer(&peer_addr, &state).await {
             Ok((ws, peer_server_id, encrypt_cipher, decrypt_cipher)) => {
                 tracing::info!(
@@ -98,13 +105,16 @@ pub async fn dial_and_maintain(peer_addr: String, state: SharedState, pool: Peer
                     peer_addr
                 );
                 backoff_secs = 1;
+                state.server.with_server(|srv| {
+                    srv.set_federation_peer_status(&peer_addr, &peer_server_id, true)
+                });
 
                 run_outbound_connection(
                     ws,
                     state.clone(),
                     pool.clone(),
                     peer_addr.clone(),
-                    peer_server_id,
+                    peer_server_id.clone(),
                     encrypt_cipher,
                     decrypt_cipher,
                 )
@@ -114,6 +124,9 @@ pub async fn dial_and_maintain(peer_addr: String, state: SharedState, pool: Peer
                     "Federation: outbound connection to {} lost, will reconnect",
                     peer_addr
                 );
+                state.server.with_server(|srv| {
+                    srv.set_federation_peer_status(&peer_addr, &peer_server_id, false)
+                });
             }
             Err(e) => {
                 tracing::warn!(
@@ -323,10 +336,45 @@ async fn run_outbound_connection(
     pool.insert(peer_addr.clone(), peer_server_id.clone(), frame_tx)
         .await;
 
+    // State transfer on (re)connect (found by the governance fault
+    // suite): a node that crashed hard may hold a stale or empty
+    // governance log while peers have sealed batches. Request the
+    // certificate-verified tail so catch-up is automatic — the frame
+    // handler verifies each batch and ingests in order.
+    {
+        let from_seq = state
+            .server
+            .with_server_ref(|srv| srv.governance_current_sequence() + 1);
+        tracing::info!(
+            from_seq,
+            peer = %peer_server_id,
+            "Governance: requesting state transfer on connect"
+        );
+        send_encrypted(
+            &mut ws_sender,
+            &FederationFrame::GovernanceLogRequest { from_seq },
+            &mut encrypt_cipher,
+        )
+        .await;
+    }
+
+    // Pending-round replay (G3 fix): governance broadcasts are
+    // fire-and-forget over outbound connections — a frame sent while
+    // this dial was down is gone for that peer. Re-deliver the
+    // in-flight round (pre-prepare + accumulated signed votes) so a
+    // restart/reconnect cannot strand a round below quorum.
+    send_pending_round_sync(&mut ws_sender, &state, &mut encrypt_cipher, &peer_server_id).await;
+
     let mut gov_rx = state.governance_tx.subscribe();
 
     let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(30));
     heartbeat_interval.tick().await;
+
+    // View-change timeout poll (S3/L3): a stalled round triggers this
+    // server's signed view-change for view+1, broadcast to all peers.
+    let mut view_change_interval = tokio::time::interval(Duration::from_secs(5));
+    view_change_interval.tick().await;
+    const GOVERNANCE_ROUND_TIMEOUT_SECS: u64 = 10;
 
     let mut sync_interval = tokio::time::interval(Duration::from_secs(60));
     sync_interval.tick().await;
@@ -449,11 +497,43 @@ async fn run_outbound_connection(
                 send_encrypted(&mut ws_sender, &FederationFrame::Heartbeat, &mut encrypt_cipher).await;
             }
 
+            _ = view_change_interval.tick() => {
+                let stalled = state.server.with_server(|srv| {
+                    if srv.governance_view_change_due(GOVERNANCE_ROUND_TIMEOUT_SECS) {
+                        // Count our own view-change locally, then
+                        // broadcast it to every peer.
+                        let msg = srv
+                            .governance_make_view_change(GOVERNANCE_ROUND_TIMEOUT_SECS);
+                        let (new_view, _) = srv.governance_receive_view_change(&msg);
+                        (Some(msg), new_view)
+                    } else {
+                        (None, None)
+                    }
+                });
+                if let Some(msg) = stalled.0 {
+                    send_encrypted(
+                        &mut ws_sender,
+                        &FederationFrame::GovernanceViewChange { message: msg },
+                        &mut encrypt_cipher,
+                    )
+                    .await;
+                }
+                if let Some(new_view) = stalled.1 {
+                    let _ = state
+                        .governance_tx
+                        .send(FederationFrame::GovernanceNewView { new_view });
+                }
+            }
+
             _ = sync_interval.tick() => {
                 let sync_frames = build_sync_frames(&state).await;
                 for f in sync_frames {
                     send_encrypted(&mut ws_sender, &f, &mut encrypt_cipher).await;
                 }
+                // Periodic replay while a round is pending: catches any
+                // peer whose connection was re-established mid-round
+                // after the on-connect replay (convergence backstop).
+                send_pending_round_sync(&mut ws_sender, &state, &mut encrypt_cipher, &peer_server_id).await;
             }
         }
     }
@@ -466,6 +546,51 @@ async fn run_outbound_connection(
         "Federation: outbound connection closed with server {}",
         peer_server_id
     );
+}
+
+async fn send_pending_round_sync(
+    ws_sender: &mut futures_util::stream::SplitSink<PeerStream, WsMessage>,
+    state: &SharedState,
+    encrypt_cipher: &mut crate::crypto::aead::SessionCipher,
+    peer_server_id: &str,
+) {
+    let (my_id, proposal, votes) = state.server.with_server(|srv| {
+        (
+            srv.federation_server_id(),
+            srv.governance_pending_round_proposal(),
+            srv.governance_pending_round_votes(),
+        )
+    });
+    let Some(proposal) = proposal else {
+        return;
+    };
+    // Own votes only: the frame handler binds vote.voter_id to the
+    // authenticated peer, so relaying third-party votes would be
+    // rejected on arrival. A live voter replays its own vote; a dead
+    // voter's evidence reaches laggards via sealed-batch state
+    // transfer.
+    let votes: Vec<_> = votes.into_iter().filter(|v| v.voter_id == my_id).collect();
+    tracing::info!(
+        peer = %peer_server_id,
+        view = proposal.view_number,
+        seq = proposal.sequence_number,
+        votes = votes.len(),
+        "Governance: replaying pending round to peer"
+    );
+    send_encrypted(
+        ws_sender,
+        &FederationFrame::GovernancePrePrepare { proposal },
+        encrypt_cipher,
+    )
+    .await;
+    for vote in votes {
+        let frame = if matches!(vote.phase, crate::server::federation::PbftPhase::Commit) {
+            FederationFrame::GovernanceCommitVote { vote }
+        } else {
+            FederationFrame::GovernancePrepareVote { vote }
+        };
+        send_encrypted(ws_sender, &frame, encrypt_cipher).await;
+    }
 }
 
 async fn build_sync_frames(state: &SharedState) -> Vec<FederationFrame> {
@@ -553,5 +678,177 @@ pub async fn spawn_federation_tasks(state: SharedState, pool: PeerPool) {
         tokio::spawn(async move {
             dial_and_maintain(addr, s, p).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::transport::federation_handler::FederationFrame;
+
+    #[tokio::test]
+    async fn peer_pool_new_is_empty() {
+        let pool = PeerPool::new();
+        assert_eq!(pool.len().await, 0);
+        assert!(pool.connected_peers().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_pool_insert_increments_len() {
+        let pool = PeerPool::new();
+        let (tx, _rx) = mpsc::unbounded_channel::<FederationFrame>();
+        pool.insert("1.2.3.4:80".to_string(), "server-A".to_string(), tx)
+            .await;
+        assert_eq!(pool.len().await, 1);
+        let peers = pool.connected_peers().await;
+        assert_eq!(peers, vec!["server-A".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn peer_pool_insert_multiple() {
+        let pool = PeerPool::new();
+        let (tx1, _rx1) = mpsc::unbounded_channel::<FederationFrame>();
+        let (tx2, _rx2) = mpsc::unbounded_channel::<FederationFrame>();
+        pool.insert("addr1".to_string(), "server-A".to_string(), tx1)
+            .await;
+        pool.insert("addr2".to_string(), "server-B".to_string(), tx2)
+            .await;
+        assert_eq!(pool.len().await, 2);
+        let mut peers = pool.connected_peers().await;
+        peers.sort();
+        assert_eq!(peers, vec!["server-A".to_string(), "server-B".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn peer_pool_remove_decrements_len() {
+        let pool = PeerPool::new();
+        let (tx, _rx) = mpsc::unbounded_channel::<FederationFrame>();
+        pool.insert("addr1".to_string(), "server-A".to_string(), tx)
+            .await;
+        assert_eq!(pool.len().await, 1);
+        pool.remove("addr1").await;
+        assert_eq!(pool.len().await, 0);
+        assert!(pool.connected_peers().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_pool_remove_nonexistent_from_empty_is_noop() {
+        let pool = PeerPool::new();
+        pool.remove("does-not-exist").await;
+        assert_eq!(pool.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn peer_pool_remove_nonexistent_from_populated_is_noop() {
+        let pool = PeerPool::new();
+        let (tx, _rx) = mpsc::unbounded_channel::<FederationFrame>();
+        pool.insert("addr1".to_string(), "server-A".to_string(), tx)
+            .await;
+        pool.remove("other-addr").await;
+        assert_eq!(pool.len().await, 1);
+        assert_eq!(pool.connected_peers().await, vec!["server-A".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn peer_pool_duplicate_addr_replaces_entry() {
+        let pool = PeerPool::new();
+        let (tx1, _rx1) = mpsc::unbounded_channel::<FederationFrame>();
+        pool.insert("addr1".to_string(), "server-A".to_string(), tx1)
+            .await;
+        let (tx2, _rx2) = mpsc::unbounded_channel::<FederationFrame>();
+        pool.insert("addr1".to_string(), "server-B".to_string(), tx2)
+            .await;
+        assert_eq!(pool.len().await, 1);
+        let peers = pool.connected_peers().await;
+        assert_eq!(peers, vec!["server-B".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn peer_pool_send_delivers_to_receiver() {
+        let pool = PeerPool::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<FederationFrame>();
+        pool.insert("addr1".to_string(), "server-A".to_string(), tx)
+            .await;
+        pool.send("addr1", &FederationFrame::Heartbeat).await;
+        let received = rx.recv().await;
+        assert!(matches!(received, Some(FederationFrame::Heartbeat)));
+    }
+
+    #[tokio::test]
+    async fn peer_pool_send_unknown_addr_is_noop() {
+        let pool = PeerPool::new();
+        pool.send("nope", &FederationFrame::Heartbeat).await;
+        assert_eq!(pool.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn peer_pool_broadcast_empty_is_noop() {
+        let pool = PeerPool::new();
+        pool.broadcast(&FederationFrame::Heartbeat).await;
+        assert_eq!(pool.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn peer_pool_broadcast_delivers_to_all_peers() {
+        let pool = PeerPool::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<FederationFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<FederationFrame>();
+        pool.insert("addr1".to_string(), "server-A".to_string(), tx1)
+            .await;
+        pool.insert("addr2".to_string(), "server-B".to_string(), tx2)
+            .await;
+        pool.broadcast(&FederationFrame::Heartbeat).await;
+        assert!(matches!(rx1.recv().await, Some(FederationFrame::Heartbeat)));
+        assert!(matches!(rx2.recv().await, Some(FederationFrame::Heartbeat)));
+    }
+
+    #[tokio::test]
+    async fn peer_pool_broadcast_skips_removed_peer() {
+        let pool = PeerPool::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<FederationFrame>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<FederationFrame>();
+        pool.insert("addr1".to_string(), "server-A".to_string(), tx1)
+            .await;
+        pool.insert("addr2".to_string(), "server-B".to_string(), tx2)
+            .await;
+        pool.remove("addr1").await;
+        pool.broadcast(&FederationFrame::Heartbeat).await;
+        assert!(matches!(rx2.recv().await, Some(FederationFrame::Heartbeat)));
+        assert!(rx1.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn peer_pool_clone_shares_state() {
+        let pool = PeerPool::new();
+        let cloned = pool.clone();
+        let (tx, _rx) = mpsc::unbounded_channel::<FederationFrame>();
+        cloned
+            .insert("addr1".to_string(), "server-A".to_string(), tx)
+            .await;
+        assert_eq!(pool.len().await, 1);
+        assert_eq!(pool.connected_peers().await, vec!["server-A".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn peer_pool_send_after_remove_drops_silently() {
+        let pool = PeerPool::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<FederationFrame>();
+        pool.insert("addr1".to_string(), "server-A".to_string(), tx)
+            .await;
+        pool.remove("addr1").await;
+        pool.send("addr1", &FederationFrame::Heartbeat).await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn peer_pool_connected_peers_reflects_live_state() {
+        let pool = PeerPool::new();
+        let (tx1, _rx1) = mpsc::unbounded_channel::<FederationFrame>();
+        let (tx2, _rx2) = mpsc::unbounded_channel::<FederationFrame>();
+        pool.insert("a1".to_string(), "s1".to_string(), tx1).await;
+        pool.insert("a2".to_string(), "s2".to_string(), tx2).await;
+        assert_eq!(pool.connected_peers().await.len(), 2);
+        pool.remove("a1").await;
+        assert_eq!(pool.connected_peers().await, vec!["s2".to_string()]);
     }
 }

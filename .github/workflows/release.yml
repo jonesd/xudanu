@@ -52,11 +52,15 @@ jobs:
           # Tag push → build everything; workflow_dispatch → filter by inputs
           if [ "${{ github.event_name }}" = "push" ]; then
             TAG="${{ github.ref_name }}"
+            # macos-13 (the only Intel macOS runner) has been queueing for
+            # 15+ hours on recent releases, wedging the whole run "in progress".
+            # Intel macOS builds stay available via workflow_dispatch. Re-add:
+            #   {"target":"x86_64-apple-darwin","os":"macos-13","artifact":"xudanu-'"$TAG"'-x86_64-macos.tar.gz","run_test":true},
+            # once runner availability recovers.
             MATRIX='[
               {"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest","artifact":"xudanu-'"$TAG"'-x86_64-linux-musl.tar.gz","run_test":true},
-              {"target":"x86_64-apple-darwin","os":"macos-13","artifact":"xudanu-'"$TAG"'-x86_64-macos.tar.gz","run_test":true},
               {"target":"aarch64-apple-darwin","os":"macos-latest","artifact":"xudanu-'"$TAG"'-aarch64-macos.tar.gz","run_test":true},
-              {"target":"aarch64-unknown-linux-musl","os":"ubuntu-latest","artifact":"xudanu-'"$TAG"'-aarch64-linux-musl.tar.gz","run_test":false,"continue_on_error":true},
+              {"target":"aarch64-unknown-linux-gnu","os":"ubuntu-latest","artifact":"xudanu-'"$TAG"'-aarch64-linux-gnu.tar.gz","run_test":false,"continue_on_error":true},
               {"target":"x86_64-pc-windows-msvc","os":"windows-latest","artifact":"xudanu-'"$TAG"'-x86_64-windows.zip","run_test":true}
             ]'
           else
@@ -76,7 +80,7 @@ jobs:
               SEP=","
             fi
             if [ "${{ inputs.linux_arm }}" = "true" ]; then
-              MATRIX+="${SEP}{\"target\":\"aarch64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"artifact\":\"xudanu-${TAG}-aarch64-linux-musl.tar.gz\",\"run_test\":false,\"continue_on_error\":true}"
+              MATRIX+="${SEP}{\"target\":\"aarch64-unknown-linux-gnu\",\"os\":\"ubuntu-latest\",\"artifact\":\"xudanu-${TAG}-aarch64-linux-gnu.tar.gz\",\"run_test\":false,\"continue_on_error\":true}"
               SEP=","
             fi
             if [ "${{ inputs.windows }}" = "true" ]; then
@@ -96,9 +100,26 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+  # ── Frontend unit tests (gate for all builds) ─────────────────────────────
+  frontend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Run frontend unit tests
+        run: |
+          cd web/app
+          npm ci
+          npm test
+
   # ── Build for each selected target ───────────────────────────────────────
   build:
-    needs: matrix-prep
+    needs: [matrix-prep, frontend-tests]
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.continue_on_error || false }}
@@ -108,10 +129,10 @@ jobs:
         include: ${{ fromJSON(needs.matrix-prep.outputs.matrix) }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
 
@@ -131,13 +152,16 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get install -y musl-tools
 
-      - name: Install aarch64 musl cross-compilation tools
-        if: matrix.target == 'aarch64-unknown-linux-musl'
+      - name: Install aarch64 cross-compilation tools
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
-          wget -q https://musl.cc/aarch64-linux-musl-cross.tgz
-          tar xzf aarch64-linux-musl-cross.tgz -C /tmp
-          mkdir -p original-code/xanadugold/src-rust/.cargo
-          printf '[target.aarch64-unknown-linux-musl]\nlinker = "/tmp/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc"\n' > original-code/xanadugold/src-rust/.cargo/config.toml
+          # musl.cc mirrors are flaky AND aws-lc-sys hard-requires a
+          # musl-named gcc for musl targets. glibc target instead:
+          # packaged GNU cross-toolchain, aws-lc happy, no downloads.
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=bfd" >> "$GITHUB_ENV"
 
       - name: Test
         if: matrix.run_test
@@ -152,7 +176,13 @@ jobs:
           mkdir -p dist
           cp target/${{ matrix.target }}/release/xudanu-server dist/
           cp target/${{ matrix.target }}/release/xudanu-cli dist/
+          cp target/${{ matrix.target }}/release/xudanu-mcp dist/ 2>/dev/null || true
+          cp target/${{ matrix.target }}/release/xudanu-verify dist/ 2>/dev/null || true
+          cp target/${{ matrix.target }}/release/migrate_manifest dist/ 2>/dev/null || true
+          cp target/${{ matrix.target }}/release/chunk_validator dist/ 2>/dev/null || true
           cp -r web/app/dist dist/
+          cp -r web/classic/dist dist/classic
+          cp QUICKSTART.md dist/
           [ -f LICENSE ] && cp LICENSE dist/ || true
           [ -f NOTICE ] && cp NOTICE dist/ || true
           tar -czf ${{ matrix.artifact }} -C dist .
@@ -164,18 +194,24 @@ jobs:
           mkdir dist
           cp target/${{ matrix.target }}/release/xudanu-server.exe dist/
           cp target/${{ matrix.target }}/release/xudanu-cli.exe dist/
+          if (Test-Path target/${{ matrix.target }}/release/xudanu-mcp.exe) { cp target/${{ matrix.target }}/release/xudanu-mcp.exe dist/ }
+          if (Test-Path target/${{ matrix.target }}/release/xudanu-verify.exe) { cp target/${{ matrix.target }}/release/xudanu-verify.exe dist/ }
+          cp target/${{ matrix.target }}/release/migrate_manifest.exe dist/
+          cp target/${{ matrix.target }}/release/chunk_validator.exe dist/
           cp -r web/app/dist dist/
+          cp -r web/classic/dist dist/classic
+          cp QUICKSTART.md dist/
           if (Test-Path LICENSE) { cp LICENSE dist/ }
           if (Test-Path NOTICE) { cp NOTICE dist/ }
           Compress-Archive -Path dist/* -DestinationPath ${{ matrix.artifact }}
 
       - name: Generate artifact attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: ${{ matrix.artifact }}
 
       - name: Upload to release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ needs.matrix-prep.outputs.tag }}
           files: ${{ matrix.artifact }}

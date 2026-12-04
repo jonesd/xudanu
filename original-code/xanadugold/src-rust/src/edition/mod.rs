@@ -5,18 +5,40 @@ pub mod bundle;
 pub mod bundle_stepper;
 pub mod canopy;
 #[cfg(feature = "serde")]
+#[cfg(feature = "serde")]
 pub mod compound;
+#[cfg(feature = "serde")]
+pub mod compound_arrangement;
+#[cfg(feature = "serde")]
+pub mod compound_segment;
 pub mod content_address;
+#[cfg(feature = "server")]
+pub mod content_index;
+#[cfg(feature = "serde")]
+pub mod derived;
+pub mod document_invariants;
 pub mod edition;
+#[cfg(feature = "server")]
+pub mod epoch;
+#[cfg(feature = "server")]
+pub mod eviction;
+pub use edition::SpanLicenseSummary;
 pub mod endorsement;
 pub mod fetext;
 pub mod grandmap;
 pub mod hoist;
 pub mod label;
+pub mod license_overlay;
+pub mod link_canopy;
 pub mod links;
 pub mod mapping;
+pub mod nfc;
+pub mod notarize;
 pub mod orgl;
 #[cfg(feature = "serde")]
+// Depends on crate::persist (server feature): edition snapshots are
+// serialized only by the server, never by the wasm/default builds.
+#[cfg(feature = "engine")]
 pub mod persistent;
 pub mod pool;
 pub mod props;
@@ -28,6 +50,7 @@ pub mod region_index;
 pub mod shared_mapping;
 pub mod snapshot;
 pub mod space_bridge;
+pub mod span_key;
 pub mod three_way;
 pub mod transclusion;
 pub mod tumbler;
@@ -52,7 +75,7 @@ pub use canopy::{BertCanopy, CanopyCrumData, CanopyCrumKind, SensorCanopy};
 #[cfg(feature = "serde")]
 pub use compound::{CompoundEdition, CompoundElement, CompoundSpan};
 pub use content_address::ContentAddressIndex;
-pub use edition::{jaccard_similarity, Edition};
+pub use edition::{jaccard_similarity, Edition, EntryIdentity};
 pub use endorsement::{
     endorsement_ids_to_grandmap, endorsements_from_ids, Endorseable, Endorsement,
     EndorsementFilter, EndorsementSet,
@@ -69,16 +92,14 @@ pub use links::{
     EditionResolver, FollowError, HashMapResolver, HyperLink, HyperRef, HyperRefKind, Path,
 };
 pub use mapping::Mapping;
-pub use orgl::{OrglRoot, SplayResult};
+pub use orgl::{Crum, OrglRoot, SplayResult};
 pub use pool::{ContentHash, ContentPool};
 pub use props::{
     init_endorsement_flags, BertProp, Prop, PropFinder, SensorProp, IS_NOT_PARTIALIZABLE_FLAG,
     IS_PARTIAL_FLAG, IS_SENSOR_WAITING_FLAG, OTHER_CLUBS_FLAG, OTHER_ENDORSEMENTS_FLAG,
     PUBLIC_CLUB_FLAG,
 };
-pub use provenance::{
-    sign_element, sign_span, verify_span_provenance, ElementProvenance, Provenance, SpanProvenance,
-};
+pub use provenance::{ElementProvenance, Provenance, SpanProvenance};
 pub use range_element::{Carrier, RangeElement};
 pub use range_transclusion::{
     collect_unique_elements, count_transclusion_depth, find_deeply_transcluded, range_transcluders,
@@ -104,6 +125,7 @@ pub use transclusion::{
     TrailBlazer, TransclusionIndex, TransclusionQuery, TransclusionResult, WorkQuery,
 };
 pub use work::License;
+pub use work::LicenseClass;
 pub use work::Work;
 pub use work::WorkKind;
 pub use wrapper::{
@@ -113,3 +135,6 @@ pub use wrapper::{
     TEXT_TOKEN, WRAPPER_CLUB_ID,
 };
 pub use xn_region::XnRegion;
+
+#[cfg(feature = "server")]
+pub use provenance::{sign_element, sign_span, verify_span_provenance};

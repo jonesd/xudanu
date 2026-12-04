@@ -11,25 +11,27 @@ pub struct ClubChunkRef {
     pub name: Option<String>,
     pub signature_club: Option<BeId>,
     pub work_root: WorkChunkRef,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub default_read_club: Option<BeId>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub default_edit_club: Option<BeId>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub is_personal: bool,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub display_name: Option<String>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub credential: Option<crate::server::club::Credential>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub encrypted_signing_key: Option<crate::crypto::club_keys::EncryptedSigningKey>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub email: Option<String>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub verified: bool,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub region_prefix: Option<Vec<u64>>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub members: Vec<BeId>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub sponsored_works: Vec<BeId>,
 }
 
@@ -39,17 +41,88 @@ pub struct StandaloneEditionChunkRef {
     pub edition_ref: EditionChunkRef,
 }
 
+/// FR-39 Story 1: a registered link type. Custom types carry the
+/// definition work's id as the type id; built-ins 1-5 alias their
+/// historical ids and gain definition works on fresh boots.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LinkTypeRegistryEntry {
+    pub type_id: u64,
+    pub name: String,
+    // NOTE: no skip_serializing_if — this struct is serialized inside
+    // the postcard root chunk (positional format); skipping a field
+    // misaligns the bytes that follow.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub definition_work: Option<BeId>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LinkEntry {
     pub link_id: BeId,
     pub origin: BeId,
-    pub destination: BeId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub destination: Option<BeId>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub origin_ref: Option<crate::server::transport::protocol::HyperRefPayload>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub destination_ref: Option<crate::server::transport::protocol::HyperRefPayload>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
     pub link_types: Vec<u64>,
+    /// Named ends beyond LeftEnd/RightEnd (FR-40 Story 1).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub named_ends: Vec<(String, crate::server::transport::protocol::HyperRefPayload)>,
+    /// Multi-attachment end-sets (FR-40 Story 6). Each entry
+    /// carries the COMPLETE attachment set for the named end and
+    /// replaces it on restore. Ends with exactly one attachment
+    /// keep the legacy shapes (origin_ref/destination_ref/
+    /// named_ends) so pre-S6 manifests and checkpoints are
+    /// byte-identical and restore unchanged.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub end_sets: Vec<(
+        String,
+        Vec<crate::server::transport::protocol::HyperRefPayload>,
+    )>,
+    /// Home document (FR-40 Story 3); None = server-global.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub home_document: Option<BeId>,
+    /// Who created this connection (the asserter's club); None =
+    /// legacy/replicated links created before authorship stamping.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub author_club: Option<BeId>,
+    /// Cross-server notify outcome, when one was attempted (FR-40
+    /// sender feedback).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub cross_server_notify: Option<crate::server::server::CrossServerNotifyOutcome>,
+    /// FR-85 Phase 3: the link this link responds to — exact
+    /// argument-chain semantics. None = not a response.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub responds_to: Option<BeId>,
 }
 
 /// On-disk representation of a work entry in the manifest.
@@ -71,74 +144,128 @@ pub struct LinkEntry {
 /// recomputed from the edition text on restore (see `restore_from_data_dir`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkEntry {
+    /// FR-52 A-1 P1: the work's fulltrace position (absent in
+    /// legacy manifests = synthesized on restore).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub trace_branch: Option<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub trace_position: Option<u32>,
     pub be_id: BeId,
     pub work_ref: WorkChunkRef,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub is_source: bool,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub source_author_id: Option<BeId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub source_edition_info: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub content_start_line: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub content_end_line: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub source_fingerprint: Option<Vec<u64>>,
     /// Soft-delete (archive) state — archived works are hidden from the default
     /// work list but never destroyed.
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub is_archived: bool,
     /// Append-only lifecycle history (archive/unarchive transitions).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
     pub lifecycle_history: Vec<crate::edition::work::WorkLifecycleEvent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub history_club: Option<BeId>,
     /// Work type (Document / Fragment / Person / Concept / Collection / Commentary).
     /// See docs/dev/FR-22-concepts-and-categorization.md. Defaults to Document
     /// for backward compatibility with pre-FR-22 manifests.
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub kind: crate::edition::WorkKind,
     /// License under which the work is published.
     /// See docs/dev/FR-24-transcopyright.md. Defaults to AllRightsReserved
     /// for backward compatibility with pre-FR-24 manifests.
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub license: crate::edition::License,
+    /// User-set title (overrides auto-extracted title from first line).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub custom_title: Option<String>,
+    /// FR-83: the effective (cached) title as of checkpoint — makes
+    /// the manifest self-sufficient for listings and lazy restore,
+    /// which never extract from the edition. Empty in legacy
+    /// manifests: fall back to custom_title / extraction.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "String::is_empty")
+    )]
+    pub title: String,
 }
 
 /// Metadata for a single revision of a work. Per FR-23.
 /// Stored in the manifest alongside the work's chunk references.
+///
+/// SERIALIZATION CONSTRAINT: this struct is embedded in
+/// WorkStateChunk, which is postcard-serialized (positional format).
+/// `skip_serializing_if` MUST NOT be used on its fields — skipping a
+/// field shifts every subsequent byte on write while deserialize
+/// still expects it, corrupting the chunk (the v1.5.0 migration hit
+/// this on WorkChunkRef.endorsements; RevisionMeta had the same bug —
+/// found by the root-chunk integration triage, Aug 2026).
+/// `#[serde(default)]` remains fine (deserialize-side tolerance).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RevisionMeta {
     /// Sequential revision number (0-based, matches edition_history key)
     pub revision_id: u64,
 
     /// Parent revision (None for the first revision)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub parent: Option<u64>,
 
     /// Unix timestamp (seconds) when this revision was created
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub created_at: u64,
 
     /// Identity (club ID) that created this revision
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub created_by: Option<BeId>,
 
     /// Author-supplied description ("Refined wording, added section on...")
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub description: Option<String>,
 
     /// Author-marked or auto-detected as notable (publishing event, major revision)
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub is_notable: bool,
 
     /// Character count of the edition (quick stat without loading full edition)
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub char_count: u64,
 
     /// Auto-detected change summary vs. parent ("+123 chars, 15% changed")
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub change_summary: String,
 }
 
@@ -147,17 +274,46 @@ pub struct AdminEntry {
     pub accepting_connections: bool,
     pub shutdown_requested: bool,
     pub grants: Vec<(BeId, i64, i64)>,
+    /// FR-42/45 network toggle: when false the server is single-player —
+    /// no outbound connections to other xudanu servers (federation dialer,
+    /// cross-server resolution, directory fetch). Default false.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub network_enabled: bool,
+    /// External-link policy: when false (default), the frontend renders
+    /// http(s) URLs in documents as plain text unless they point at this
+    /// server (those navigate in-app). Closes the external-navigation
+    /// escape hatch from document content; admin can enable.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub external_links_enabled: bool,
+    /// FR-45 P2: edit policy as persisted state ("owner-only" default,
+    /// "public-sandbox"). Previously CLI-set-at-boot only.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub edit_policy: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TrailStopManifestEntry {
     pub work_id: BeId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub char_start: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub char_end: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub note: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub server_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -165,15 +321,26 @@ pub struct TrailManifestEntry {
     pub trail_id: BeId,
     pub owner_club: BeId,
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub introduction: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
     pub categories: Vec<String>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub published: bool,
     pub stops: Vec<TrailStopManifestEntry>,
     pub created_at: u64,
     pub updated_at: u64,
+    /// FR-37 4c/4d: the derived work presenting this trail as an
+    /// addressable edition (serde-default: pre-4c manifests restore
+    /// as None -> lazy rebuild on first ensure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_work_id: Option<BeId>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -257,15 +424,37 @@ fn reconcile_store_is_empty(rs: &crate::server::federation::ReconcileStore) -> b
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Manifest {
+    /// FR-52 A-1 P1: the server fulltrace (None = legacy manifest;
+    /// restore rebuilds from per-work traces or synthesizes).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub fulltrace: Option<crate::ent::dagwood::SnapshotDagWood>,
     // ── Envelope (always present) ──
     pub format_version: u32,
     pub created_at: String,
     pub server_version: String,
     pub checksum: String,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub sequence: u64,
-    #[serde(default, skip_serializing_if = "is_null_char")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "is_null_char")
+    )]
     pub manifest_slot: char,
+
+    /// Writer fingerprint (git hash + profile + dirty flag) of the
+    /// binary that wrote this manifest. Restore refuses data stamped
+    /// by a different build unless XUDANU_ALLOW_FOREIGN_WRITER=1 —
+    /// the guard against WIP/main binary skew silently dropping
+    /// state at the next checkpoint. Absent on legacy manifests
+    /// (migration grace: warn and proceed).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub writer_tag: Option<String>,
 
     // ── v1 (baseline): core identity and content ──
     pub grand_map_id_counter: BeId,
@@ -282,64 +471,164 @@ pub struct Manifest {
     // Migrated to chunk storage. links_chunk_hash points to a chunk containing
     // the serialized Vec<LinkEntry>. The inline `links` field is kept for
     // backward compat reading of old manifests but is empty on new writes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub links_hash: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
     pub links: Vec<LinkEntry>,
     pub link_counter: BeId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub links_chunk_hash: Option<[u8; 32]>,
+
+    // ── link type registry (FR-39 Story 1) ──
+    // Registered link types with their definition works. Type ids for
+    // custom types are the definition work's id (the work IS the type);
+    // built-ins 1-5 alias their historical ids.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub link_type_registry: Vec<LinkTypeRegistryEntry>,
 
     // ── v3: federation ──
     // Migrated to chunk storage.
-    #[serde(default, skip_serializing_if = "reconcile_store_is_empty")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "reconcile_store_is_empty")
+    )]
     pub reconcile_store: crate::server::federation::ReconcileStore,
     pub reconcile_counter: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub federation: Option<crate::server::federation::FederationSnapshot>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub federation_chunk_hash: Option<[u8; 32]>,
 
     // ── v4: metadata chunk references ──
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub content_address_hash: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub content_address: Option<crate::edition::ContentAddressIndex>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub content_address_chunk_hash: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub blob_metas_hash: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
     pub blob_metas: Vec<BlobMetaEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub blob_metas_chunk_hash: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub historical_authors_hash: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub historical_authors: Option<crate::server::historical_author::HistoricalAuthorRegistry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub historical_authors_chunk_hash: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub annotations_hash: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub fossil_snapshots_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub backfollow_snapshot_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub recorder_journal_hash: Option<[u8; 32]>,
 
     // ── v4: social ──
     // Migrated to chunk storage.
-    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")
+    )]
     pub starred_works: std::collections::HashMap<BeId, std::collections::HashSet<BeId>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
     pub trails: Vec<TrailManifestEntry>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub trail_counter: BeId,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
     pub compound_editions: Vec<(BeId, crate::edition::compound::CompoundEdition)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// FR-55 T2: keyed compound segments (span-key source refs).
+    /// Legacy vec above remains the UI-facing form until T4.
+    #[serde(default)]
+    pub compound_segments: Vec<(BeId, Vec<crate::edition::compound_segment::CompoundSegment>)>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub social_chunk_hash: Option<[u8; 32]>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")
+    )]
+    pub ticket_nonces: std::collections::HashMap<String, u64>,
     // ── v5+ (future additions go here with version annotation) ──
 
+    // ── FR-51 cutover: the per-work lattice-primary switch set ──
+    // Shadows themselves are ephemeral (rebuilt from the enfilade at
+    // restore); only the promotion set persists.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub lattice_primary_works: Vec<BeId>,
+    #[serde(default)]
+    pub lattice_write_works: Vec<BeId>,
+
     // ── FR-23: revision metadata ──
-    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")
+    )]
     pub revisions: std::collections::HashMap<BeId, Vec<RevisionMeta>>,
 }
 
@@ -493,8 +782,23 @@ pub fn rotate_manifest_backups(path: &Path, keep: usize) {
 
     while backups.len() > keep {
         let (_, oldest) = backups.remove(0);
-        if let Err(e) = std::fs::remove_file(&oldest) {
-            tracing::warn!("Failed to remove old backup {}: {}", oldest.display(), e);
+        // Archive, never delete: rotated manifests are the recovery
+        // history for a bad checkpoint (state dropped between two
+        // good manifests). They live in archive/manifests/, outside
+        // the rotation window, walked by `xudanu-server recover`.
+        let archive_dir = data_dir.join("archive").join("manifests");
+        let archived = archive_dir.join(oldest.file_name().unwrap_or_default());
+        if std::fs::create_dir_all(&archive_dir).is_ok() {
+            match std::fs::rename(&oldest, &archived) {
+                Ok(()) => {}
+                Err(_) => {
+                    // Cross-device or locked: fall back to copy+remove
+                    // so rotation still progresses.
+                    if std::fs::copy(&oldest, &archived).is_ok() {
+                        let _ = std::fs::remove_file(&oldest);
+                    }
+                }
+            }
         }
     }
 }
@@ -745,7 +1049,7 @@ pub fn read_manifest(path: &Path) -> Result<Manifest, ManifestError> {
     read_manifest_from_str(&content)
 }
 
-fn read_manifest_from_str(content: &str) -> Result<Manifest, ManifestError> {
+pub fn read_manifest_from_str(content: &str) -> Result<Manifest, ManifestError> {
     let manifest: Manifest = serde_json::from_str(content)?;
 
     if manifest.format_version > CURRENT_MANIFEST_VERSION {
@@ -805,6 +1109,7 @@ pub struct PreflightReport {
     pub manifest_sequence: Option<u64>,
     pub checksum_ok: bool,
     pub checksum_schema_drift: bool,
+    pub root_chunk_version: Option<u32>,
     pub can_start: bool,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
@@ -819,11 +1124,15 @@ impl std::fmt::Display for PreflightReport {
         }
         writeln!(
             f,
-            "  manifest version: {}",
+            "  manifest version: {} (current: {})",
             self.manifest_version
                 .map(|v| v.to_string())
-                .unwrap_or_else(|| "?".to_string())
+                .unwrap_or_else(|| "?".to_string()),
+            CURRENT_MANIFEST_VERSION
         )?;
+        if let Some(rv) = self.root_chunk_version {
+            writeln!(f, "  root chunk version: {}", rv)?;
+        }
         writeln!(
             f,
             "  manifest sequence: {}",
@@ -863,6 +1172,7 @@ pub fn preflight_check(data_dir: &Path) -> PreflightReport {
         manifest_sequence: None,
         checksum_ok: false,
         checksum_schema_drift: false,
+        root_chunk_version: None,
         can_start: false,
         warnings: Vec::new(),
         errors: Vec::new(),
@@ -936,6 +1246,19 @@ pub fn preflight_check(data_dir: &Path) -> PreflightReport {
             .errors
             .push("Manifest has no format_version field. File may be corrupt.".to_string());
         return report;
+    }
+
+    // FR-44 S4: root chunk version when root_manifest.json exists
+    let root_manifest = data_dir.join("root_manifest.json");
+    if root_manifest.exists() {
+        if let Ok(rm) = std::fs::read_to_string(&root_manifest) {
+            if let Ok(rv) = serde_json::from_str::<serde_json::Value>(&rm) {
+                report.root_chunk_version = rv
+                    .get("format_version")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32);
+            }
+        }
     }
 
     if stored_checksum.is_empty() {
@@ -1038,12 +1361,23 @@ pub fn preflight_check(data_dir: &Path) -> PreflightReport {
     }
 
     if !found_valid_backup {
-        report.errors.push(format!(
-            "No valid backup found either. Options: \
-             (1) Run 'xudanu-server rebuild-manifest {}', or \
-             (2) Delete the data directory to start fresh (all data will be lost).",
-            data_dir.display()
-        ));
+        let root_manifest_path = data_dir.join("root_manifest.json");
+        if root_manifest_path.exists() {
+            report.errors.clear();
+            report.warnings.push(
+                "Primary manifest and all backups have checksum issues, \
+                 but root_manifest.json exists. Server will restore from root chunk tree."
+                    .to_string(),
+            );
+            report.can_start = true;
+        } else {
+            report.errors.push(format!(
+                "No valid backup found either. Options: \
+                 (1) Run 'xudanu-server rebuild-manifest {}', or \
+                 (2) Delete the data directory to start fresh (all data will be lost).",
+                data_dir.display()
+            ));
+        }
     }
 
     let _ = manifest;
@@ -1055,12 +1389,14 @@ pub fn create_empty_manifest(
     grand_map_id_counter: BeId,
 ) -> Manifest {
     Manifest {
+        fulltrace: None,
         format_version: CURRENT_MANIFEST_VERSION,
         created_at: iso_now(),
         server_version: server_version(),
         checksum: String::new(),
         sequence: 0,
         manifest_slot: 'a',
+        writer_tag: None,
         grand_map_id_counter,
         session_counter: 0,
         operation_counter: 0,
@@ -1072,10 +1408,17 @@ pub fn create_empty_manifest(
         links: Vec::new(),
         link_counter: 0,
         links_chunk_hash: None,
+        link_type_registry: vec![],
         admin: AdminEntry {
             accepting_connections: true,
             shutdown_requested: false,
             grants: Vec::new(),
+
+            network_enabled: false,
+
+            external_links_enabled: false,
+
+            edit_policy: String::new(),
         },
         reconcile_store: crate::server::federation::ReconcileStore::new(),
         reconcile_counter: 0,
@@ -1093,12 +1436,18 @@ pub fn create_empty_manifest(
         historical_authors_chunk_hash: None,
         annotations_hash: None,
         fossil_snapshots_hash: None,
+        backfollow_snapshot_hash: None,
+        recorder_journal_hash: None,
         starred_works: std::collections::HashMap::new(),
         trails: Vec::new(),
         trail_counter: 10_000,
         compound_editions: Vec::new(),
+        compound_segments: Vec::new(),
         social_chunk_hash: None,
+        ticket_nonces: std::collections::HashMap::new(),
         revisions: std::collections::HashMap::new(),
+        lattice_primary_works: Vec::new(),
+        lattice_write_works: Vec::new(),
     }
 }
 
@@ -1139,13 +1488,32 @@ pub fn read_section_chunk<T: serde::de::DeserializeOwned>(
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 pub struct SocialSection {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub format_version: u32,
     pub starred_works: std::collections::HashMap<BeId, std::collections::HashSet<BeId>>,
     pub user_pins: std::collections::HashMap<BeId, std::collections::HashSet<String>>,
     pub trails: Vec<TrailManifestEntry>,
     pub trail_counter: BeId,
     pub compound_editions: Vec<(BeId, crate::edition::compound::CompoundEdition)>,
+    /// FR-55 T2: keyed compound segments (span-key source refs).
+    /// Legacy vec above remains the UI-facing form until T4.
     #[serde(default)]
+    pub compound_segments: Vec<(BeId, Vec<crate::edition::compound_segment::CompoundSegment>)>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub cross_server_backlinks: Vec<CrossServerBacklinkEntry>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cross_server_links: Vec<CrossServerLinkEntry>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct CrossServerLinkEntry {
+    pub local_work_id: u64,
+    pub remote_tumbler: String,
+    pub remote_title: String,
+    pub remote_server_name: String,
+    pub remote_server_id: u64,
+    pub link_type: String,
+    pub created_at: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
@@ -1286,6 +1654,8 @@ mod tests {
 
         let mut manifest = create_empty_manifest(test_system_clubs(), 200);
         manifest.works.push(WorkEntry {
+            trace_branch: None,
+            trace_position: None,
             be_id: 10,
             work_ref: work_ref,
             is_source: false,
@@ -1299,14 +1669,22 @@ mod tests {
             history_club: None,
             kind: crate::edition::WorkKind::Document,
             license: crate::edition::License::AllRightsReserved,
+            custom_title: None,
+            title: String::new(),
         });
         manifest.links.push(LinkEntry {
             link_id: 50,
             origin: 10,
-            destination: 11,
+            destination: Some(11),
             origin_ref: None,
             destination_ref: None,
             link_types: vec![],
+            end_sets: Vec::new(),
+            named_ends: Vec::new(),
+            home_document: None,
+            cross_server_notify: None,
+            author_club: None,
+            responds_to: None,
         });
         manifest.link_counter = 51;
 
@@ -2118,5 +2496,112 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+impl Manifest {
+    /// Writer fingerprint gate: refuse data written by a different
+    /// build unless XUDANU_ALLOW_FOREIGN_WRITER=1. Legacy manifests
+    /// without a tag pass with a warning. Returns Err(message) when
+    /// the caller must refuse.
+    pub fn check_writer_gate(&self, current_tag: &str) -> Result<(), String> {
+        match &self.writer_tag {
+            Some(tag) if tag != current_tag => {
+                let forced = std::env::var("XUDANU_ALLOW_FOREIGN_WRITER").as_deref() == Ok("1");
+                if !forced {
+                    return Err(format!(
+                        "DATA WRITTEN BY ANOTHER BUILD: manifest says writer '{}', this \
+                         binary is '{}'. Restoring and checkpointing with a different build \
+                         can silently drop state it does not model. Re-open with the original \
+                         build, or set XUDANU_ALLOW_FOREIGN_WRITER=1 to proceed anyway (a \
+                         pre-restore backup of manifests and WAL is strongly advised).",
+                        tag, current_tag
+                    ));
+                }
+                tracing::warn!(
+                    "[restore] foreign writer '{}' forced open (XUDANU_ALLOW_FOREIGN_WRITER=1)",
+                    tag
+                );
+                Ok(())
+            }
+            Some(_) => Ok(()),
+            None => {
+                tracing::warn!(
+                    "[restore] legacy manifest without writer tag — proceeding; the next \
+                     checkpoint stamps this build's tag"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+#[doc(hidden)]
+impl Manifest {
+    /// Minimal all-empty manifest for tests and tooling.
+    pub fn empty_for_tests() -> Self {
+        Manifest {
+            fulltrace: None,
+            format_version: 0 as u32,
+            created_at: String::new(),
+            server_version: String::new(),
+            checksum: String::new(),
+            sequence: 0 as u64,
+            manifest_slot: 'a',
+            writer_tag: None,
+            grand_map_id_counter: 0 as BeId,
+            session_counter: 0 as u64,
+            operation_counter: 0 as u64,
+            system_clubs: crate::server::SystemClubs {
+                public_club: 1000,
+                admin_club: 1001,
+                access_club: 1002,
+                empty_club: 1003,
+            },
+            works: Vec::new(),
+            clubs: Vec::new(),
+            standalone_editions: Vec::new(),
+            admin: crate::persist::manifest::AdminEntry {
+                accepting_connections: true,
+                shutdown_requested: false,
+                grants: Vec::new(),
+                network_enabled: false,
+                external_links_enabled: false,
+                edit_policy: "owner-only".to_string(),
+            },
+            key_history: None,
+            links_hash: None,
+            links: Vec::new(),
+            link_counter: 0 as BeId,
+            links_chunk_hash: None,
+            link_type_registry: Vec::new(),
+            reconcile_store: Default::default(),
+            reconcile_counter: 0 as u64,
+            federation: None,
+            federation_chunk_hash: None,
+            content_address_hash: None,
+            content_address: None,
+            content_address_chunk_hash: None,
+            blob_metas_hash: None,
+            blob_metas: Vec::new(),
+            blob_metas_chunk_hash: None,
+            historical_authors_hash: None,
+            historical_authors: None,
+            historical_authors_chunk_hash: None,
+            annotations_hash: None,
+            fossil_snapshots_hash: None,
+            backfollow_snapshot_hash: None,
+            recorder_journal_hash: None,
+            starred_works: Default::default(),
+            trails: Vec::new(),
+            trail_counter: 0 as BeId,
+            compound_editions: Vec::new(),
+            compound_segments: Vec::new(),
+            social_chunk_hash: None,
+            ticket_nonces: Default::default(),
+            lattice_primary_works: Vec::new(),
+            lattice_write_works: Vec::new(),
+            revisions: Default::default(),
+        }
     }
 }

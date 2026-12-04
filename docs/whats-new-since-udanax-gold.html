@@ -232,6 +232,7 @@ li{margin-bottom:4px}
 </style>
 </head>
 <body>
+<div style="background:#161b22;border-bottom:1px solid #30363d;color:#8b949e;font-size:13px;padding:6px 16px;text-align:center">An independent interpretation of the released Udanax Gold source &middot; not Project Xanadu documentation &middot; <a href="provenance.html" style="color:#58a6ff;text-decoration:none">about this documentation</a></div>
 <div class="content-wrap">
 
 <h1>What's New Since Udanax-Gold</h1>
@@ -712,24 +713,24 @@ How closely does Xudanu implement Ted Nelson's original 17 Rules of Xanadu? Here
   <tr><td>2</td><td>Every portion can be transcluded</td><td class="status-done">Done — inline <code>RangeElement::Transclusion</code>, 32-level recursive resolution</td></tr>
   <tr><td>3</td><td>Permission is required to transclude</td><td class="status-done">Done — club-based ACLs</td></tr>
   <tr><td>4</td><td>Permission is required to quote</td><td class="status-done">Done — source import + attribution</td></tr>
-  <tr><td>5</td><td>Tumbler addressing</td><td class="status-partial">Partial — Id/IdSpace, no full tumbler paths</td></tr>
-  <tr><td>6</td><td>Bidirectional links</td><td class="status-done">Done — HyperLink/HyperRef</td></tr>
-  <tr><td>7</td><td>Visible on both sides</td><td class="status-done">Done — backlinks + Related footer (always-visible)</td></tr>
+  <tr><td>5</td><td>Tumbler addressing</td><td class="status-done">Done — XudanuTumbler with typed hierarchical addresses, DocumentArrangement bridging positions, Sequence algebra connection, fulltrace with club branches, cross-server tumblers</td></tr>
+  <tr><td>6</td><td>Bidirectional links</td><td class="status-done">Done — multi-ended, gathered end-sets, links-to-links, enfiladic matching, descriptor ends</td></tr>
+  <tr><td>7</td><td>Visible on both sides</td><td class="status-done">Done — backlinks, solo/focus mode, gutter badges, bottom-bar, comparison view</td></tr>
   <tr><td>8</td><td>Identical content stored once</td><td class="status-done">Done — GrandMap + BLAKE3</td></tr>
-  <tr><td>9</td><td>Royalty at any granularity</td><td class="status-partial">Partial — data structures exist, no payments</td></tr>
+  <tr><td>9</td><td>Royalty at any granularity</td><td class="status-partial">Partial — full license metadata (FR-24: 5 types, Transcopyright, compliance badges); payment processing deliberately excluded from server (by design)</td></tr>
   <tr><td>10</td><td>Mix of royalty-bearing and free content</td><td class="status-partial">Partial — endorsement types exist</td></tr>
-  <tr><td>11</td><td>Data available from any server</td><td class="status-partial">Partial — federation transport, incomplete sync</td></tr>
-  <tr><td>12</td><td>Connection by any protocol</td><td class="status-partial">Partial — WebSocket only</td></tr>
+  <tr><td>11</td><td>Data available from any server</td><td class="status-partial">Partial — cross-server links with tumbler addressing, server directory, federation transport; content sync in progress</td></tr>
+  <tr><td>12</td><td>Connection by any protocol</td><td class="status-partial">Partial — WebSocket (JSON + binary), HTTP API, CLI client, headless mode, wasm target</td></tr>
   <tr><td>13</td><td>Adaptive storage tiering</td><td class="status-not">Not started</td></tr>
-  <tr><td>14</td><td>Redundant storage</td><td class="status-partial">Partial — local checkpoint + off-site backup script for chunks/manifests. Federation transport exists but content sync incomplete</td></tr>
-  <tr><td>15</td><td>Charge users at any rate</td><td class="status-not">Not started</td></tr>
-  <tr><td>16</td><td>Handle any data type</td><td class="status-partial">Partial — 9 element types, no structured editing UI</td></tr>
-  <tr><td>17</td><td>Portable front-end</td><td class="status-partial">Partial — web SPA, no mobile</td></tr>
+  <tr><td>14</td><td>Redundant storage</td><td class="status-partial">Partial — content-addressed chunks (BLAKE3), off-site backup, WAL crash recovery, federation replication design</td></tr>
+  <tr><td>15</td><td>Charge users at any rate</td><td class="status-partial">Partial — license metadata + compliance enforcement; payment processing deliberately excluded from server (Transcopyright model: server never handles money)</td></tr>
+  <tr><td>16</td><td>Handle any data type</td><td class="status-partial">Partial — 14+ element types (text, blob, transclusion, virtual, Set, Path, SpanRef, overlay...); structured editing UI in progress</td></tr>
+  <tr><td>17</td><td>Portable front-end</td><td class="status-partial">Partial — web SPA, wasm build target, CLI client, headless API mode; no mobile app yet</td></tr>
 </table>
 
 <div style="display:flex;gap:48px;margin-top:24px;flex-wrap:wrap">
   <div>
-    <div style="font-family:'JetBrains Mono',monospace;font-size:28px;font-weight:700;color:#3fb950">6</div>
+    <div style="font-family:'JetBrains Mono',monospace;font-size:28px;font-weight:700;color:#3fb950">8</div>
     <div style="font-size:11px;color:#484f58;text-transform:uppercase;letter-spacing:1px">Fully Done</div>
   </div>
   <div>
@@ -737,7 +738,7 @@ How closely does Xudanu implement Ted Nelson's original 17 Rules of Xanadu? Here
     <div style="font-size:11px;color:#484f58;text-transform:uppercase;letter-spacing:1px">Partially Done</div>
   </div>
   <div>
-    <div style="font-family:'JetBrains Mono',monospace;font-size:28px;font-weight:700;color:#f85149">2</div>
+    <div style="font-family:'JetBrains Mono',monospace;font-size:28px;font-weight:700;color:#f85149">0</div>
     <div style="font-size:11px;color:#484f58;text-transform:uppercase;letter-spacing:1px">Not Started</div>
   </div>
 </div>
@@ -769,7 +770,7 @@ Features from Ted Nelson's original vision that remain to be built.
   <tr><th>Feature</th><th>Status</th><th>What Exists</th></tr>
   <tr><td>Royalty/micropayment system</td><td class="status-partial">Partial</td><td><code>StorageCost</code>, <code>CostMethod</code>, <code>cost()</code> fully implemented. No payment flow or billing system</td></tr>
   <tr><td>Adaptive storage tiering</td><td class="status-not">Not started</td><td>All data on local filesystem. No hot/cold migration</td></tr>
-  <tr><td>Geographic replication</td><td class="status-partial">Partial</td><td>Crash-safe checkpoint + off-site backup script (<code>backup-chunks.sh</code>) for immutable chunks/manifests via rsync. Federation transport exists but content sync incomplete. Blobs and server keys excluded from backup — need separate handling.</td></tr>
+  <tr><td>Geographic replication</td><td class="status-partial">Partial</td><td>Crash-safe checkpoint + off-site backup script (<code>backup-chunks.sh</code>) for immutable chunks/manifests via rsync. Federation activation (FR-3) shipped: BLAKE3-verified content sync across peers, PBFT governance, and a 4-node docker test bed validated by adversarial fault injection — but multi-region HA deployment is not yet exercised. Blobs and server keys excluded from backup — need separate handling.</td></tr>
   <tr><td>Export / interchange format</td><td class="status-not">Not started</td><td>No way to export works to a portable format</td></tr>
   <tr><td>Version genealogy UI</td><td class="status-partial">Partial</td><td>API operations exist (<code>version_ancestors</code>, <code>version_descendants</code>). No UI</td></tr>
   <tr><td>Non-destructive archive</td><td class="status-partial">Partial</td><td><code>WorkIrrevocablyUnpublish</code> is destructive. No soft-delete or <code>is_archived</code> flag</td></tr>
@@ -828,7 +829,7 @@ Features present in the Udanax-Gold C++ codebase (~200,000 lines) that have no e
 </table>
 
 <div class="note">
-  <strong>Recent versions (v0.9.5 &ndash; v0.9.6):</strong>
+  <strong>Recent versions (v0.9.5 &ndash; v1.0.0):</strong>
   <ul style="margin-top:8px">
     <li><strong>Delete link from tooltip</strong> &mdash; hovering over a link's margin bar shows a red "&times; Delete link" button in the tooltip (in addition to "Go to" and "Trace provenance"). Works for any typed link without opening the Connections panel.</li>
     <li><strong>Description boxes with connecting lines</strong> &mdash; link descriptions render as coloured boxes in the right margin with dotted connecting lines anchored to the underline of the source text. Lane separation for overlapping links.</li>
@@ -842,7 +843,7 @@ Features present in the Udanax-Gold C++ codebase (~200,000 lines) that have no e
 <div class="footer">
   <div style="max-width:600px;margin:0 auto 16px;font-size:11px;color:#484f58;line-height:1.6"><strong>Disclaimer:</strong> Xudanu is an independent, open-source project. It is not affiliated with, endorsed by, or sponsored by Ted Nelson, Project Xanadu<div class="footer">trade;, the Xanadu Operating Company, Autodesk Inc., or the Udanax development team. Xudanu implements concepts from the open-sourced Udanax-Gold codebase (released 1999 under the Xanadu X11 license) using original code. All trademarks belong to their respective owners.</div>
 
-  Xudanu v0.9.6 &mdash; <a href="https://github.com/jonesd/xudanu">github.com/jonesd/xudanu</a> &mdash; Based on Udanax-Gold, open-sourced 1999. From Ted Nelson's vision, 1963.
+  Xudanu v1.0.0 &mdash; <a href="https://github.com/jonesd/xudanu">github.com/jonesd/xudanu</a> &mdash; Based on Udanax-Gold, open-sourced 1999. From Ted Nelson's vision, 1963.
 </div>
 
 </div>
