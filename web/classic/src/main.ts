@@ -1363,13 +1363,19 @@ async function ensureWorks(force = false): Promise<void> {
   }
 }
 
-/** Open a work beside the current reading — fills the first ghost
- *  column (B, then C) before falling back to replacing A. This is
- *  the "growing the row" gesture: a new page joins the parallel
- *  layout rather than blowing it away. */
+/** Open a work from a reader gesture — a docuverse click, a search
+ *  result, a work link in the text. The work joins the FOCUSED
+ *  column's stack: newest on top, existing works pushed down (cap
+ *  STACK_CAP). A work already in the stack re-activates — moves to
+ *  the top — and the gesture says so; silent, it reads as a dead
+ *  click (the column count never moves). While a connection is held
+ *  at its origin stage, the click handlers route the work to
+ *  chooseFarWork instead — the far end of the link, not an open. */
 async function openBeside(workId: number): Promise<void> {
   if (mode !== "panes") {
+    const wasOpen = stackAt("a").find((w) => w.workId === workId);
     await openWork(workId, "A");
+    if (wasOpen) setStatus(`${wasOpen.title} — already open`);
     return;
   }
   // The reading stream: search results stack in the focused column,
@@ -1379,12 +1385,16 @@ async function openBeside(workId: number): Promise<void> {
     await openWork(workId, "A");
     return;
   }
+  const wasOpen = stackAt(target).find((w) => w.workId === workId);
   const p = await fetchPane(client!, workId);
   pushHist(workId, target);
   appendToStack(target, p);
   render();
   peekStack(target);
   deckFocus(target);
+  // render() rebuilds the status line empty — any message must land
+  // after it. A re-activation changed nothing the eye can see.
+  if (wasOpen) setStatus(`${wasOpen.title} — already open in this column`);
 }
 
 function renderLibraryPanel(): void {
@@ -1394,7 +1404,12 @@ function renderLibraryPanel(): void {
     el.innerHTML = "";
     return;
   }
-  el.innerHTML = `<h3>docuverse</h3>` +
+  // A held connection re-purposes every work click: the docuverse
+  // click becomes the far end, not an open. The status line says so,
+  // but a quiet grey line at the top of the screen is easy to miss —
+  // the panel the reader is about to click carries the sign itself.
+  const held = draft !== null && draft.stage === "origin";
+  el.innerHTML = `<h3>${held ? `docuverse — click a work to choose the far end` : `docuverse`}</h3>` +
     worksList
       .map((w) => `<a href="#" data-work="${parseInt(w.work_id, 16)}">${esc(w.title || `work ${w.work_id}`)}</a>`)
       .join("");
