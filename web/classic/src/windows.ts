@@ -1,4 +1,4 @@
-import { ClassicClient, linkTypeFace, linkTypeName, type LinkEntryClassic } from "./client";
+import { ClassicClient, linkTypeFace, linkTypeName, type LinkEntryClassic, type LinkRef } from "./client";
 import { workIdChip } from "./identity";
 
 function esc(s: string): string {
@@ -24,15 +24,20 @@ interface WinData {
 
 interface SatWin {
   key: string;
-  link: LinkEntryClassic;
-  fromKey: string;
+  workId: number;
+  /** Every open connection aimed at this work, each remembering the
+   *  window it was opened from (the beam's source). One window per
+   *  WORK on the whole stage — a quarrel of four separate
+   *  connections aimed at one document opens that document once,
+   *  carrying all four of its disputed passages, and a work already
+   *  open never opens again, whatever path reached it. */
+  conns: { link: LinkEntryClassic; fromKey: string }[];
   data: WinData;
   x: number;
   y: number;
   w: number;
   h: number;
   z: number;
-  side: "out" | "in";
   pinned?: boolean;
 }
 
@@ -126,8 +131,11 @@ export class WindowsView {
     this.sats = [];
     await this.warmTypeNames(this.center.links);
     const outbound = this.center.links.filter((l) => l.origin === workId);
+    // Auto-unfold the first connections — one window per far work, so
+    // a quarrel of four connections aimed at one document opens it
+    // once, carrying all four disputed passages.
     const picks = outbound.slice(0, AUTO_UNFOLD);
-    for (const l of picks) await this.addSat("center", l, "out", false);
+    for (const l of picks) await this.addSat("center", l, false);
     this.build();
   }
 
@@ -157,19 +165,44 @@ export class WindowsView {
     return link.origin;
   }
 
-  private async addSat(fromKey: string, link: LinkEntryClassic, side: "out" | "in", rebuild = true): Promise<void> {
+  /** The far end's passage for a link, seen from one side of it. */
+  private farRefOf(link: LinkEntryClassic, fromWorkId: number): LinkRef | null {
+    if (link.origin === fromWorkId) return link.destination_ref ?? null;
+    return link.origin_ref ?? null;
+  }
+
+  /** Open the far work of a connection as a satellite window — or,
+   *  when that work is already open anywhere on the stage, join the
+   *  connection to its existing window. One window per work: several
+   *  connections aimed at one document must not read as several
+   *  copies of that document, whatever path reached it. */
+  private async addSat(fromKey: string, link: LinkEntryClassic, rebuild = true): Promise<void> {
     const src = fromKey === "center" ? this.center : this.sats.find((s) => s.key === fromKey)?.data;
     if (!src) return;
     const far = this.farEndOf(link, src.workId);
-    if (far === null) return;
+    if (far === null || far === this.center?.workId) return; // the center is already on stage
+    const existing = this.sats.find((s) => s.workId === far);
+    if (existing) {
+      if (!existing.conns.some((c) => c.link.link_id === link.link_id)) {
+        existing.conns.push({ link, fromKey });
+        if (rebuild) this.build();
+      }
+      return;
+    }
     const data = await this.fetch(far);
-    this.layoutSat({ key: `L${link.link_id}`, link, fromKey, data, x: 0, y: 0, w: SAT_W, h: SAT_H, z: ++this.zTop, side });
-    if (rebuild) this.build();
-  }
-
-  private layoutSat(s: SatWin): void {
-    this.sats.push(s);
+    this.sats.push({
+      key: `W${far}`,
+      workId: far,
+      conns: [{ link, fromKey }],
+      data,
+      x: 0,
+      y: 0,
+      w: SAT_W,
+      h: SAT_H,
+      z: ++this.zTop,
+    });
     this.reflow();
+    if (rebuild) this.build();
   }
 
   /** Grid the satellites into the zone right of center; choose the
@@ -273,7 +306,7 @@ export class WindowsView {
 
   private build(): void {
     if (!this.center) return;
-    const activeIds = new Set(this.sats.map((s) => s.link.link_id));
+    const activeIds = new Set(this.sats.flatMap((s) => s.conns.map((c) => c.link.link_id)));
     const stage = this.root.getBoundingClientRect();
     const centerW = Math.min(Math.max(stage.width * 0.44, 340), 640);
 
@@ -287,8 +320,15 @@ export class WindowsView {
         return `<button class="chip${open ? " open" : ""}" data-chip-link="${l.link_id}" data-chip-side="${side}" style="border-color:${c}${open ? ";color:" + c : ""}">${side === "in" ? "← " : ""}${esc(String(this.typeNameSync(l)))} · ${esc(farTitle.slice(0, 40))}</button>`;
       })
       .join("");
-    const hidden = Math.max(0, this.center.links.length - this.sats.filter((s) => s.fromKey === "center").length);
-    const unfoldAll = hidden > 0 ? `<button class="chip more" id="unfold-all">unfold all (${this.center.links.length})</button>` : "";
+    // "Unfold all" opens one window per not-yet-open far WORK — the
+    // count the reader cares about is windows, not connections.
+    const openWorks = new Set(this.sats.map((s) => s.workId));
+    const unopenedWorks = new Set(
+      this.center.links
+        .map((l) => this.farEndOf(l, this.center!.workId))
+        .filter((far) => far !== null && far !== this.center!.workId && !openWorks.has(far)),
+    );
+    const unfoldAll = unopenedWorks.size > 0 ? `<button class="chip more" id="unfold-all">unfold all (${unopenedWorks.size})</button>` : "";
 
     this.root.innerHTML = `
       <svg class="beamfield" id="beamfield"></svg>
@@ -302,9 +342,9 @@ export class WindowsView {
       </section>
       ${this.sats
         .map((s) => {
-          const c = typeColor((s.link.link_types ?? [0])[0]);
-          const farTitle = s.side === "out" ? s.link.destination_title ?? s.data.title : s.link.origin_title ?? s.data.title;
-          return `<section class="win sat" id="win-${s.key}" style="left:${s.x}px;top:${s.y}px;width:${s.w}px;height:${s.h}px;z-index:${s.z}${this.paper() ? `;transform:rotate(${(((s.link.link_id * 7) % 5) - 2) * 0.7}deg)` : ""}">
+          const c = typeColor((s.conns[0].link.link_types ?? [0])[0]);
+          const farTitle = s.data.title;
+          return `<section class="win sat" id="win-${s.key}" style="left:${s.x}px;top:${s.y}px;width:${s.w}px;height:${s.h}px;z-index:${s.z}${this.paper() ? `;transform:rotate(${(((s.workId * 7) % 5) - 2) * 0.7}deg)` : ""}">
           <div class="win-head" data-drag="${s.key}" style="border-bottom:2px solid ${c}">
             <h3 title="${esc(farTitle)}">${esc(farTitle.slice(0, 44))}${workIdChip(s.data.workId)}</h3>
             <span class="win-tools">
@@ -353,12 +393,12 @@ export class WindowsView {
     stage.querySelectorAll<HTMLElement>("mark[data-link]").forEach((m) => {
       m.onclick = () => {
         const fromKey = m.dataset.win ?? "center";
-        void this.toggleSat(Number((m.dataset.link ?? "").split(" ")[0]), fromKey, fromKey === "center" ? "out" : "out");
+        void this.toggleSat(Number((m.dataset.link ?? "").split(" ")[0]), fromKey);
       };
     });
 
     stage.querySelectorAll<HTMLButtonElement>("button[data-chip-link]").forEach((b) => {
-      b.onclick = () => void this.toggleSat(Number(b.dataset.chipLink), "center", b.dataset.chipSide === "in" ? "in" : "out");
+      b.onclick = () => void this.toggleSat(Number(b.dataset.chipLink), "center");
     });
 
     const all = document.getElementById("unfold-all");
@@ -400,36 +440,68 @@ export class WindowsView {
     this.cleanupFns.push(() => window.removeEventListener("resize", onResize));
   }
 
-  private async toggleSat(linkId: number, fromKey: string, side: "out" | "in"): Promise<void> {
-    const existing = this.sats.find((s) => s.key === `L${linkId}`);
-    if (existing) {
-      this.flash(existing);
-      return;
-    }
+  /** A connection's far document opens as a window — once. If that
+   *  document is already open, the connection joins its window: the
+   *  beam and chip state light up, and the window scrolls to the
+   *  passage this connection disputes. And when the far end is the
+   *  CENTER work itself, the center flashes — never a second copy of
+   *  the document the reader is already reading. */
+  private async toggleSat(linkId: number, fromKey: string): Promise<void> {
     const src = fromKey === "center" ? this.center : this.sats.find((s) => s.key === fromKey)?.data;
     if (!src) return;
     const l = src.links.find((x) => x.link_id === linkId);
     if (!l) return;
-    await this.addSat(fromKey, l, side);
+    const far = this.farEndOf(l, src.workId);
+    if (far === null) return;
+    if (far === this.center?.workId) {
+      this.flashCenter(l);
+      return;
+    }
+    const existing = this.sats.find((s) => s.workId === far);
+    if (existing) {
+      if (!existing.conns.some((c) => c.link.link_id === linkId)) {
+        existing.conns.push({ link: l, fromKey });
+        this.build();
+      }
+      this.flash(existing, l);
+      return;
+    }
+    await this.addSat(fromKey, l);
+  }
+
+  /** The center is always on stage — a connection leading back to it
+   *  draws attention to the passage in the center window rather than
+   *  opening a satellite copy. */
+  private flashCenter(link: LinkEntryClassic): void {
+    const el = this.root.querySelector("#win-center");
+    if (!el) return;
+    el.classList.add("flash");
+    setTimeout(() => el.classList.remove("flash"), 900);
+    const body = this.root.querySelector("#body-center");
+    const mark = body?.querySelector(`mark[data-link~="${link.link_id}"]`);
+    if (body && mark) {
+      const mb = (mark as HTMLElement).getBoundingClientRect();
+      const bb = (body as HTMLElement).getBoundingClientRect();
+      body.scrollTop += mb.top - bb.top - bb.height / 2 + mb.height / 2;
+    }
   }
 
   private async unfoldAll(): Promise<void> {
     if (!this.center) return;
     await this.warmTypeNames(this.center.links);
-    const outbound = this.center.links.filter((l) => l.origin === this.center!.workId && !this.sats.some((s) => s.link.link_id === l.link_id));
-    const inbound = this.center.links.filter((l) => l.origin !== this.center!.workId && !this.sats.some((s) => s.link.link_id === l.link_id));
-    for (const l of outbound) await this.addSat("center", l, "out", false);
-    for (const l of inbound) await this.addSat("center", l, "in", false);
+    for (const l of this.center.links) await this.addSat("center", l, false);
     this.build();
   }
 
-  private flash(s: SatWin): void {
+  private flash(s: SatWin, link?: LinkEntryClassic): void {
     s.z = ++this.zTop;
     const el = this.root.querySelector(`#win-${s.key}`);
     if (!el) return;
     (el as HTMLElement).style.zIndex = String(s.z);
     el.classList.add("flash");
     setTimeout(() => el.classList.remove("flash"), 900);
+    const conn = link ? s.conns.find((c) => c.link.link_id === link.link_id) : undefined;
+    if (conn) this.scrollSatToMark(s, conn);
   }
 
   private wireDrag(handle: HTMLElement, key: string): void {
@@ -475,15 +547,23 @@ export class WindowsView {
 
   private scrollSatsToSpans(): void {
     for (const s of this.sats) {
-      const body = this.root.querySelector(`#body-${s.key}`);
-      if (!body) continue;
-      const ref = s.side === "out" ? s.link.destination_ref : s.link.origin_ref;
-      const mark = ref ? body.querySelector(`mark[data-link~="${s.link.link_id}"]`) : null;
-      if (mark) {
-        const mb = (mark as HTMLElement).getBoundingClientRect();
-        const bb = body.getBoundingClientRect();
-        body.scrollTop += mb.top - bb.top - bb.height / 2 + mb.height / 2;
-      }
+      if (s.conns.length > 0) this.scrollSatToMark(s, s.conns[0]);
+    }
+  }
+
+  /** Bring one connection's far-end passage into view inside its
+   *  window — the reader clicked a specific dispute, and the window
+   *  carrying all of them should land on that one. */
+  private scrollSatToMark(s: SatWin, conn: { link: LinkEntryClassic; fromKey: string }): void {
+    const body = this.root.querySelector(`#body-${s.key}`);
+    if (!body) return;
+    const src = conn.fromKey === "center" ? this.center : this.sats.find((x) => x.key === conn.fromKey)?.data;
+    const ref = src ? this.farRefOf(conn.link, src.workId) : null;
+    const mark = ref ? body.querySelector(`mark[data-link~="${conn.link.link_id}"]`) : null;
+    if (mark) {
+      const mb = (mark as HTMLElement).getBoundingClientRect();
+      const bb = body.getBoundingClientRect();
+      body.scrollTop += mb.top - bb.top - bb.height / 2 + mb.height / 2;
     }
   }
 
@@ -516,46 +596,52 @@ export class WindowsView {
     svg.setAttribute("height", String(stageR.height));
     let paths = "";
     for (const s of this.sats) {
-      const srcKey = s.fromKey;
-      const srcEl = this.root.querySelector(`#win-${srcKey === "center" ? "center" : srcKey}`);
       const dstEl = this.root.querySelector(`#win-${s.key}`);
-      if (!srcEl || !dstEl) continue;
-      const mark = srcEl.querySelector(`mark[data-link~="${s.link.link_id}"]`) as HTMLElement | null;
-      const sr = srcEl.getBoundingClientRect();
+      if (!dstEl) continue;
       const dr = dstEl.getBoundingClientRect();
-      let x1: number;
-      let y1: number;
-      if (mark) {
-        const lines = mark.getClientRects();
-        const mr = lines.length > 0 ? lines[lines.length - 1] : mark.getBoundingClientRect();
-        x1 = mr.left + mr.width / 2 - stageR.left;
-        y1 = mr.bottom - 1 - stageR.top;
-      } else {
-        x1 = sr.right - stageR.left;
-        y1 = sr.top + 30 - stageR.top;
-      }
-      let x2: number;
-      let y2: number;
-      const dstMark = dstEl.querySelector<HTMLElement>(`mark[data-link~="${s.link.link_id}"]`);
-      if (dstMark) {
-        const lines = dstMark.getClientRects();
-        const dmr = lines.length > 0 ? lines[0] : dstMark.getBoundingClientRect();
-        x2 = dmr.left - 2 - stageR.left;
-        const raw = dmr.bottom - 1 - stageR.top;
-        y2 = Math.min(Math.max(raw, dr.top + 28 - stageR.top), dr.bottom - 8 - stageR.top);
-      } else {
-        x2 = dr.left - stageR.left;
-        y2 = dr.top + 24 - stageR.top;
-      }
-      if (this.paper()) {
-        const ink = "#1d1a15";
-        paths += `<path d="M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${ink}" stroke-width="1"/>`;
-        paths += `<path d="${this.crinkle(x1, y1, x2 - x1, y2 - y1)}" fill="none" stroke="${ink}" stroke-width="1"/>`;
-        paths += `<path d="${this.crinkle(x2, y2, x1 - x2, y1 - y2)}" fill="none" stroke="${ink}" stroke-width="1"/>`;
-      } else {
-        const mid = (x1 + x2) / 2;
-        const c = typeColor((s.link.link_types ?? [0])[0]);
-        paths += `<path d="M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}" fill="none" stroke="${c}" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.85"><animate attributeName="stroke-dashoffset" from="18" to="0" dur="1.2s" repeatCount="indefinite"/></path>`;
+      // One beam per open connection — several connections to the
+      // same far work all draw, into that one work's window, each
+      // from the window it was opened from.
+      for (const conn of s.conns) {
+        const l = conn.link;
+        const srcEl = this.root.querySelector(`#win-${conn.fromKey === "center" ? "center" : conn.fromKey}`);
+        if (!srcEl) continue;
+        const sr = srcEl.getBoundingClientRect();
+        const mark = srcEl.querySelector(`mark[data-link~="${l.link_id}"]`) as HTMLElement | null;
+        let x1: number;
+        let y1: number;
+        if (mark) {
+          const lines = mark.getClientRects();
+          const mr = lines.length > 0 ? lines[lines.length - 1] : mark.getBoundingClientRect();
+          x1 = mr.left + mr.width / 2 - stageR.left;
+          y1 = mr.bottom - 1 - stageR.top;
+        } else {
+          x1 = sr.right - stageR.left;
+          y1 = sr.top + 30 - stageR.top;
+        }
+        let x2: number;
+        let y2: number;
+        const dstMark = dstEl.querySelector<HTMLElement>(`mark[data-link~="${l.link_id}"]`);
+        if (dstMark) {
+          const lines = dstMark.getClientRects();
+          const dmr = lines.length > 0 ? lines[0] : dstMark.getBoundingClientRect();
+          x2 = dmr.left - 2 - stageR.left;
+          const raw = dmr.bottom - 1 - stageR.top;
+          y2 = Math.min(Math.max(raw, dr.top + 28 - stageR.top), dr.bottom - 8 - stageR.top);
+        } else {
+          x2 = dr.left - stageR.left;
+          y2 = dr.top + 24 - stageR.top;
+        }
+        if (this.paper()) {
+          const ink = "#1d1a15";
+          paths += `<path d="M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${ink}" stroke-width="1"/>`;
+          paths += `<path d="${this.crinkle(x1, y1, x2 - x1, y2 - y1)}" fill="none" stroke="${ink}" stroke-width="1"/>`;
+          paths += `<path d="${this.crinkle(x2, y2, x1 - x2, y1 - y2)}" fill="none" stroke="${ink}" stroke-width="1"/>`;
+        } else {
+          const mid = (x1 + x2) / 2;
+          const c = typeColor((l.link_types ?? [0])[0]);
+          paths += `<path d="M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}" fill="none" stroke="${c}" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.85"><animate attributeName="stroke-dashoffset" from="18" to="0" dur="1.2s" repeatCount="indefinite"/></path>`;
+        }
       }
     }
     svg.innerHTML = paths;

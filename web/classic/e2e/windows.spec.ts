@@ -65,6 +65,68 @@ function endMembers(link: unknown): unknown[] {
   return sets.flatMap(([, members]) => (Array.isArray(members) ? members : [members]));
 }
 
+/** A [start, end) span of a known substring — the plain text offsets
+ *  the works store, computed against the source text. */
+function span(text: string, needle: string): [number, number] {
+  const s = text.indexOf(needle);
+  return [s, s + needle.length];
+}
+
+/** Wire setup: several works and several disagreement connections
+ *  between them, passage-to-passage (marks on BOTH ends). Links name
+ *  works by index into `works`. This is the shape of a quarrel:
+ *  repeated connections between few documents. Returns created ids. */
+async function makeNet(
+  page: Page,
+  works: { text: string }[],
+  links: { from: number; to: number; near: [number, number]; far: [number, number] }[],
+): Promise<{ ids: number[]; linkIds: number[] }> {
+  return page.evaluate(async ({ works, links }) => {
+    const ws = new WebSocket(`ws://${location.host}/xudanu?format=json&version=2`);
+    await new Promise<void>((res, rej) => { ws.onopen = () => res(); ws.onerror = () => rej(new Error("ws")); });
+    let id = 1;
+    const pending = new Map<number, { res: (v: unknown) => void; rej: (e: Error) => void }>();
+    ws.addEventListener("message", (ev) => {
+      const f = JSON.parse(ev.data);
+      if ((f.type === "response" || f.type === "error") && pending.has(f.id)) {
+        const p = pending.get(f.id)!; pending.delete(f.id);
+        f.type === "error" ? p.rej(new Error(f.message)) : p.res(f.value?.value ?? f.value);
+      }
+    });
+    const req = (op: string, payload: Record<string, unknown> = {}) =>
+      new Promise<unknown>((res, rej) => {
+        const i = id++; pending.set(i, { res, rej });
+        ws.send(JSON.stringify({ v: 2, type: "request", id: i, op, payload }));
+        setTimeout(() => rej(new Error(`timeout: ${op}`)), 5000);
+      });
+    await req("session_connect");
+    await req("session_login_public");
+    const ids: number[] = [];
+    for (const w of works) ids.push((await req("work_create", { edition: { text: w.text } })) as number);
+    const mkRef = (work: number, r: [number, number], text: string) => ({
+      kind: "single",
+      work_context: work,
+      original_context: null,
+      path_context: null,
+      excerpt: text.slice(r[0], r[1]),
+      start_position: r[0],
+      end_position: r[1],
+    });
+    const linkIds: number[] = [];
+    for (const l of links) {
+      linkIds.push((await req("link_create", {
+        origin: ids[l.from],
+        destination: ids[l.to],
+        origin_ref: mkRef(ids[l.from], l.near, works[l.from].text),
+        destination_ref: mkRef(ids[l.to], l.far, works[l.to].text),
+        link_types: [2],
+      })) as number);
+    }
+    ws.close();
+    return { ids, linkIds };
+  }, { works, links });
+}
+
 test.describe("windows posture — connecting from the center window", () => {
   test("the kinds of connection appear over the stage: hold from the center, pick the far work, all six kinds offered", async ({ page }) => {
     await connect(page);
@@ -191,5 +253,93 @@ test.describe("windows posture — connecting from the center window", () => {
     expect(JSON.stringify(after[0])).toContain("first passage");
     expect(JSON.stringify(after[0])).not.toContain("second passage");
     await expect(page.locator("#win-center h2")).toContainText("WIN GATHER");
+  });
+});
+
+test.describe("windows posture — one window per work, however many connections reach it", () => {
+  test("a quarrel of three connections aimed at one document opens it ONCE: one satellite, all three passages, three beams", async ({ page }) => {
+    await connect(page);
+    const A = "WIN QUARREL ONE.\nthe first claim stands here\nthe second claim stands here\nthe third claim stands here";
+    const B = "WIN QUARREL FAR.\nthe first answer lives here\nthe second answer lives here\nthe third answer lives here";
+    const { ids } = await makeNet(
+      page,
+      [{ text: A }, { text: B }],
+      [
+        { from: 0, to: 1, near: span(A, "first claim"), far: span(B, "first answer") },
+        { from: 0, to: 1, near: span(A, "second claim"), far: span(B, "second answer") },
+        { from: 0, to: 1, near: span(A, "third claim"), far: span(B, "third answer") },
+      ],
+    );
+    const [a, b] = ids;
+    await openHash(page, a);
+    await expect(activeTitle(page, "a")).toContainText("WIN QUARREL ONE");
+
+    await page.locator("#mode-toggle").click();
+    await expect(page.locator("#stage")).toBeVisible();
+
+    // the whole quarrel aims at ONE document — it opens ONCE, not
+    // once per connection (the satellite used to duplicate the far
+    // work for every disagreement aimed at it)
+    await expect(page.locator(".win.sat")).toHaveCount(1);
+    await expect(page.locator(".win.sat h3")).toContainText("WIN QUARREL FAR");
+    await expect(page.locator(".win.sat h3 .work-id")).toHaveText(`#${b}`);
+    // all three disputed passages are marked inside that one window
+    await expect(page.locator(".win.sat mark[data-link]")).toHaveCount(3);
+    // one beam per connection, all landing on the same window
+    await expect(page.locator("#beamfield path")).toHaveCount(3);
+    // nothing left to unfold — every far work is already on stage
+    await expect(page.locator("#unfold-all")).toHaveCount(0);
+    // the three chips in the footer read as open
+    await expect(page.locator("#win-center .chip[data-chip-link].open")).toHaveCount(3);
+
+    // a center mark whose far document is open joins and flashes
+    // that window — never a second copy
+    await page.locator("#body-center mark[data-link]").first().click();
+    await expect(page.locator(`#win-W${b}`)).toHaveClass(/flash/);
+    await expect(page.locator(".win.sat")).toHaveCount(1);
+
+    // a satellite mark whose far end is the CENTER flashes the
+    // center itself — the center never opens as a satellite copy
+    await page.locator(".win.sat mark[data-link]").first().click();
+    await expect(page.locator("#win-center")).toHaveClass(/flash/);
+    await expect(page.locator(".win.sat")).toHaveCount(1);
+  });
+
+  test("a connection followed from a satellite joins the far work's existing window — never a second copy of it", async ({ page }) => {
+    await connect(page);
+    const A = "WIN CHAIN ONE.\nthe origin passage stands here\nanother origin passage too";
+    const B = "WIN CHAIN TWO.\nthe middle passage stands here\nanother middle passage too";
+    const C = "WIN CHAIN THREE.\nthe far passage stands here\nanother far passage too";
+    const { ids, linkIds } = await makeNet(
+      page,
+      [{ text: A }, { text: B }, { text: C }],
+      [
+        { from: 0, to: 1, near: span(A, "origin passage"), far: span(B, "middle passage") },
+        { from: 0, to: 2, near: span(A, "another origin passage"), far: span(C, "far passage") },
+        { from: 1, to: 2, near: span(B, "another middle passage"), far: span(C, "another far passage") },
+      ],
+    );
+    const [a, b, c] = ids;
+    await openHash(page, a);
+    await expect(activeTitle(page, "a")).toContainText("WIN CHAIN ONE");
+
+    await page.locator("#mode-toggle").click();
+    await expect(page.locator("#stage")).toBeVisible();
+
+    // the center's two outbound connections open two windows
+    await expect(page.locator(".win.sat")).toHaveCount(2);
+    await expect(page.locator(`#win-W${b} h3`)).toContainText("WIN CHAIN TWO");
+    await expect(page.locator(`#win-W${c} h3`)).toContainText("WIN CHAIN THREE");
+    await expect(page.locator("#beamfield path")).toHaveCount(2);
+
+    // the satellite B carries a connection of its own, aimed at C —
+    // already open. Following it must JOIN C's window (a second beam
+    // arrives there), not stack a second copy of C
+    await page.locator(`#win-W${b} mark[data-link~="${linkIds[2]}"]`).click();
+    await expect(page.locator(".win.sat")).toHaveCount(2);
+    await expect(page.locator(`#win-W${c}`)).toHaveClass(/flash/);
+    await expect(page.locator("#beamfield path")).toHaveCount(3);
+    // C's window carries both of its disputed passages now
+    await expect(page.locator(`#win-W${c} mark[data-link]`)).toHaveCount(2);
   });
 });
