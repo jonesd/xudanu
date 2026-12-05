@@ -47,4 +47,39 @@ test.describe("named spreads", () => {
     // reversible, never a silent destruction.
     await expect(page.locator("#library")).toContainText("(before restore)");
   });
+
+  test("a corrupted saved layout (a work listed twice) restores deduplicated", async ({ page }) => {
+    await connect(page);
+    await page.waitForSelector("#library a[data-work]");
+    const w = await makeWorks(
+      page,
+      { text: "DUP HEAL ONE.\nthe first work" },
+      { text: "DUP HEAL TWO.\nthe second work" },
+    );
+    // Corrupt the anonymous session slot the way an older build might
+    // have left it: the same work listed twice in one column.
+    await page.evaluate((id) => {
+      localStorage.setItem("xudanu_classic_layout", JSON.stringify({
+        cols: { a: [id, id], b: [], c: [] },
+        expanded: [],
+      }));
+    }, w.b);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: "connect" }).click();
+    await page.waitForSelector("#library a[data-work]", { timeout: 15_000 });
+
+    // A stack is a set: the work stands once, not twice.
+    await expect(page.locator(`#pane-a .stack-work[data-work-id="${w.b}"]`)).toHaveCount(1);
+    expect(await page.locator("#pane-a .stack-work").count()).toBe(1);
+    // And the healed arrangement is what gets written back — the
+    // corruption does not survive the next render.
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const saved = JSON.parse(localStorage.getItem("xudanu_classic_layout") ?? "null");
+          return saved?.cols?.a?.length ?? -1;
+        }),
+      )
+      .toBe(1);
+  });
 });

@@ -318,9 +318,12 @@ function storeSpreads(map: Record<string, SavedSpread>): void {
 /** Rebuild the columns from a saved arrangement (the history entry
  *  restorer below is a different animal: depths and one work, not
  *  whole memberships). A work the server no longer has is skipped,
- *  not fatal. Returns what came back and how many works were gone —
- *  the caller decides how loudly to say so (the boot path stays
- *  quiet, a named restore says it). */
+ *  not fatal — and a work listed twice (a layout written down by an
+ *  older build) is kept once: a stack is a set, and the healed
+ *  layout is what the next render writes back. Returns what came
+ *  back and how many works were gone — the caller decides how
+ *  loudly to say so (the boot path stays quiet, a named restore
+ *  says it). */
 async function restoreColumns(saved: SavedLayout): Promise<{ any: boolean; gone: number }> {
   if (!client) return { any: false, gone: 0 };
   const expanded = Array.isArray(saved.expanded) ? saved.expanded : [];
@@ -328,7 +331,8 @@ async function restoreColumns(saved: SavedLayout): Promise<{ any: boolean; gone:
   let any = false;
   let gone = 0;
   await Promise.all(COLS.map(async (tag) => {
-    const ids = (Array.isArray(saved.cols[tag]) ? saved.cols[tag] : []).filter((n) => typeof n === "number");
+    const rawIds = (Array.isArray(saved.cols[tag]) ? saved.cols[tag] : []).filter((n) => typeof n === "number");
+    const ids = [...new Set(rawIds)];
     const panes = (await Promise.all(
       ids.map((id) => fetchPane(client!, id).catch(() => null)),
     )).filter((p): p is Pane => p !== null);
@@ -1628,12 +1632,14 @@ async function connect(): Promise<void> {
   // stood, works and order. The layout used to live only in memory —
   // every reload cost the whole arrangement.
   if (booting) await restoreSavedLayout().catch(() => false);
-  render();
-  // The session is now standing: stacks restored (or empty by intent),
-  // first render done. From here on, every render writes the layout
-  // down — including reconnect renders, which keep the in-memory
-  // stacks and should re-persist them.
+  // The session is now standing: stacks restored (or empty by intent).
+  // The flag rises BEFORE the first render so the render itself
+  // writes the layout down — the restored stacks, deduplicated,
+  // replace what the slot held: a corrupted slot heals on this very
+  // reload, not at the next interaction. Reconnect renders keep the
+  // in-memory stacks and re-persist them as before.
   layoutLive = true;
+  render();
   if (!canWrite()) {
     setStatus(canConnect()
       ? "reading room — connecting is open; writing is signed-in (workspace ↗)"
