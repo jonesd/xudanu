@@ -259,12 +259,10 @@ const LAYOUT_KEY = "xudanu_classic_layout";
  *  restored, and would wipe the saved session with an empty one. */
 let layoutLive = false;
 
-function saveLayout(): void {
-  // Only a live session writes its layout down — the boot-time
-  // renders (gate, home) run before any connection exists and would
-  // otherwise wipe the saved session on every page load.
-  if (!client || !layoutLive) return;
-  const layout: SavedLayout = {
+/** The current arrangement as a value — the shape both the
+ *  anonymous session slot and named spreads are made of. */
+function currentLayout(): SavedLayout {
+  return {
     cols: {
       a: stackA.map((w) => w.workId),
       b: stackB.map((w) => w.workId),
@@ -272,18 +270,84 @@ function saveLayout(): void {
     },
     expanded: [...expandedStack],
   };
+}
+
+function saveLayout(): void {
+  // Only a live session writes its layout down — the boot-time
+  // renders (gate, home) run before any connection exists and would
+  // otherwise wipe the saved session on every page load.
+  if (!client || !layoutLive) return;
   try {
-    localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
+    localStorage.setItem(LAYOUT_KEY, JSON.stringify(currentLayout()));
   } catch {
     /* private mode or full storage — the session just won't persist */
   }
 }
 
-/** Rebuild the columns from the saved layout on a cold boot. A work
- *  the server no longer has is skipped, not fatal. Returns whether
- *  anything came back. */
+/** A named spread: the arrangement written down on purpose, to be
+ *  summoned back later. The anonymous slot above is the session's
+ *  current arrangement (a reload returns to it); spreads are
+ *  deliberate snapshots the reader can keep and revisit. localStorage
+ *  is per-origin, so each server keeps its own set. */
+interface SavedSpread extends SavedLayout {
+  at: number;
+}
+const SPREADS_KEY = "xudanu_classic_spreads";
+/** The arrangement displaced by a restore is stashed here — a
+ *  restore must never silently destroy the reading state it
+ *  replaced. One slot, always the last one displaced. */
+const SPREAD_BACKUP = "(before restore)";
+
+function loadSpreads(): Record<string, SavedSpread> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SPREADS_KEY) ?? "{}") as unknown;
+    return raw && typeof raw === "object" ? (raw as Record<string, SavedSpread>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function storeSpreads(map: Record<string, SavedSpread>): void {
+  try {
+    localStorage.setItem(SPREADS_KEY, JSON.stringify(map));
+  } catch {
+    /* private mode or full storage — the spread just won't persist */
+  }
+}
+
+/** Rebuild the columns from a saved arrangement (the history entry
+ *  restorer below is a different animal: depths and one work, not
+ *  whole memberships). A work the server no longer has is skipped,
+ *  not fatal. Returns what came back and how many works were gone —
+ *  the caller decides how loudly to say so (the boot path stays
+ *  quiet, a named restore says it). */
+async function restoreColumns(saved: SavedLayout): Promise<{ any: boolean; gone: number }> {
+  if (!client) return { any: false, gone: 0 };
+  const expanded = Array.isArray(saved.expanded) ? saved.expanded : [];
+  const nextExpanded = new Set<string>();
+  let any = false;
+  let gone = 0;
+  await Promise.all(COLS.map(async (tag) => {
+    const ids = (Array.isArray(saved.cols[tag]) ? saved.cols[tag] : []).filter((n) => typeof n === "number");
+    const panes = (await Promise.all(
+      ids.map((id) => fetchPane(client!, id).catch(() => null)),
+    )).filter((p): p is Pane => p !== null);
+    gone += ids.length - panes.length;
+    if (tag === "a") stackA = panes;
+    if (tag === "b") stackB = panes;
+    if (tag === "c") stackC = panes;
+    if (panes.length > 0) any = true;
+    for (const p of panes) {
+      if (expanded.includes(`${tag}:${p.workId}`)) nextExpanded.add(`${tag}:${p.workId}`);
+    }
+  }));
+  expandedStack = nextExpanded;
+  return { any, gone };
+}
+
+/** The anonymous session slot: whatever the last live render left.
+ *  A cold boot returns to it. */
 async function restoreSavedLayout(): Promise<boolean> {
-  if (!client) return false;
   let saved: SavedLayout | null = null;
   try {
     saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "null") as SavedLayout | null;
@@ -291,22 +355,24 @@ async function restoreSavedLayout(): Promise<boolean> {
     saved = null;
   }
   if (!saved || typeof saved.cols !== "object") return false;
-  const expanded = Array.isArray(saved.expanded) ? saved.expanded : [];
-  let any = false;
-  await Promise.all(COLS.map(async (tag) => {
-    const ids = (Array.isArray(saved!.cols[tag]) ? saved!.cols[tag] : []).filter((n) => typeof n === "number");
-    const panes = (await Promise.all(
-      ids.map((id) => fetchPane(client!, id).catch(() => null)),
-    )).filter((p): p is Pane => p !== null);
-    if (tag === "a") stackA = panes;
-    if (tag === "b") stackB = panes;
-    if (tag === "c") stackC = panes;
-    if (panes.length > 0) any = true;
-    for (const p of panes) {
-      if (expanded.includes(`${tag}:${p.workId}`)) expandedStack.add(`${tag}:${p.workId}`);
-    }
-  }));
-  return any;
+  return (await restoreColumns(saved)).any;
+}
+
+/** Summon a named spread: the columns become the saved arrangement.
+ *  The arrangement being displaced is stashed in the reserved backup
+ *  spread first — restoring answers visibly and is reversible, never
+ *  a silent destruction of the current reading state. */
+async function restoreNamedSpread(name: string): Promise<void> {
+  const saved = loadSpreads()[name];
+  if (!saved) { setStatus(`no spread called “${name}”`); return; }
+  const displaced = { ...currentLayout(), at: Date.now() };
+  const r = await restoreColumns(saved);
+  storeSpreads({ ...loadSpreads(), [SPREAD_BACKUP]: displaced });
+  openStackList = null;
+  render();
+  setStatus(r.any
+    ? `spread restored — ${name}${r.gone > 0 ? ` (${r.gone} work${r.gone === 1 ? "" : "s"} gone since saving)` : ""}`
+    : `nothing is left of “${name}” — every work in it is gone`);
 }
 
 /** Layout snapshot carried in a history entry: `s` is the nav
@@ -1420,6 +1486,14 @@ async function openBeside(workId: number): Promise<void> {
   if (wasOpen) setStatus(`${wasOpen.title} — already open in this column`);
 }
 
+/** Compact age for the spreads list ("4m", "2h", "3d"). */
+function ago(at: number): string {
+  const m = Math.max(1, Math.round((Date.now() - at) / 60_000));
+  if (m < 60) return `${m}m`;
+  if (m < 1440) return `${Math.round(m / 60)}h`;
+  return `${Math.round(m / 1440)}d`;
+}
+
 function renderLibraryPanel(): void {
   const el = document.getElementById("library");
   if (!el) return;
@@ -1432,10 +1506,25 @@ function renderLibraryPanel(): void {
   // but a quiet grey line at the top of the screen is easy to miss —
   // the panel the reader is about to click carries the sign itself.
   const held = draft !== null && draft.stage === "origin";
+  // Spreads: the reader's own arrangements, summoned by name. The
+  // save row is always present — the standing affordance that this
+  // arrangement is keepable; the list beneath says what is kept.
+  const spreads = loadSpreads();
+  const names = Object.keys(spreads).sort((x, y) => spreads[y].at - spreads[x].at);
   el.innerHTML = `<h3>${held ? `docuverse — click a work to choose the far end` : `docuverse`}</h3>` +
     worksList
       .map((w) => `<a href="#" data-work="${parseInt(w.work_id, 16)}">${esc(w.title || `work ${w.work_id}`)}</a>`)
-      .join("");
+      .join("") +
+    `<h3>spreads</h3>
+    <div class="spread-save-row">
+      <input id="spread-name" placeholder="name this arrangement" maxlength="48" autocomplete="off">
+      <button id="spread-save" class="revise-btn" title="record the current three-column arrangement under this name">save</button>
+    </div>
+    ${names.map((n) => `<div class="spread-row">
+      <a href="#" data-spread="${esc(n)}" title="restore this arrangement">${esc(n)}</a>
+      <span class="quiet small spread-age">${ago(spreads[n].at)}</span>
+      <button class="close-pane" data-spread-del="${esc(n)}" title="forget this spread">×</button>
+    </div>`).join("") || `<p class="quiet small">none saved yet</p>`}`;
   el.querySelectorAll<HTMLAnchorElement>("a[data-work]").forEach((a) => {
     a.onclick = (ev) => {
       ev.preventDefault();
@@ -1446,6 +1535,34 @@ function renderLibraryPanel(): void {
       }
       openBeside(wid).catch((e) => setStatus((e as Error).message));
     };
+  });
+  el.querySelectorAll<HTMLAnchorElement>("a[data-spread]").forEach((a) => {
+    a.onclick = (ev) => {
+      ev.preventDefault();
+      restoreNamedSpread(a.dataset.spread!).catch((e) => setStatus((e as Error).message));
+    };
+  });
+  el.querySelectorAll<HTMLButtonElement>("[data-spread-del]").forEach((b) => {
+    b.onclick = () => {
+      const map = loadSpreads();
+      delete map[b.dataset.spreadDel!];
+      storeSpreads(map);
+      renderLibraryPanel();
+      setStatus(`spread forgotten — ${b.dataset.spreadDel}`);
+    };
+  });
+  const nameInput = el.querySelector<HTMLInputElement>("#spread-name");
+  const saveSpread = (): void => {
+    const name = nameInput?.value.trim() ?? "";
+    if (!name) { setStatus("name the spread first"); return; }
+    storeSpreads({ ...loadSpreads(), [name]: { ...currentLayout(), at: Date.now() } });
+    renderLibraryPanel();
+    setStatus(`spread saved — ${name}`);
+  };
+  const saveBtn = el.querySelector<HTMLButtonElement>("#spread-save");
+  if (saveBtn) saveBtn.onclick = saveSpread;
+  nameInput?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); saveSpread(); }
   });
 }
 
