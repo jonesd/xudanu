@@ -1,4 +1,5 @@
 import { ClassicClient, linkTypeFace, linkTypeName, type LinkEntryClassic } from "./client";
+import { workIdChip } from "./identity";
 
 function esc(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -59,12 +60,24 @@ export class WindowsView {
   private editText: string | null = null;
   private cleanupFns: (() => void)[] = [];
 
-  constructor(root: HTMLElement, client: ClassicClient, onPromote: (workId: number) => void, revise: ReviseHooks, canRevise = true) {
+  constructor(
+    root: HTMLElement,
+    client: ClassicClient,
+    onPromote: (workId: number) => void,
+    revise: ReviseHooks,
+    canRevise = true,
+    /** Title-first labels, resolved against the docuverse listing the
+     *  main shell holds — the windows posture names a work exactly as
+     *  the columns and the sidebar do (one work, one name). Null keeps
+     *  the first-line fallback (tests, standalone use). */
+    titleFor: ((workId: number, text: string) => string) | null = null,
+  ) {
     this.root = root;
     this.client = client;
     this.onPromote = onPromote;
     this.revise = revise;
     this.canRevise = canRevise;
+    this.titleFor = titleFor;
   }
 
   destroy(): void {
@@ -73,6 +86,8 @@ export class WindowsView {
     this.root.innerHTML = "";
   }
 
+  private titleFor: ((workId: number, text: string) => string) | null = null;
+
   private async fetch(workId: number): Promise<WinData> {
     const hit = this.cache.get(workId);
     if (hit) return hit;
@@ -80,7 +95,7 @@ export class WindowsView {
       this.client.readWork(workId),
       this.client.linksFor(workId),
     ]);
-    const d: WinData = { workId, title: firstLine(text) || `work ${workId}`, text, links };
+    const d: WinData = { workId, title: this.titleFor?.(workId, text) || firstLine(text) || `work ${workId}`, text, links };
     this.cache.set(workId, d);
     return d;
   }
@@ -278,7 +293,7 @@ export class WindowsView {
     this.root.innerHTML = `
       <svg class="beamfield" id="beamfield"></svg>
       <section class="win center" id="win-center" style="left:24px;top:16px;width:${centerW}px;height:calc(100% - 32px)">
-        <div class="win-head" data-drag="center"><h2>${esc(this.center.title)}</h2>${this.editText === null && this.canRevise ? `<span class="win-tools"><button class="tool" id="revise-start" title="revise this work">✎</button></span>` : ""}</div>
+        <div class="win-head" data-drag="center"><h2>${esc(this.center.title)}${workIdChip(this.center.workId)}</h2>${this.editText === null && this.canRevise ? `<span class="win-tools"><button class="tool" id="revise-start" title="revise this work">✎</button></span>` : ""}</div>
         ${this.editText !== null
           ? `<textarea id="revise-text" class="revise" spellcheck="false">${esc(this.editText)}</textarea>
              <div class="revise-bar"><button id="revise-save" class="revise-btn">save</button><button id="revise-cancel" class="revise-btn ghosted">cancel</button><span class="quiet small">editing — ⌘↵ saves · esc cancels</span></div>`
@@ -291,7 +306,7 @@ export class WindowsView {
           const farTitle = s.side === "out" ? s.link.destination_title ?? s.data.title : s.link.origin_title ?? s.data.title;
           return `<section class="win sat" id="win-${s.key}" style="left:${s.x}px;top:${s.y}px;width:${s.w}px;height:${s.h}px;z-index:${s.z}${this.paper() ? `;transform:rotate(${(((s.link.link_id * 7) % 5) - 2) * 0.7}deg)` : ""}">
           <div class="win-head" data-drag="${s.key}" style="border-bottom:2px solid ${c}">
-            <h3 title="${esc(farTitle)}">${esc(farTitle.slice(0, 44))}</h3>
+            <h3 title="${esc(farTitle)}">${esc(farTitle.slice(0, 44))}${workIdChip(s.data.workId)}</h3>
             <span class="win-tools">
               <button class="tool" data-focus="${s.key}" title="make this the center">⌖</button>
               <button class="tool" data-close="${s.key}" title="close window">×</button>

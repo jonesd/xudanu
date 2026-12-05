@@ -10,6 +10,20 @@ import {
   type TrailEntry,
 } from "./client";
 import { CrdtEditor, type WorkEditor } from "./editor";
+import {
+  type WorkListing,
+  decimalWorkId,
+  firstLine,
+  libraryLabel,
+  paneTitleFor,
+  workIdChip,
+} from "./identity";
+import {
+  type SavedLayout,
+  columnIds,
+  keptExpandedKeys,
+  parseSavedLayout,
+} from "./layout";
 import { WindowsView } from "./windows";
 
 const app = document.getElementById("app")!;
@@ -47,6 +61,11 @@ async function stackText(workId: number, rev: number): Promise<string> {
 }
 let editor: WorkEditor | null = null;
 let editing: { workId: number; pane: Col } | null = null;
+/** A new-work draft in progress: the work does not exist yet. It is
+ *  created only when the draft is saved with content — an abandoned
+ *  draft leaves nothing in the docuverse (no nameless, empty,
+ *  permanent entry). */
+let drafting = false;
 let statusTimer: number | null = null;
 
 type LinkDraft =
@@ -228,7 +247,7 @@ async function fetchPane(client: ClassicClient, workId: number): Promise<Pane> {
   // live window's content inline (Nelson's window, not a placeholder),
   // with identity boxes over the shared ranges.
   const text = inline.spanRanges.length > 0 && inline.text ? inline.text : raw;
-  return { workId, title: firstLine(text, workId), text, links, inline, attribution, revisionCount };
+  return { workId, title: paneTitleFor(worksList, workId, text), text, links, inline, attribution, revisionCount };
 }
 
 let stackA: Pane[] = [];
@@ -246,11 +265,8 @@ type Col = (typeof COLS)[number];
 /** The reading layout, written down: which works stand in which
  *  columns (index 0 = the top of the stack), and which stacked works
  *  are expanded. localStorage is per-origin, so each server
- *  remembers its own session. */
-interface SavedLayout {
-  cols: { a: number[]; b: number[]; c: number[] };
-  expanded: string[];
-}
+ *  remembers its own session. The shape, its tolerant reader, and
+ *  the a-stack-is-a-set heal live in layout.ts (unit-tested). */
 const LAYOUT_KEY = "xudanu_classic_layout";
 
 /** The layout only becomes writable after the session's first
@@ -317,22 +333,20 @@ function storeSpreads(map: Record<string, SavedSpread>): void {
 
 /** Rebuild the columns from a saved arrangement (the history entry
  *  restorer below is a different animal: depths and one work, not
- *  whole memberships). A work the server no longer has is skipped,
- *  not fatal — and a work listed twice (a layout written down by an
- *  older build) is kept once: a stack is a set, and the healed
- *  layout is what the next render writes back. Returns what came
- *  back and how many works were gone — the caller decides how
+ *  whole memberships). The shape rules live in layout.ts: the
+ *  tolerant parse already ran, columnIds dedupes (a stack is a set),
+ *  keptExpandedKeys drops keys for works that did not come back. A
+ *  work the server no longer has is skipped, not fatal. Returns what
+ *  came back and how many works were gone — the caller decides how
  *  loudly to say so (the boot path stays quiet, a named restore
  *  says it). */
 async function restoreColumns(saved: SavedLayout): Promise<{ any: boolean; gone: number }> {
   if (!client) return { any: false, gone: 0 };
-  const expanded = Array.isArray(saved.expanded) ? saved.expanded : [];
   const nextExpanded = new Set<string>();
   let any = false;
   let gone = 0;
   await Promise.all(COLS.map(async (tag) => {
-    const rawIds = (Array.isArray(saved.cols[tag]) ? saved.cols[tag] : []).filter((n) => typeof n === "number");
-    const ids = [...new Set(rawIds)];
+    const ids = columnIds(saved, tag);
     const panes = (await Promise.all(
       ids.map((id) => fetchPane(client!, id).catch(() => null)),
     )).filter((p): p is Pane => p !== null);
@@ -341,8 +355,8 @@ async function restoreColumns(saved: SavedLayout): Promise<{ any: boolean; gone:
     if (tag === "b") stackB = panes;
     if (tag === "c") stackC = panes;
     if (panes.length > 0) any = true;
-    for (const p of panes) {
-      if (expanded.includes(`${tag}:${p.workId}`)) nextExpanded.add(`${tag}:${p.workId}`);
+    for (const key of keptExpandedKeys(saved, tag, panes.map((p) => p.workId))) {
+      nextExpanded.add(key);
     }
   }));
   expandedStack = nextExpanded;
@@ -352,13 +366,14 @@ async function restoreColumns(saved: SavedLayout): Promise<{ any: boolean; gone:
 /** The anonymous session slot: whatever the last live render left.
  *  A cold boot returns to it. */
 async function restoreSavedLayout(): Promise<boolean> {
-  let saved: SavedLayout | null = null;
+  let raw: unknown = null;
   try {
-    saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "null") as SavedLayout | null;
+    raw = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "null");
   } catch {
-    saved = null;
+    raw = null;
   }
-  if (!saved || typeof saved.cols !== "object") return false;
+  const saved = parseSavedLayout(raw);
+  if (!saved) return false;
   return (await restoreColumns(saved)).any;
 }
 
@@ -367,7 +382,10 @@ async function restoreSavedLayout(): Promise<boolean> {
  *  spread first — restoring answers visibly and is reversible, never
  *  a silent destruction of the current reading state. */
 async function restoreNamedSpread(name: string): Promise<void> {
-  const saved = loadSpreads()[name];
+  // A corrupt spread entry heals the same way the anonymous slot does:
+  // the tolerant reader turns it into nothing usable, and "no spread
+  // called X" is the honest answer for nothing usable.
+  const saved = parseSavedLayout(loadSpreads()[name] ?? null);
   if (!saved) { setStatus(`no spread called “${name}”`); return; }
   const displaced = { ...currentLayout(), at: Date.now() };
   const r = await restoreColumns(saved);
@@ -679,10 +697,10 @@ function farId(l: LinkEntryClassic, from: number): number | null {
   return l.origin;
 }
 
-function firstLine(text: string, workId: number): string {
-  const l = text.split("\n")[0].slice(0, 72).trim();
-  return l || `work ${workId}`;
-}
+/** The label a work carries in a column lives in identity.ts (pure,
+ *  unit-tested): the listing's title when it has one, else the first
+ *  line of its resolved text. The sidebar shows the same title, so
+ *  one work has one name everywhere. */
 
 async function openWork(workId: number, pane: "A" | "B" | "C", push = true): Promise<void> {
   if (!client) return;
@@ -704,6 +722,10 @@ async function openWork(workId: number, pane: "A" | "B" | "C", push = true): Pro
 function paneHtml(tag: Col): string {
   const stack = stackAt(tag);
   const isEditingHere = !!editing && editing.pane === tag;
+  // A pending new-work draft lives only in column A (the + button
+  // creates there). It is not in the stack — no workId, no layout
+  // footprint, nothing to save.
+  const draftingHere = drafting && tag === "a";
 
   // column-level tools (only on the column header)
   const colTools: string[] = [];
@@ -711,8 +733,9 @@ function paneHtml(tag: Col): string {
     colTools.push(`<button class="close-pane" id="link-start" data-link-pane="a" title="connect this selection">⧉</button>`);
   }
 
-  // if the stack is empty, show a ghost column
-  if (stack.length === 0) {
+  // if the stack is empty, show a ghost column (a draft still
+  // stands on its own)
+  if (stack.length === 0 && !draftingHere) {
     const hint = tag === "a"
       ? "Search or follow a trail to start reading."
       : tag === "b"
@@ -749,18 +772,36 @@ function paneHtml(tag: Col): string {
       : `<pre class="prose">${renderText(wk)}</pre>`;
 
     const rowAttr = collapsed ? ` data-stack-expand="${key}"` : "";
+    // Identity is visible wherever a thing is shown: the id chip rides
+    // the title in both postures (collapsed and expanded), so near-twin
+    // labels are tellable apart by construction, not by archaeology.
+    const chip = workIdChip(wk.workId);
     return `<div class="stack-work${dimClass}${collapsed ? " collapsed" : ""}" id="work-${tag}-${i}" data-work-id="${wk.workId}"${rowAttr}>
       <div class="stack-work-head">
-        <h3 class="stack-work-title">${collapsed ? `<span class="stack-cue">&#9656;</span>` : ""}${esc(wk.title)}</h3>
+        <h3 class="stack-work-title">${collapsed ? `<span class="stack-cue">&#9656;</span>` : ""}${esc(wk.title)}${chip}</h3>
         <span class="win-tools">${wTools.join("")}</span>
       </div>
       ${collapsed ? "" : `<div class="stack-work-body" id="scroll-${tag}-${i}">${body}</div>`}
     </div>`;
   }).join("");
 
+  // The new-work draft stands at the top of column A. It is not a work:
+  // no data-work-id, no stack membership, no layout footprint. It exists
+  // only until ⌘↵ (creates with content) or esc (leaves nothing).
+  const draftHtml = draftingHere
+    ? `<div class="stack-work draft" id="work-a-draft">
+      <div class="stack-work-head">
+        <h3 class="stack-work-title"><span class="stack-cue">&#9998;</span>new work</h3>
+      </div>
+      <div class="stack-work-body"><textarea id="revise-text" class="revise" spellcheck="false"></textarea></div>
+    </div>`
+    : "";
+
   const editBar = isEditingHere
     ? `<div class="revise-bar"><button id="revise-save" class="revise-btn">save</button><button id="revise-cancel" class="revise-btn ghosted">cancel</button><span class="quiet small">editing — ⌘↵ saves · esc cancels</span></div>`
-    : "";
+    : draftingHere
+      ? `<div class="revise-bar"><button id="revise-save" class="revise-btn">save</button><button id="revise-cancel" class="revise-btn ghosted">cancel</button><span class="quiet small">new work — ⌘↵ creates it · esc leaves nothing</span></div>`
+      : "";
 
   const focused = !isEditingHere && focusPane === tag ? " focused" : "";
   const countLabel = `${stack.length} ${stack.length === 1 ? "work" : "works"}`;
@@ -770,7 +811,7 @@ function paneHtml(tag: Col): string {
       <div class="searchhl-layer" id="searchhl-${tag}"></div>
       <div class="heldhl-layer" id="heldhl-${tag}"></div>
       <div class="tboxes" id="tboxes-${tag}"></div>
-      ${worksHtml}
+      ${draftHtml}${worksHtml}
     </div>
     ${editBar}
   </section>`;
@@ -782,7 +823,7 @@ function paneHtml(tag: Col): string {
 function stackListHtml(tag: Col, stack: Pane[]): string {
   const entries = stack.map((wk, i) => {
     const label = wk.title.length > 60 ? wk.title.slice(0, 60) + "…" : wk.title;
-    return `<button class="stack-entry${i === 0 ? " on" : ""}" data-stack-jump="${tag}" data-jump-idx="${i}" title="${esc(wk.title)}">${i === 0 ? "▸ " : ""}${esc(label)}</button>`;
+    return `<button class="stack-entry${i === 0 ? " on" : ""}" data-stack-jump="${tag}" data-jump-idx="${i}" title="${esc(wk.title)}">${i === 0 ? "▸ " : ""}${esc(label)}${workIdChip(wk.workId)}</button>`;
   }).join("");
   return `<div class="stack-list" id="stack-list-${tag}">${entries}</div>`;
 }
@@ -1091,9 +1132,14 @@ function render(): void {
 
   const openTrail = openTrailId !== null ? trailCache.find((t) => t.trail_id === openTrailId) : undefined;
   const windowsMode = mode === "windows" && stackA.length > 0;
+  // A pending new-work draft stands in column A: the panes must
+  // render for it to exist on screen (an empty column A otherwise
+  // falls through to the home article). The draft is client-side
+  // only — it adds nothing to the stack, so every other stack-based
+  // condition below is untouched by it.
   const main = windowsMode
     ? `<div id="stage" class="stage"></div>`
-    : stackA.length > 0
+    : stackA.length > 0 || drafting
     ? `<div class="panes" id="panes" style="grid-template-columns:repeat(3,1fr)">
         ${paneHtml("a")}
         ${paneHtml("b")}
@@ -1179,6 +1225,9 @@ function render(): void {
       editor = null;
       editing = null;
     }
+    // A mode toggle re-renders from state; the draft's typed text lives
+    // only in the DOM it would blow away. Dissolve it — esc semantics.
+    if (drafting) drafting = false;
     mode = mode === "windows" ? "panes" : "windows";
     localStorage.setItem("xudanu_classic_mode", mode);
     render();
@@ -1193,7 +1242,7 @@ function render(): void {
     localStorage.setItem("xudanu_classic_nav_collapsed", document.body.classList.contains("nav-collapsed") ? "1" : "0");
   };
   const newWorkBtn = document.getElementById("new-work");
-  if (newWorkBtn) newWorkBtn.onclick = () => void createAndEdit();
+  if (newWorkBtn) newWorkBtn.onclick = () => createAndEdit();
   if (windowsMode) {
     const stage = document.getElementById("stage")!;
     winView = new WindowsView(
@@ -1202,6 +1251,9 @@ function render(): void {
       (workId) => void openWork(workId, "A"),
       { start: () => void startEditing(), save: () => void commitEditing(), cancel: () => void cancelEditing() },
       canWrite(),
+      // one work, one name: the windows posture resolves titles through
+      // the same listing join as the columns and the sidebar
+      (workId, text) => paneTitleFor(worksList, workId, text),
     );
     void winView.setCenter(paneAt("a")!.workId);
   } else {
@@ -1243,39 +1295,59 @@ function wireHistoryButtons(): void {
   document.getElementById("hist-fwd")?.addEventListener("click", () => history.forward());
 }
 
-async function createAndEdit(): Promise<void> {
+/** The + button: open a draft entry at the top of column A. No server
+ *  call — a work is created only when the draft is saved with content,
+ *  so an abandoned draft leaves nothing in the docuverse. */
+function createAndEdit(): void {
   if (!client) return;
   if (!canWrite()) {
     setStatus(canConnect() ? "writing is signed-in — open the workspace ↗" : "this server is read-only");
     return;
   }
+  if (editing || drafting) return;
   if (mode !== "panes") {
     mode = "panes";
     localStorage.setItem("xudanu_classic_mode", mode);
   }
+  drafting = true;
+  render();
+  const ta = document.getElementById("revise-text") as HTMLTextAreaElement | null;
+  ta?.focus();
+  setStatus("new work — write, ⌘↵ creates it · esc leaves nothing");
+}
+
+/** ⌘↵ on a new-work draft: the only moment the work comes to exist,
+ *  born with its content already in place (the title derives from the
+ *  first line). An empty draft creates nothing — esc dissolves it
+ *  instead. (Not to be confused with commitDraft — the link draft's
+ *  commit.) */
+async function commitNewWork(): Promise<void> {
+  if (!client) return;
+  const ta = document.getElementById("revise-text") as HTMLTextAreaElement | null;
+  if (!ta) return;
+  const text = ta.value;
+  if (!text.trim()) {
+    setStatus("nothing written — nothing was created · esc leaves");
+    return;
+  }
   setStatus("creating…");
   let workId: number;
   try {
-    workId = await client.createWork("");
+    workId = await client.createWork(text);
   } catch (e) {
     setStatus((e as Error).message);
     return;
   }
+  drafting = false;
   // The docuverse just grew: refetch the listing so the sidebar shows
-  // the new work immediately — as "work 04xx" until its first save
-  // titles it. Without this, the sidebar is frozen at connect time
-  // and only a full page reload would ever show the new work.
+  // the new work immediately, titled by its first line.
   await ensureWorks(true);
-  // Born editing: the new work opens straight into the revise surface —
-  // type, ⌘↵, and it exists in the shared docuverse with its title
-  // derived from the first line.
   await openWork(workId, "A");
-  await startEditing("a");
-  setStatus("new work — write, ⌘↵ saves");
+  setStatus("saved — a new work in the docuverse");
 }
 
 async function startEditing(pane: Col = "a"): Promise<void> {
-  if (!client || editing) return;
+  if (!client || editing || drafting) return;
   if (!canWrite()) {
     setStatus(canConnect() ? "writing is signed-in — open the workspace ↗" : "this server is read-only");
     return;
@@ -1308,6 +1380,7 @@ async function startEditing(pane: Col = "a"): Promise<void> {
 }
 
 async function commitEditing(): Promise<void> {
+  if (drafting) return commitNewWork();
   if (!client || !editing || !editor) return;
   const ta = document.getElementById("revise-text") as HTMLTextAreaElement | null;
   if (!ta) return;
@@ -1339,6 +1412,14 @@ async function commitEditing(): Promise<void> {
 }
 
 async function cancelEditing(): Promise<void> {
+  if (drafting) {
+    // esc on a draft: it dissolves. Nothing was ever created — that
+    // is the whole point of create-on-content.
+    drafting = false;
+    setStatus("");
+    render();
+    return;
+  }
   if (!editing) return;
   const workId = editing.workId;
   await editor?.cancel(workId);
@@ -1438,7 +1519,7 @@ function similarPanelHtml(): string {
     <button id="similar-close" class="revise-btn ghosted" style="margin-top:6px">close</button>
   </div>`;
 }
-let worksList: Array<{ work_id: string; title: string; char_count?: number; revision?: number }> = [];
+let worksList: WorkListing[] = [];
 let worksLoaded = false;
 
 async function ensureWorks(force = false): Promise<void> {
@@ -1517,7 +1598,9 @@ function renderLibraryPanel(): void {
   const names = Object.keys(spreads).sort((x, y) => spreads[y].at - spreads[x].at);
   el.innerHTML = `<h3>${held ? `docuverse — click a work to choose the far end` : `docuverse`}</h3>` +
     worksList
-      .map((w) => `<a href="#" data-work="${parseInt(w.work_id, 16)}">${esc(w.title || `work ${w.work_id}`)}</a>`)
+      // One id encoding everywhere: decimal, matching the #w1036 URL
+      // form — identity.ts owns the rule (and its unit tests).
+      .map((w) => `<a href="#" data-work="${decimalWorkId(w.work_id)}">${esc(libraryLabel(w))}</a>`)
       .join("") +
     `<h3>spreads</h3>
     <div class="spread-save-row">
@@ -1615,6 +1698,10 @@ async function connect(): Promise<void> {
     editor = null;
     editing = null;
   }
+  // A reconnect also dissolves a pending new-work draft — the textarea
+  // lives in the DOM that re-renders, and the draft never had a server
+  // footprint to recover.
+  if (drafting) drafting = false;
   // A reconnect must not eat the reader's half-built connection:
   // the draft is client-side state (the held passage, the far end)
   // and the panes it refers to survive in memory. Editing is
@@ -1631,6 +1718,10 @@ async function connect(): Promise<void> {
   // A cold boot brings back the reading session: the columns as they
   // stood, works and order. The layout used to live only in memory —
   // every reload cost the whole arrangement.
+  // Pane titles join the docuverse listing (title-first), so the
+  // listing must land BEFORE the first pane fetch — otherwise restored
+  // panes cache first-line titles and keep them until a refetch.
+  await ensureWorks();
   if (booting) await restoreSavedLayout().catch(() => false);
   // The session is now standing: stacks restored (or empty by intent).
   // The flag rises BEFORE the first render so the render itself

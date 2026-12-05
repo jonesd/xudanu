@@ -114,8 +114,12 @@ test.describe("the reading session survives a reload", () => {
     // the sidebar came back sorted by title — server-side, plain
     // string order (work id as tiebreak): the whole list is
     // non-decreasing, and the created-first/titled-last work now
-    // lists after the created-second/titled-first one
-    const titles = await page.locator("#library a[data-work]").allTextContents();
+    // lists after the created-second/titled-first one. Untitled
+    // works (created by other specs) are skipped: the server sorts
+    // their empty titles first, but their "work NNNN" fallback
+    // labels don't alphabetize — identity markers, not sort keys.
+    const titles = (await page.locator("#library a[data-work]").allTextContents())
+      .filter((t) => !/^work \d+$/.test(t.trim()));
     expect(titles.length).toBeGreaterThan(2);
     for (let i = 1; i < titles.length; i++) {
       expect(titles[i - 1] <= titles[i]).toBe(true);

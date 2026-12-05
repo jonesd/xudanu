@@ -369,6 +369,15 @@ body.paper .stack-handle { background: #faf6ec; }
 .stack-work.collapsed .stack-work-title { color: var(--ink-dim); }
 .stack-work.collapsed .stack-work-head:hover .stack-work-title { color: var(--ink); }
 .stack-cue { color: var(--ink-dim); font-size: 11px; margin-right: 4px; }
+/* Identity chip: the work's id rides every label — column entries,
+ * the stack directory, window heads. Quiet by design: identity is
+ * always present, never shouting over the label it guarantees. */
+.work-id {
+  color: var(--ink-dim); font-size: 11px; margin-left: 6px;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.stack-entry .work-id { margin-left: 8px; font-size: 10px; }
+.win-head .work-id { margin-left: 6px; }
 .stack-work-head {
   display: flex; justify-content: space-between; align-items: baseline;
   padding: 8px 12px 4px;
