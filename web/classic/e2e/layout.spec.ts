@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { openHash, connect, makeWorks, activeTitle } from "./helpers";
+import { openHash, connect, makeWorks, activeTitle, retireWorks } from "./helpers";
 
 test.describe("the reading session survives a reload", () => {
   test("a reload brings back the columns: works, order, the stack below, and the far column", async ({ page }) => {
@@ -128,5 +128,43 @@ test.describe("the reading session survives a reload", () => {
     const aIdx = titles.findIndex((t) => t.includes("AAA SORT FIRST"));
     expect(aIdx).toBeGreaterThanOrEqual(0);
     expect(zIdx).toBeGreaterThan(aIdx);
+  });
+
+  test("a work retired from the docuverse heals out of the saved layout", async ({ page }) => {
+    await connect(page);
+    const { a: retired, b: kept } = await makeWorks(
+      page,
+      { text: "RETIRE ME.\nborn only to be retired" },
+      { text: "KEEP ME.\nthe work that stays" },
+    );
+    await openHash(page, retired);
+    await openHash(page, kept);
+    await expect(page.locator("#pane-a .stack-work")).toHaveCount(2);
+    await expect(activeTitle(page, "a")).toContainText("KEEP ME");
+
+    // Retire the buried work server-side: read club, then edit club,
+    // to the system "empty" club (both clubs — edit implies read, so
+    // a read-only retirement stays fetchable by id and the layout
+    // would keep restoring the pane). The production docuverse was
+    // cleaned exactly this way; this spec pins the contract.
+    await retireWorks(page, [retired]);
+
+    // The reload: the saved layout still names the retired work, but
+    // fetching it now refuses — the tolerant reader skips it as a
+    // work gone since saving, and the healed layout is what the next
+    // render writes back.
+    await page.reload();
+    await connect(page);
+    await expect(page.locator("#pane-a .stack-work")).toHaveCount(1);
+    await expect(activeTitle(page, "a")).toContainText("KEEP ME");
+    await expect(page.locator("#pane-a")).not.toContainText("RETIRE ME");
+    await expect(page.locator("#library a[data-work]", { hasText: "RETIRE ME" })).toHaveCount(0);
+
+    // And it stays healed: a second reload restores the written-back
+    // layout, which no longer names the retired work at all.
+    await page.reload();
+    await connect(page);
+    await expect(page.locator("#pane-a .stack-work")).toHaveCount(1);
+    await expect(activeTitle(page, "a")).toContainText("KEEP ME");
   });
 });

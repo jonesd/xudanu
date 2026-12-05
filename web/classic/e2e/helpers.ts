@@ -74,6 +74,51 @@ export async function connect(page: Page): Promise<void> {
   await expect(page.locator("header .mark")).toContainText("Xudanu", { timeout: 15_000 });
 }
 
+/** Retire works from the docuverse the sanctioned way, from a fresh
+ *  public session (server-side only; the page's own session and
+ *  stacks are untouched): move the read club, then the edit club, to
+ *  the system "empty" club — a club no session can read or edit
+ *  through. BOTH clubs must move: edit implies read (the server's
+ *  read check falls through to the edit check), so a read-only
+ *  retirement stays fetchable by id and saved layouts keep
+ *  restoring the panes. Data-preserving; irreversible from a plain
+ *  session once done. */
+export async function retireWorks(page: Page, workIds: number[]): Promise<void> {
+  await page.evaluate(async (ids) => {
+    const ws = new WebSocket(`ws://${location.host}/xudanu?format=json&version=2`);
+    await new Promise<void>((res, rej) => {
+      ws.onopen = () => res();
+      ws.onerror = () => rej(new Error("ws connect failed"));
+    });
+    let id = 1;
+    const pending = new Map<number, { res: (v: unknown) => void; rej: (e: Error) => void }>();
+    ws.addEventListener("message", (ev) => {
+      const f = JSON.parse(ev.data);
+      if ((f.type === "response" || f.type === "error") && pending.has(f.id)) {
+        const p = pending.get(f.id)!;
+        pending.delete(f.id);
+        if (f.type === "error") p.rej(new Error(`${f.op}: ${f.message}`));
+        else p.res(f.value?.value ?? f.value);
+      }
+    });
+    const req = (op: string, payload: Record<string, unknown> = {}) =>
+      new Promise<unknown>((res, rej) => {
+        const i = id++;
+        pending.set(i, { res, rej });
+        ws.send(JSON.stringify({ v: 2, type: "request", id: i, op, payload }));
+        setTimeout(() => rej(new Error(`timeout: ${op}`)), 5000);
+      });
+    await req("session_connect");
+    await req("session_login_public");
+    const empty = (await req("club_id_by_name", { name: "empty" })) as number;
+    for (const wid of ids) {
+      await req("work_set_read_club", { work_id: wid, club_id: empty });
+      await req("work_set_edit_club", { work_id: wid, club_id: empty });
+    }
+    ws.close();
+  }, workIds);
+}
+
 /** Navigate to a work AFTER connecting, in-page: setting the hash
  *  fires the app's hashchange handler (a fragment-only page.goto can
  *  skip event dispatch under automation). */
