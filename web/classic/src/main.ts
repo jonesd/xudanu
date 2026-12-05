@@ -413,6 +413,29 @@ function peekStack(tag: Col): void {
   if (by > 0) scroll.scrollTo({ top: scroll.scrollTop + by, behavior: "smooth" });
 }
 
+/** A follow used to land the far work at the top of its column and
+ *  stop — in a long document the twin passage can sit many screens
+ *  below the fold, and the beam stretches off-canvas toward it.
+ *  Landing the READER on the twin is what completes the connection:
+ *  the far column centers the twin mark and pulses it, and the beam
+ *  (which chases every column scroll) redraws end to end. A
+ *  document-level end has no mark to land on; there the column
+ *  still peeks its newest line. */
+function revealTwin(tag: Col, workId: number, linkId: number): void {
+  const scroll = document.getElementById(`scroll-${tag}`);
+  // Scope to the far work's own card: the same link can render its
+  // origin-side mark in this column too (a work may stand in two
+  // columns) — the twin is the mark INSIDE the far end.
+  const twin = scroll?.querySelector<HTMLElement>(`.stack-work[data-work-id="${workId}"] mark[data-link~="${linkId}"]`);
+  if (!scroll || !twin) { peekStack(tag); return; }
+  const delta = twin.getBoundingClientRect().top - scroll.getBoundingClientRect().top
+    - (scroll.clientHeight - twin.offsetHeight) / 2;
+  scroll.scrollTo({ top: scroll.scrollTop + delta, behavior: "smooth" });
+  twin.classList.remove("flash-twin");
+  void twin.offsetWidth;
+  twin.classList.add("flash-twin");
+}
+
 /** Activate a specific work within a stack (by index). */
 let activeLink: LinkEntryClassic | null = null;
 let inspectLink: number | null = null;
@@ -1794,7 +1817,7 @@ async function follow(linkId: number, from: Col = "a", owner?: number): Promise<
   if (stackAt(target)[0]?.workId !== far) pushHist(far, target, l.link_id);
   appendToStack(target, p);
   render();
-  peekStack(target);
+  revealTwin(target, far, l.link_id);
   deckFocus(target);
   // An idempotent follow answers visibly: "already open" must
   // never read as "nothing happened", so the destination pulses.

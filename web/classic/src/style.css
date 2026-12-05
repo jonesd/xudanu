@@ -583,3 +583,13 @@ mark[data-link]:hover { filter: brightness(0.9); }
   100% { box-shadow: 0 0 0 0 transparent; }
 }
 .flash-dest { animation: dest-flash 1.1s ease-out; }
+
+/* Landing on the twin: the followed connection centers the far
+   mark in its column, and the mark itself pulses once — the eye
+   finds the passage, even one that sat many screens below the
+   fold. */
+@keyframes twin-flash {
+  0% { box-shadow: 0 0 0 3px var(--accent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+mark.flash-twin { animation: twin-flash 1.1s ease-out; }

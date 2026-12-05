@@ -1,12 +1,19 @@
 import { expect, type Page } from "@playwright/test";
 
 /** Wire-level helper: create scratch works and typed links through
- *  the same session the page uses. Returns created ids. */
+ *  the same session the page uses. Returns created ids. The link's
+ *  far end is document-level by default; pass `far` to make it
+ *  passage-to-passage (a mark on both ends — a twin). */
 export async function makeWorks(
   page: Page,
   a: { text: string },
   b: { text: string },
-  link?: { excerpt: string; start: number; end: number },
+  link?: {
+    excerpt: string;
+    start: number;
+    end: number;
+    far?: { excerpt: string; start: number; end: number };
+  },
 ): Promise<{ a: number; b: number; linkId?: number }> {
   return page.evaluate(async ({ a, b, link }) => {
     const ws = new WebSocket(`ws://${location.host}/xudanu?format=json&version=2`);
@@ -38,19 +45,20 @@ export async function makeWorks(
     const wb = (await req("work_create", { edition: { text: b.text } })) as number;
     let linkId: number | undefined;
     if (link) {
-      const ref = {
+      const mkRef = (work: number, r: { excerpt: string; start: number; end: number }) => ({
         kind: "single",
-        work_context: wa,
+        work_context: work,
         original_context: null,
         path_context: null,
-        excerpt: link.excerpt,
-        start_position: link.start,
-        end_position: link.end,
-      };
+        excerpt: r.excerpt,
+        start_position: r.start,
+        end_position: r.end,
+      });
       linkId = (await req("link_create", {
         origin: wa,
         destination: wb,
-        origin_ref: ref,
+        origin_ref: mkRef(wa, link),
+        ...(link.far ? { destination_ref: mkRef(wb, link.far) } : {}),
         link_types: [2],
       })) as number;
     }
