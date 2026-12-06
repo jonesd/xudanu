@@ -292,17 +292,30 @@ test.describe("windows posture — one window per work, however many connections
     // the three chips in the footer read as open
     await expect(page.locator("#win-center .chip[data-chip-link].open")).toHaveCount(3);
 
+    // the beams sit still by default — motion is a response, not
+    // ambience
+    await expect(page.locator("#beamfield animate")).toHaveCount(0);
+    await expect(page.locator("#beamfield path.lit")).toHaveCount(0);
+
     // a center mark whose far document is open joins and flashes
-    // that window — never a second copy
+    // that window — and its beam flows toward it while the rest dim
     await page.locator("#body-center mark[data-link]").first().click();
     await expect(page.locator(`#win-W${b}`)).toHaveClass(/flash/);
+    await expect(page.locator("#beamfield")).toHaveClass(/focused/);
+    await expect(page.locator("#beamfield path.lit:not(.rev)")).toHaveCount(1);
     await expect(page.locator(".win.sat")).toHaveCount(1);
 
     // a satellite mark whose far end is the CENTER flashes the
-    // center itself — the center never opens as a satellite copy
+    // center itself — the beam flows BACK toward it, in reverse
     await page.locator(".win.sat mark[data-link]").first().click();
     await expect(page.locator("#win-center")).toHaveClass(/flash/);
+    await expect(page.locator("#beamfield path.lit.rev")).toHaveCount(1);
     await expect(page.locator(".win.sat")).toHaveCount(1);
+
+    // the emphasis is brief — the stage returns to calm
+    await page.waitForTimeout(1900);
+    await expect(page.locator("#beamfield")).not.toHaveClass(/focused/);
+    await expect(page.locator("#beamfield path.lit")).toHaveCount(0);
   });
 
   test("a connection followed from a satellite joins the far work's existing window — never a second copy of it", async ({ page }) => {

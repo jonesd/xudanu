@@ -742,6 +742,7 @@ function paneHtml(tag: Col): string {
         ? "Click an underline, or search and click a result, to open a page here."
         : "Follow another connection or search for a third page.";
     return `<section class="pane ghost" id="pane-${tag}">
+      <div class="col-label">${tag.toUpperCase()}</div>
       <div class="pane-head"><h2 class="quiet">—</h2></div>
       <div class="pane-scroll"><p class="quiet">${hint}</p></div>
     </section>`;
@@ -805,8 +806,10 @@ function paneHtml(tag: Col): string {
 
   const focused = !isEditingHere && focusPane === tag ? " focused" : "";
   const countLabel = `${stack.length} ${stack.length === 1 ? "work" : "works"}`;
+  const letter = tag.toUpperCase();
   return `<section class="pane${focused}" id="pane-${tag}">
-    <button class="stack-count" id="stack-count-${tag}" data-stack-list="${tag}" title="what's in this column — click to list and jump">${countLabel} ⌄</button>${openStackList === tag ? stackListHtml(tag, stack) : ""}
+    <div class="col-label">${letter}</div>
+    <button class="stack-count" id="stack-count-${tag}" data-stack-list="${tag}" title="what's in column ${letter} — click to list and jump">${countLabel} ⌄</button>${openStackList === tag ? stackListHtml(tag, stack) : ""}
     <div class="pane-scroll" id="scroll-${tag}">
       <div class="searchhl-layer" id="searchhl-${tag}"></div>
       <div class="heldhl-layer" id="heldhl-${tag}"></div>

@@ -167,4 +167,23 @@ test.describe("the reading session survives a reload", () => {
     await expect(page.locator("#pane-a .stack-work")).toHaveCount(1);
     await expect(activeTitle(page, "a")).toContainText("KEEP ME");
   });
+
+  test("the columns carry their letters — A, B, C — so the app's spoken references resolve", async ({ page }) => {
+    await connect(page);
+    const { a } = await makeWorks(
+      page,
+      { text: "LETTERED WORK.\nsome passage to read" },
+      { text: "LETTERED FAR.\nthe far end" },
+    );
+    await openHash(page, a);
+    await expect(activeTitle(page, "a")).toContainText("LETTERED WORK");
+
+    // the pairing tooltip and the kind-hover panel both speak of
+    // "column A/B/C"; the columns themselves must name themselves
+    await expect(page.locator("#pane-a .col-label")).toHaveText("A");
+    await expect(page.locator("#pane-b .col-label")).toHaveText("B");
+    await expect(page.locator("#pane-c .col-label")).toHaveText("C");
+    // the column's own affordances use the same vocabulary
+    await expect(page.locator("#stack-count-a")).toHaveAttribute("title", /column A/);
+  });
 });

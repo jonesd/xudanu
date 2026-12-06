@@ -64,6 +64,8 @@ export class WindowsView {
   private zTop = 10;
   private editText: string | null = null;
   private cleanupFns: (() => void)[] = [];
+  private beamFocus: { ids: number[]; key: string } | null = null;
+  private beamFocusTimer = 0;
 
   constructor(
     root: HTMLElement,
@@ -88,6 +90,8 @@ export class WindowsView {
   destroy(): void {
     this.cleanupFns.forEach((f) => f());
     this.cleanupFns = [];
+    clearTimeout(this.beamFocusTimer);
+    this.beamFocus = null;
     this.root.innerHTML = "";
   }
 
@@ -454,6 +458,7 @@ export class WindowsView {
     const far = this.farEndOf(l, src.workId);
     if (far === null) return;
     if (far === this.center?.workId) {
+      this.lightBeamFor(l, fromKey);
       this.flashCenter(l);
       return;
     }
@@ -463,10 +468,51 @@ export class WindowsView {
         existing.conns.push({ link: l, fromKey });
         this.build();
       }
+      this.lightBeamFor(l, fromKey);
       this.flash(existing, l);
       return;
     }
+    this.lightBeamFor(l, fromKey);
     await this.addSat(fromKey, l);
+  }
+
+  /** Light the beam of a followed connection: its dashes flow toward
+   *  the far end from where the reader clicked, the other beams dim,
+   *  and after a beat the stage returns to calm. Motion always means
+   *  "this one", never ambient. */
+  private lightBeamFor(link: LinkEntryClassic, key: string): void {
+    this.beamFocus = { ids: [link.link_id], key };
+    this.applyBeamFocus();
+    clearTimeout(this.beamFocusTimer);
+    this.beamFocusTimer = window.setTimeout(() => {
+      this.beamFocus = null;
+      this.beamFocusTimer = 0;
+      this.applyBeamFocus();
+    }, 1600);
+  }
+
+  /** Re-apply the current beam focus to the drawn paths — beams
+   *  redraw on scroll, drag and resize, and the emphasis must
+   *  survive that. */
+  private applyBeamFocus(): void {
+    const svg = this.root.querySelector<SVGSVGElement>("#beamfield");
+    if (!svg) return;
+    const f = this.beamFocus;
+    svg.classList.toggle("focused", !!f);
+    svg.querySelectorAll<SVGPathElement>("path[data-link]").forEach((p) => {
+      const id = Number(p.dataset.link);
+      const lit = !!f && f.ids.includes(id);
+      p.classList.toggle("lit", lit);
+      if (!lit) {
+        p.classList.remove("rev");
+        return;
+      }
+      // the flow points away from the window the reader clicked: a
+      // beam's path runs source → satellite, so a click at its far
+      // end runs the dashes the other way
+      const conn = this.sats.flatMap((s) => s.conns).find((c) => c.link.link_id === id);
+      p.classList.toggle("rev", !!conn && conn.fromKey !== f!.key);
+    });
   }
 
   /** The center is always on stage — a connection leading back to it
@@ -634,16 +680,17 @@ export class WindowsView {
         }
         if (this.paper()) {
           const ink = "#1d1a15";
-          paths += `<path d="M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${ink}" stroke-width="1"/>`;
+          paths += `<path data-link="${l.link_id}" d="M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${ink}" stroke-width="1"/>`;
           paths += `<path d="${this.crinkle(x1, y1, x2 - x1, y2 - y1)}" fill="none" stroke="${ink}" stroke-width="1"/>`;
           paths += `<path d="${this.crinkle(x2, y2, x1 - x2, y1 - y2)}" fill="none" stroke="${ink}" stroke-width="1"/>`;
         } else {
           const mid = (x1 + x2) / 2;
           const c = typeColor((l.link_types ?? [0])[0]);
-          paths += `<path d="M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}" fill="none" stroke="${c}" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.85"><animate attributeName="stroke-dashoffset" from="18" to="0" dur="1.2s" repeatCount="indefinite"/></path>`;
+          paths += `<path data-link="${l.link_id}" d="M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}" fill="none" stroke="${c}" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.85"/>`;
         }
       }
     }
     svg.innerHTML = paths;
+    this.applyBeamFocus();
   }
 }
