@@ -3,16 +3,27 @@
 //! logs, key rotation chain, and (optionally, per work) provenance
 //! signature and transclusion-hash checks.
 //!
-//! Usage: xudanu-verify <data-dir> [--work <id>...]
+//! FR-171 adds offline receipt verification: `--receipt` checks a
+//! saved attest_span attestation against a pinned key — no server,
+//! no data dir.
 //!
-//! Exit 0 when every check passes, 1 otherwise. Report is printed as
-//! JSON on stdout; diagnostics go to stderr.
+//! Usage:
+//!   xudanu-verify <data-dir> [--work <id>...]
+//!   xudanu-verify --receipt <saved.json> --key <hex64> [--text <quote>]
+//!
+//! The receipt file may be the whole attest_span response (it
+//! carries `attestation` and `text`) or the bare attestation
+//! object. Exit 0 when every check passes, 1 otherwise. Report is
+//! printed as JSON on stdout; diagnostics go to stderr.
 
 use std::path::Path;
 
 fn main() {
     let mut data_dir: Option<String> = None;
     let mut works: Vec<u64> = Vec::new();
+    let mut receipt_path: Option<String> = None;
+    let mut key_hex: Option<String> = None;
+    let mut text: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -23,17 +34,69 @@ fn main() {
                     std::process::exit(2);
                 }
             },
-            other if data_dir.is_none() => data_dir = Some(other.to_string()),
+            "--receipt" => match args.next() {
+                Some(p) => receipt_path = Some(p),
+                None => {
+                    eprintln!("--receipt requires a file path");
+                    std::process::exit(2);
+                }
+            },
+            "--key" => match args.next() {
+                Some(k) => key_hex = Some(k),
+                None => {
+                    eprintln!("--key requires a 64-hex-char Ed25519 verifying key");
+                    std::process::exit(2);
+                }
+            },
+            "--text" => match args.next() {
+                Some(t) => text = Some(t),
+                None => {
+                    eprintln!("--text requires a value");
+                    std::process::exit(2);
+                }
+            },
+            other if data_dir.is_none() && other.starts_with(|c: char| c != '-') => {
+                data_dir = Some(other.to_string())
+            }
             other => {
                 eprintln!("unknown argument: {}", other);
                 std::process::exit(2);
             }
         }
     }
+
+    // FR-171: receipt mode — fully offline, no data dir, no server.
+    if let Some(path) = receipt_path {
+        let key = match key_hex {
+            Some(k) => k,
+            None => {
+                eprintln!("--receipt requires --key <hex64> (pin the server's verifying key)");
+                std::process::exit(2);
+            }
+        };
+        let file = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            eprintln!("cannot read {}: {}", path, e);
+            std::process::exit(2);
+        });
+        let value: serde_json::Value = serde_json::from_str(&file).unwrap_or_else(|e| {
+            eprintln!("{} is not valid JSON: {}", path, e);
+            std::process::exit(2);
+        });
+        let report = xudanu::server::mcp::verify_receipt_value(&value, &key, text.as_deref());
+        let ok = report["ok"].as_bool().unwrap_or(false);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string())
+        );
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
     let data_dir = match data_dir {
         Some(dir) => dir,
         None => {
-            eprintln!("usage: xudanu-verify <data-dir> [--work <id>...]");
+            eprintln!(
+                "usage: xudanu-verify <data-dir> [--work <id>...]\n       xudanu-verify --receipt <saved.json> --key <hex64> [--text <quote>]"
+            );
             std::process::exit(2);
         }
     };

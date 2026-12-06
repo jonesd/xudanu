@@ -5660,6 +5660,22 @@ fn dispatch_inner_read(
             let ed = srv.work_edition(work_id)?;
             Ok(ResponseValue::Edition(EditionPayload::from_edition(&ed)))
         }
+        WireRequest::NotarizeRange {
+            work_id,
+            char_start,
+            char_end,
+        } => {
+            // FR-171: server-signed passage proof over the wire. The
+            // server signs what IS — it re-reads the current edition
+            // and notarizes that state, never client-asserted
+            // content. Read-only: fits the immutable read dispatch.
+            srv.ensure_can_read(session_id, work_id)?;
+            let n =
+                srv.notarize_range(session_id, work_id, char_start as usize, char_end as usize)?;
+            Ok(ResponseValue::Json(
+                crate::edition::notarize::RangeNotarization::to_json(&n),
+            ))
+        }
         WireRequest::WorkIsGrabbed { work_id } => {
             let grabbed = srv.work_is_grabbed(work_id)?;
             Ok(ResponseValue::Boolean(grabbed))

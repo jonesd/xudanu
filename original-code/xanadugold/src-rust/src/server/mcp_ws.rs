@@ -230,6 +230,34 @@ pub fn extract_value(resp: &Value) -> Value {
     }
 }
 
+/// FR-171: pull the Ed25519 verifying key out of a
+/// crypto_get_public_key wire response (verifying_key arrives as a
+/// JSON array of bytes).
+fn wire_verifying_key(key_resp: &Value) -> Option<ed25519_dalek::VerifyingKey> {
+    let arr = key_resp.get("verifying_key")?.as_array()?;
+    if arr.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (i, b) in arr.iter().enumerate() {
+        bytes[i] = b.as_u64()? as u8;
+    }
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()
+}
+
+/// FR-171: the same key as hex (the TOFU convenience form).
+fn wire_verifying_key_hex(key_resp: &Value) -> Option<String> {
+    let arr = key_resp.get("verifying_key")?.as_array()?;
+    if arr.len() != 32 {
+        return None;
+    }
+    Some(
+        arr.iter()
+            .map(|b| format!("{:02x}", b.as_u64().unwrap_or(0)))
+            .collect(),
+    )
+}
+
 /// Remote implementation of the FR-141 tool set over wire ops.
 /// Mirrors the JSON shapes produced by the local implementation in
 /// mcp.rs so MCP clients see identical results either way.
@@ -328,7 +356,7 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
                 Some(rev) => format!("xudanu://work/{}?rev={}#span={},{}", work, rev, start, end),
                 None => format!("xudanu://work/{}#span={},{}", work, start, end),
             };
-            Ok(json!({
+            let mut result = json!({
                 "work_id": work,
                 "revision": revision,
                 "start": start,
@@ -336,6 +364,140 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
                 "content_hash": content_hash,
                 "uri": uri,
                 "text": slice
+            });
+            // FR-171: fresh remote reads carry the same
+            // server-signed receipt as the local path. The server
+            // (which holds the key) notarizes; this relay just
+            // carries it — and guards the pairing.
+            if revision.is_none() {
+                let resp = extract_value(&ws.request(
+                    "notarize_range",
+                    Some(json!({"work_id": work, "char_start": start, "char_end": end})),
+                )?);
+                let n = crate::edition::notarize::RangeNotarization::from_json(&resp)
+                    .map_err(|e| format!("server returned an invalid receipt: {}", e))?;
+                if !n.verify_excerpt(&slice) {
+                    return Err("server receipt does not match the returned span".to_string());
+                }
+                result["attestation"] = resp;
+            }
+            Ok(result)
+        }
+        "attest_span" => {
+            // FR-171: the dedicated quoting read, remote path. The
+            // RUNNING server re-reads the span and signs what IS;
+            // this client only relays text + receipt and guards
+            // that they pair.
+            let work = work_arg(args)?;
+            let start = args
+                .get("start")
+                .and_then(|v| v.as_u64())
+                .ok_or("missing start")? as usize;
+            let end = args
+                .get("end")
+                .and_then(|v| v.as_u64())
+                .ok_or("missing end")? as usize;
+            if args.get("revision").is_some() {
+                return Err(
+                    "attest_span attests the work's current state; pinned revisions are not \
+                     notarizable — use read_span for revision-pinned reads"
+                        .to_string(),
+                );
+            }
+            if start >= end {
+                return Err(format!("invalid span [{}, {})", start, end));
+            }
+            let edition_resp =
+                extract_value(&ws.request("work_get_edition", Some(json!({"work_id": work})))?);
+            let text = extract_edition_text(&edition_resp)?;
+            let total = text.chars().count();
+            if end > total {
+                return Err(format!(
+                    "span [{}, {}) out of bounds: work has {} chars",
+                    start, end, total
+                ));
+            }
+            let slice: String = text.chars().skip(start).take(end - start).collect();
+            let content_hash = blake3::hash(slice.as_bytes()).to_hex().to_string();
+            let receipt = extract_value(&ws.request(
+                "notarize_range",
+                Some(json!({"work_id": work, "char_start": start, "char_end": end})),
+            )?);
+            let n = crate::edition::notarize::RangeNotarization::from_json(&receipt)
+                .map_err(|e| format!("server returned an invalid receipt: {}", e))?;
+            if !n.verify_excerpt(&slice) {
+                return Err("server receipt does not match the returned span".to_string());
+            }
+            // TOFU convenience: fetch the verifying key so the
+            // artifact is self-contained. The strong path is
+            // pre-pinning from /.well-known/xudanu-server.json.
+            let key_resp = extract_value(&ws.request("crypto_get_public_key", None)?);
+            let server_id = wire_verifying_key_hex(&key_resp);
+            let mut result = json!({
+                "work_id": work,
+                "start": start,
+                "end": end,
+                "content_hash": content_hash,
+                "uri": format!("xudanu://work/{}#span={},{}", work, start, end),
+                "text": slice,
+                "attestation": receipt,
+            });
+            if let Some(sid) = server_id {
+                result["server_id"] = json!(sid);
+            }
+            Ok(result)
+        }
+        "verify_receipt" => {
+            // FR-171: in-band receipt check over the wire. The key
+            // comes from the server itself — circular, labeled
+            // honestly; the independent path is xudanu-verify
+            // --receipt with a pinned key.
+            let receipt = args.get("receipt").cloned().ok_or("missing receipt")?;
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let n = crate::edition::notarize::RangeNotarization::from_json(&receipt)
+                .map_err(|e| format!("invalid receipt: {}", e))?;
+            let key_resp = extract_value(&ws.request("crypto_get_public_key", None)?);
+            let signature_valid = match wire_verifying_key(&key_resp) {
+                Some(vk) => n.verify_signature(&vk),
+                None => {
+                    return Err("could not fetch the server's verifying key".to_string());
+                }
+            };
+            let excerpt_matches = match &text {
+                Some(t) => Some(n.verify_excerpt(t)),
+                None => None,
+            };
+            // Live state: compare the current span content against
+            // the receipt's excerpt hash (the quoted text question).
+            let live_state = match ws
+                .request("work_get_edition", Some(json!({"work_id": n.work_id})))
+            {
+                Ok(resp) => match extract_edition_text(&extract_value(&resp)) {
+                    Ok(current) => {
+                        let chars: Vec<char> = current.chars().collect();
+                        let unchanged =
+                            n.char_start < chars.len() && n.char_end <= chars.len() && {
+                                let now: String = chars[n.char_start..n.char_end].iter().collect();
+                                crate::edition::notarize::excerpt_hash(&now) == n.excerpt_hash
+                            };
+                        json!({"checked": true, "unchanged": unchanged})
+                    }
+                    Err(e) => json!({"checked": false, "reason": e}),
+                },
+                Err(e) => json!({"checked": false, "reason": e}),
+            };
+            Ok(json!({
+                "work_id": n.work_id,
+                "char_start": n.char_start,
+                "char_end": n.char_end,
+                "timestamp": n.timestamp,
+                "signature_valid": signature_valid,
+                "excerpt_matches": excerpt_matches,
+                "live_state": live_state,
+                "note": "signature is checked in-band against the key this server supplied; for independent verification pin the key and run xudanu-verify --receipt offline. A stale receipt reports its state honestly: true at the notarized timestamp, live_state.unchanged=false."
             }))
         }
         "find_backlinks" => {

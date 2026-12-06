@@ -1,0 +1,19 @@
+{
+  "attestation": {
+    "char_end": 5,
+    "char_start": 0,
+    "excerpt_hash": "571e4524404ac473595757898808c8c5a96157a0f7dff43eacd6db166a62d3b2",
+    "range_crum": "5ec5b1182ea7d05ffd980c7865e9d45c026185c6f081862b7961d1bb963f3511",
+    "root_crum": "edc05cf2bbeb7daf24004006d56ff349383f012261857602b8bd3037d0d332d0",
+    "signature": "0f20fd83721e097548eee112019c19055a43d9bc77c27a0705e2a0b8dd148beb7418a81a3121de08b79a4f718375b02cdefb60726acbb86f8d18359392ad700a",
+    "timestamp": 1796577788,
+    "work_id": 1004
+  },
+  "content_hash": "644a9bc57c6063e2ba4028fa73ed585170ae7db8ac7723d32be49c021a0225f5",
+  "end": 5,
+  "server_id": "69ceb19a1443f39484c45368451689d8fedca3ad796bd428b4d6eef057aca7a1",
+  "start": 0,
+  "text": "alpha",
+  "uri": "xudanu://work/1004#span=0,5",
+  "work_id": 1004
+}

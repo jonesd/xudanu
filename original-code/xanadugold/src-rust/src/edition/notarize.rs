@@ -119,6 +119,99 @@ impl RangeNotarization {
             None => false,
         }
     }
+
+    /// FR-171: portable JSON form. Fixed schema, all byte fields
+    /// hex-encoded — any third-party verifier can re-derive the
+    /// signed bytes from this shape without xudanu code (the
+    /// canonical signed bytes are `notarization_payload`, whose
+    /// field order mirrors this struct). The signature does NOT
+    /// cover the JSON itself; it covers the payload these fields
+    /// name.
+    #[cfg(feature = "serde")]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "work_id": self.work_id,
+            "char_start": self.char_start as u64,
+            "char_end": self.char_end as u64,
+            "range_crum": hex_encode(&self.range_crum),
+            "root_crum": hex_encode(&self.root_crum),
+            "excerpt_hash": hex_encode(&self.excerpt_hash),
+            "signature": hex_encode(&self.signature),
+            "timestamp": self.timestamp,
+        })
+    }
+
+    /// FR-171: parse the portable JSON form. Strict: wrong-length
+    /// hex, missing fields, or non-numeric values are errors, not
+    /// silent defaults — a malformed receipt must never verify.
+    #[cfg(feature = "serde")]
+    pub fn from_json(v: &serde_json::Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "receipt must be a JSON object".to_string())?;
+        let work_id = v
+            .get("work_id")
+            .and_then(|x| x.as_u64())
+            .ok_or("receipt missing numeric work_id")?;
+        let char_start = v
+            .get("char_start")
+            .and_then(|x| x.as_u64())
+            .ok_or("receipt missing numeric char_start")? as usize;
+        let char_end = v
+            .get("char_end")
+            .and_then(|x| x.as_u64())
+            .ok_or("receipt missing numeric char_end")? as usize;
+        let range_crum = obj
+            .get("range_crum")
+            .and_then(|x| x.as_str())
+            .ok_or("receipt missing range_crum hex")?;
+        let root_crum = obj
+            .get("root_crum")
+            .and_then(|x| x.as_str())
+            .ok_or("receipt missing root_crum hex")?;
+        let excerpt_hash = obj
+            .get("excerpt_hash")
+            .and_then(|x| x.as_str())
+            .ok_or("receipt missing excerpt_hash hex")?;
+        let signature = obj
+            .get("signature")
+            .and_then(|x| x.as_str())
+            .ok_or("receipt missing signature hex")?;
+        let timestamp = v
+            .get("timestamp")
+            .and_then(|x| x.as_u64())
+            .ok_or("receipt missing numeric timestamp")?;
+        Ok(RangeNotarization {
+            work_id,
+            char_start,
+            char_end,
+            range_crum: hex_decode(range_crum)?,
+            root_crum: hex_decode(root_crum)?,
+            excerpt_hash: hex_decode(excerpt_hash)?,
+            signature: hex_decode(signature)?,
+            timestamp,
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+#[cfg(feature = "serde")]
+fn hex_decode<const N: usize>(s: &str) -> Result<[u8; N], String> {
+    let bytes = s.as_bytes();
+    if bytes.len() != N * 2 {
+        return Err(format!("expected {} hex chars, got {}", N * 2, bytes.len()));
+    }
+    let mut out = [0u8; N];
+    for (i, chunk) in bytes.chunks(2).enumerate() {
+        let hi = (chunk[0] as char).to_digit(16).ok_or("invalid hex")? as u8;
+        let lo = (chunk[1] as char).to_digit(16).ok_or("invalid hex")? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -178,5 +271,61 @@ mod tests {
         let mut m = base.clone();
         m.timestamp = 43;
         assert_ne!(p0, notarization_payload(&m));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn json_roundtrip_preserves_every_field() {
+        let n = RangeNotarization {
+            work_id: 0xdeadbeef,
+            char_start: 3,
+            char_end: 9,
+            range_crum: [0xab; 32],
+            root_crum: [0xcd; 32],
+            excerpt_hash: [0xef; 32],
+            signature: [0x12; 64],
+            timestamp: 1_700_000_000,
+        };
+        let v = n.to_json();
+        let back = RangeNotarization::from_json(&v).unwrap();
+        assert_eq!(n, back);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn json_rejects_malformed_receipts() {
+        // Missing field.
+        let mut v = RangeNotarization {
+            work_id: 1,
+            char_start: 0,
+            char_end: 5,
+            range_crum: [1; 32],
+            root_crum: [2; 32],
+            excerpt_hash: [3; 32],
+            signature: [4; 64],
+            timestamp: 42,
+        }
+        .to_json();
+        v.as_object_mut().unwrap().remove("signature");
+        assert!(RangeNotarization::from_json(&v).is_err());
+        // Wrong-length hex (tamper truncation).
+        let mut v = RangeNotarization {
+            work_id: 1,
+            char_start: 0,
+            char_end: 5,
+            range_crum: [1; 32],
+            root_crum: [2; 32],
+            excerpt_hash: [3; 32],
+            signature: [4; 64],
+            timestamp: 42,
+        }
+        .to_json();
+        v["range_crum"] = serde_json::json!("0123");
+        assert!(RangeNotarization::from_json(&v).is_err());
+        // Non-hex characters.
+        v["range_crum"] = serde_json::json!("zz".repeat(32));
+        assert!(RangeNotarization::from_json(&v).is_err());
+        // Non-object root.
+        assert!(RangeNotarization::from_json(&serde_json::json!("nope")).is_err());
     }
 }

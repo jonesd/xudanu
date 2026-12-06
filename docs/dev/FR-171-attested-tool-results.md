@@ -1,8 +1,10 @@
 # FR-171: Attested Tool Results — Every MCP Read Proves Itself
 
 - **ID:** FR-171
-- **Status:** Proposed (drafted 2026-12-06; design settled by code
-  recon + standards review same day — see Design, Standards posture)
+- **Status:** Implemented (2026-12-06) — both MCP paths, offline CLI
+  verification, wire op, fixtures; suites green; live-proven with
+  the real binaries (see What shipped). Remaining: deploy to a
+  running server; adoption by remaining read tools.
 - **Parent:** FR-141 (Docuverse MCP server), FR-160 (MCP read-surface
   batch)
 - **Lineage:** FR-157 (endorsement trust fabric — dormant), FR-61
@@ -119,11 +121,16 @@ route that needs neither the document nor the data dir.
    path). Rotation proofs already exist (`key_history`), so pinning
    survives rotation.
 
-4. **Domain separation.** The signed payload is tagged by context
-   (`xudanu/attestation/v1`, tool name, work, revision, span) before
-   hashing, so a receipt minted for `attest_span` cannot be replayed
-   as a `read_span` or `search_works` result. The one genuinely
-   subtle spot; gets a dedicated fixture (cross-tool confusion).
+4. **Self-describing receipts (domain separation, as shipped).**
+   The receipt's claim is exactly its fields — work, span, root
+   crum, excerpt hash, timestamp — and never mentions the minting
+   tool, so cross-tool replay cannot inflate a claim: a receipt
+   minted for `attest_span` proves only "work W, chars [s,e), this
+   state," and nothing about search results or anything else.
+   Separation from every other crum use is `NOTARIZATION_DOMAIN`
+   (`xudanu-notarization-v1`, unchanged — pre-existing receipts
+   stay valid). Span-specificity is tested: a receipt for [0,5)
+   fails the excerpt check for any other text.
 
 5. **State honesty.** A stale receipt is not rejected, it reports
    its state: "true at revision R." Verification states exactly
@@ -184,6 +191,48 @@ FR adopts, so xudanu receipts map onto whatever lands.
 via the existing `sign.rs` wrapper; BLAKE3; W3C PROV-JSON (already
 exported — the receipt's semantic home); C2PA as the asset-level
 complement (per the claims-doc landscape).
+
+## What shipped (2026-12-06)
+
+- **`attest_span` tool, both paths** — the quoting read: verbatim
+  slice, BLAKE3 `content_hash`, uri, the signed `RangeNotarization`
+  as `attestation`, and `server_id` (the verifying key hex, for
+  TOFU; pre-pin from `/.well-known/xudanu-server.json` for the
+  strong path). The server signs what IS: it re-reads the span at
+  response time; both paths guard that the returned text pairs with
+  the receipt (`verify_excerpt`).
+- **`read_span` carries the receipt on fresh reads** (the current
+  state is what a receipt can attest); revision-pinned reads stay
+  unattested — honest, and `attest_span` refuses a `revision`
+  argument outright.
+- **`verify_receipt` tool, both paths** — signature, excerpt, and
+  live-state report, with the in-band circularity labeled in the
+  tool description. Stale receipts report state, not failure.
+- **`xudanu-verify --receipt <file> --key <hex>`** — the strong
+  path: fully offline, no server, no data dir. Accepts the whole
+  attest_span response (embedded text) or a bare receipt. Exit
+  0/1, JSON report.
+- **`notarize_range` wire op** (`0x1e05`, contract pin updated) so
+  remote MCP clients reach the same receipts; read-only dispatch;
+  `notarize_range` is now `&self` (it never mutated).
+- **Key surfacing**: the stdio `initialize` response's `serverInfo`
+  gains `verifying_key` (local: from the server; remote: fetched
+  over the wire via `crypto_get_public_key`).
+- **Receipt JSON form** on `RangeNotarization` (`to_json` /
+  `from_json`, strict parse — malformed receipts never verify).
+- **Fixtures**: `tests/attestation-fixtures/mcp-receipt-valid.json`
+  (+ pinned `.key`) and `mcp-receipt-forged.json`, generated from a
+  real run by an ignored generator test; a consumer test pins the
+  receipt contract in CI.
+- **Live proof, real binaries**: fresh data dir → `xudanu-mcp`
+  creates a work and attests a span over stdio → the saved response
+  verifies offline (`xudanu-verify --receipt`, exit 0) → a
+  one-character tampered quote fails the excerpt check (exit 1) →
+  a wrong pinned key fails the signature. Remote path proven by
+  `tests/mcp_ws.rs` against a real Axum + WebSocket server.
+
+Suites: lib 3900/3900, integration 349/349, mcp_ws 3/3,
+wire_contract, wire_doc, transport_sweep all green.
 
 ## Claims (honest, per the claim-strength discipline)
 

@@ -10789,7 +10789,7 @@ impl Server {
     /// (excerpt hash) and THAT it was in the work at this state
     /// (range crum recomputes against the edition).
     pub fn notarize_range(
-        &mut self,
+        &self,
         session_id: SessionId,
         work_be_id: BeId,
         char_start: usize,

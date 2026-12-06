@@ -136,6 +136,90 @@ fn remote_read_tools_roundtrip() {
         serde_json::json!({"source": first}),
     );
     assert_eq!(filtered["total"], 0);
+
+    // FR-171: fresh remote reads carry the server-signed receipt —
+    // same shape as the local path.
+    assert!(
+        span["attestation"].is_object(),
+        "fresh remote read_span carries attestation"
+    );
+}
+
+#[test]
+fn remote_attest_span_verifies_offline() {
+    let live = start_live_server();
+    let mut target = remote_target(&live.addr, false);
+
+    // The remote initialize handshake surfaces the verifying key
+    // (fetched from the running server over the wire).
+    let resp = handle_message(
+        &mut target,
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+    )
+    .unwrap();
+    let init: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    let wire_key = init["result"]["serverInfo"]["verifying_key"].as_str();
+    assert!(
+        wire_key.is_some(),
+        "remote initialize carries verifying_key"
+    );
+
+    let gamma = call(
+        &mut target,
+        "search_works",
+        serde_json::json!({"query": "gamma", "max_results": 5}),
+    );
+    let first = gamma["results"][0]["work_id"].as_u64().unwrap();
+
+    let attested = call(
+        &mut target,
+        "attest_span",
+        serde_json::json!({"work": first, "start": 0, "end": 5}),
+    );
+    assert_eq!(attested["text"], "alpha");
+    let key = attested["server_id"].as_str().expect("server_id present");
+    assert_eq!(Some(key), wire_key, "attest key == initialize key");
+    assert!(attested["attestation"].is_object());
+
+    // The receipt verifies OFFLINE — no server, no data dir — via
+    // the same public path xudanu-verify --receipt uses.
+    let report = xudanu::server::mcp::verify_receipt_value(&attested, key, None);
+    assert!(report["ok"].as_bool().unwrap(), "report: {}", report);
+    assert!(report["signature_valid"].as_bool().unwrap());
+    assert!(report["excerpt_matches"].as_bool().unwrap());
+
+    // A tampered quote fails the excerpt check.
+    let mut tampered = attested.clone();
+    tampered["text"] = serde_json::json!("alphX");
+    let report = xudanu::server::mcp::verify_receipt_value(&tampered, key, None);
+    assert!(!report["ok"].as_bool().unwrap());
+    assert!(!report["excerpt_matches"].as_bool().unwrap());
+
+    // In-band verify_receipt works over the wire too, and reports
+    // the live state.
+    let in_band = call(
+        &mut target,
+        "verify_receipt",
+        serde_json::json!({"receipt": attested["attestation"].clone(), "text": "alpha"}),
+    );
+    assert!(in_band["signature_valid"].as_bool().unwrap());
+    assert!(in_band["excerpt_matches"].as_bool().unwrap());
+    assert!(in_band["live_state"]["checked"].as_bool().unwrap());
+    assert!(in_band["live_state"]["unchanged"].as_bool().unwrap());
+
+    // Revision pinning is honestly refused.
+    let frame = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "attest_span", "arguments": {"work": first, "start": 0, "end": 5, "revision": 0}}
+    });
+    let resp = handle_message(&mut target, &frame.to_string()).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    assert!(
+        v["result"]["isError"].as_bool().unwrap_or(false),
+        "revision-pinned attest must error"
+    );
+    let err_text = v["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(err_text.contains("current state"), "got: {}", err_text);
 }
 
 #[test]

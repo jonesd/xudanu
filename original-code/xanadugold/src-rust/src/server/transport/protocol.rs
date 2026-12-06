@@ -154,6 +154,9 @@ pub enum OperationCode {
 
     WorkCreate,
     WorkGetEdition,
+    /// FR-171: server-signed range notarization over the wire, so
+    /// remote MCP clients can obtain attestations. Read-only.
+    NotarizeRange,
     WorkRevise,
     WorkGrab,
     WorkRelease,
@@ -828,6 +831,7 @@ impl OperationCode {
         (0x1e02, OperationCode::MigrateCompoundToInline),
         (0x1e03, OperationCode::ElementRemoveTransclusion),
         (0x1e04, OperationCode::AttributionQueryResolved),
+        (0x1e05, OperationCode::NotarizeRange),
         (0x0d01, OperationCode::AttributionQuery),
         (0x0d02, OperationCode::AttributionVerify),
         (0x0d03, OperationCode::AttributionLogStatus),
@@ -1054,6 +1058,12 @@ pub enum WireRequest {
     },
     WorkGetEdition {
         work_id: BeId,
+    },
+    /// FR-171: notarize a char range of a work's current state.
+    NotarizeRange {
+        work_id: BeId,
+        char_start: u64,
+        char_end: u64,
     },
     WorkRevise {
         work_id: BeId,
@@ -2485,6 +2495,7 @@ impl WireRequest {
             self,
             Self::SessionConnect
                 | Self::WorkGetEdition { .. }
+                | Self::NotarizeRange { .. }
                 | Self::TranslateCapabilities
                 | Self::WorkIsGrabbed { .. }
                 | Self::WorkGrabber { .. }
