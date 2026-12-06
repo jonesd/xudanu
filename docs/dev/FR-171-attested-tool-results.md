@@ -1,7 +1,8 @@
 # FR-171: Attested Tool Results — Every MCP Read Proves Itself
 
 - **ID:** FR-171
-- **Status:** Proposed (drafted 2026-12-06)
+- **Status:** Proposed (drafted 2026-12-06; design settled by code
+  recon + standards review same day — see Design, Standards posture)
 - **Parent:** FR-141 (Docuverse MCP server), FR-160 (MCP read-surface
   batch)
 - **Lineage:** FR-157 (endorsement trust fabric — dormant), FR-61
@@ -73,35 +74,116 @@ responses just don't carry it yet. This FR attaches it.
 - 23 MCP read tools on both paths (local data-dir, remote WS), per
   FR-159/160
 
-## Design sketch
+## Design (settled by code recon + standards review, 2026-12-06)
 
-1. **Attested response envelopes.** Read tools return, alongside
-   content, an `attestation` object: work id, span/revision state,
-   BLAKE3 of the returned content, the notarization-style receipt,
-   and the server's signature over the whole envelope. Start with
-   `read_span` — the hash half already ships there, so the envelope
-   is purely additive — then `read_work` and `search_works` (the
-   tools whose output gets quoted); the envelope type is shared so
-   the remaining read tools can adopt it one commit at a time.
+The envelope already exists: `RangeNotarization` (notarize.rs) —
+canonical `notarization_payload`, `verify_excerpt`,
+`verify_signature`, `verify_against_edition`. This FR is a joining
+move: produce notarizations at the MCP layer, and give verifiers a
+route that needs neither the document nor the data dir.
 
-2. **Independent verification, two routes.**
-   - `xudanu-verify --response <saved.json> --key <pinned.pub>`:
-     verifies a saved response offline — no server, no data dir.
-     This is the strong path.
-   - An MCP `verify_attestation` tool for in-band convenience,
-     labeled honestly as convenience — in-band verification of the
-     channel is circular; the docuverse answer is out-of-band keys.
+1. **An `attest_span` tool, both paths.** One new MCP tool,
+   `attest_span(work, start, end, revision?)`, returning what
+   `read_span` returns — the verbatim slice, its BLAKE3
+   `content_hash`, revision pin, uri — plus an `attestation` object:
+   the `RangeNotarization` (excerpt_hash, range_crum, root_crum,
+   work/revision state) signed by the server's identity key. The
+   server re-reads the span from the edition at response time and
+   signs what it read — never client-asserted content (the
+   `materialize_with_provenance` discipline: sign at the moment of
+   state transition). Quoting agents make one call and carry the
+   receipt with the quote. Local path: `mcp::call_tool` (the single
+   choke point; `AgentSession` holds the `Server` and its keypair);
+   remote path: `mcp_ws::call_tool_remote`. `read_span`'s response
+   gains the same object (shared construction, purely additive);
+   remaining read tools adopt it one commit at a time.
 
-3. **Key distribution.** The server's public identity key surfaces in
-   the MCP initialize handshake and in the server directory (FR-6).
-   Clients pin on first use (TOFU) or pre-pin from the directory.
-   Rotation proofs already exist (`key_history`), so pinning survives
-   key rotation. Honest note: TOFU is the weak edge; pre-pinned
-   directory keys are the strong path; both are offered.
+2. **Offline verification: `xudanu-verify --receipt`.**
+   `--receipt <saved.json> --key <pinned.pub>` verifies a saved
+   attestation with no server and no data dir: the signature against
+   the pinned key, the `excerpt_hash` against the quoted text. The
+   receipt is the portable artifact — the thing a citation carries.
+   This is the strong path; an in-band `verify_receipt` tool is
+   convenience, labeled honestly (verifying the channel through the
+   channel is circular; the docuverse answer is out-of-band keys).
 
-4. **State pinning.** The envelope names the work's state (edition /
-   revision) so "read at version V" is reproducible — the same
-   content fingerprints the `verified` state already uses.
+3. **Key distribution — existing routes, no new surface.** The
+   verifying key is already served by `well_known_identity()` at the
+   HTTP transport (handler.rs:325). Additive surfacing: the stdio
+   MCP `initialize` response's `serverInfo` gains the key (our
+   server implements the 2025-era handshake, which SDK v2 hosts
+   still serve; under the 2026-07-28 stateless revision identity
+   rides `_meta` serverInfo instead — both routes carry the same
+   key), plus the server directory (FR-6). Clients pin on first use
+   (TOFU — the weak edge, honestly labeled) or pre-pin (the strong
+   path). Rotation proofs already exist (`key_history`), so pinning
+   survives rotation.
+
+4. **Domain separation.** The signed payload is tagged by context
+   (`xudanu/attestation/v1`, tool name, work, revision, span) before
+   hashing, so a receipt minted for `attest_span` cannot be replayed
+   as a `read_span` or `search_works` result. The one genuinely
+   subtle spot; gets a dedicated fixture (cross-tool confusion).
+
+5. **State honesty.** A stale receipt is not rejected, it reports
+   its state: "true at revision R." Verification states exactly
+   what is proven (bit-identity with the attested state) and what
+   is not (freshness, availability, server trust-root).
+
+6. **Canonical form.** The receipt is a fixed struct; the signed
+   bytes are its canonical serialization in fixed field order (the
+   RFC 8785 JCS discipline applied to a fixed schema — no
+   arbitrary-JSON canonicalization needed). All fields are
+   strings/integers/hex, so mapping onto a future JCS-based MCP
+   attestation standard is mechanical.
+
+## Standards posture (reviewed 2026-12-06)
+
+**"MCP 2": there is no 2.0.** MCP versions by date. Current
+revision: 2026-07-28 — the stateless overhaul (no initialize
+handshake on HTTP transports; protocol version + identity ride
+`_meta`; `structuredContent`/`outputSchema`; Roots/Sampling/Logging
+deprecated). SDK v2 lines serve both eras. The Nov 24, 2026
+anniversary features (Skills over MCP beta, Tasks + Elicitation GA,
+File Uploads soon) are extensions, not a new revision; next spec
+2027-03-30, then six-monthly. Nothing in this FR depends on an era:
+additive result fields are ignored by unextended hosts in both.
+
+**Core spec: conform; extend only through sanctioned channels.**
+The attestation rides the tool-result JSON (declared in the tool's
+output schema; `structuredContent` in the new era); the JSON-RPC
+envelope is untouched; any `_meta` keys follow the reverse-domain
+convention (`io.dgjones.xudanu/...`). Unknown-field tolerance is
+what makes the addition backward- and forward-safe.
+
+**Signed results are not standardized yet — align, don't wait.**
+The ecosystem is converging on exactly this problem:
+- SEP-2787 (tool-call attestation, Extensions Track): call-side
+  signed envelopes in `_meta`, JCS canonical JSON, detached
+  signatures — the precedent for evidence riding `_meta`
+- SEP-2828 (server-signed execution records; withdrawn as a SEP,
+  shipping in Vaara): decision + outcome records with a commitment
+  over the *result* — result-side, commitment-only for privacy
+- #3354 (verifiable tool results — ZK/TEE proofs attached to
+  tools/call results; closed, pre-SEP): negotiated via the
+  extensions capability map, vendor-prefixed namespace
+- SEP-2809 ATSA (merged): offline-signed server clearance published
+  at a well-known URI, checked against a pinned trust root — the
+  same shape as our `well_known_identity` route
+- SEP-2817 (merged): client-asserted audit context in `_meta`,
+  explicitly "not authorization evidence" — the honest separation
+  of what was claimed from what is proven
+
+No final standard exists for signed results (even the File Uploads
+draft asks whether results' `_meta` is the right place). The
+convergent conventions — evidence in result JSON/`_meta`, canonical
+form, detached signatures, namespaced keys — are exactly what this
+FR adopts, so xudanu receipts map onto whatever lands.
+
+**Adjacent standards reused, not reinvented:** Ed25519 (RFC 8032)
+via the existing `sign.rs` wrapper; BLAKE3; W3C PROV-JSON (already
+exported — the receipt's semantic home); C2PA as the asset-level
+complement (per the claims-doc landscape).
 
 ## Claims (honest, per the claim-strength discipline)
 
@@ -121,12 +203,12 @@ in-tree — one is stale.
 
 ## Effort
 
-Small-to-medium: one envelope type, one signing path (reuse
-`server_identity`), one verify function shared by the CLI and the
-tool, key surfacing in the handshake/directory, and tests extending
-`attestation-fixtures` (`mcp-tampered-response.json`,
-`mcp-forged-envelope.json`, `replayed-attestation.json`). No new
-primitives — a joining move.
+Small: one tool + one attached field (shared construction), one
+signing call (reuse `notarize.rs` + the server keypair), one verify
+function shared by the CLI and the in-band tool, key surfacing in
+initialize/well-known, and tests extending `attestation-fixtures`
+(roundtrip; one-bit tamper; wrong key; cross-tool domain confusion;
+stale-revision honesty). No new primitives — a joining move.
 
 ## After it ships
 
