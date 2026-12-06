@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   type WorkListing,
+  captionExcerpt,
   decimalWorkId,
   firstLine,
   libraryLabel,
@@ -123,5 +124,24 @@ describe("the invariant — two distinct works never render indistinguishable", 
     const b = paneTitleFor([], 1042, "TWIN LABEL.\nbody");
     expect(a).toBe(b);
     expect(a + workIdChip(1041)).not.toBe(b + workIdChip(1042));
+  });
+});
+
+describe("captionExcerpt — the fragment a collapsed row remembers", () => {
+  it("slices the twin passage and flattens it to one line", () => {
+    const t = "The First Echo.\nA literature of connection,\nvisible, traversable, and permanent — so it ran";
+    expect(captionExcerpt(t, 16, t.length)).toBe("A literature of connection, visible, traversable, and permanent — so it ran");
+  });
+
+  it("clamps out-of-range ends instead of throwing", () => {
+    expect(captionExcerpt("short passage", 6, 99)).toBe("passage");
+    expect(captionExcerpt("short passage", 99, 120)).toBe("");
+  });
+
+  it("degenerate spans and missing positions carry no caption", () => {
+    expect(captionExcerpt("text", 3, 3)).toBe("");
+    expect(captionExcerpt("text", 3, 1)).toBe("");
+    expect(captionExcerpt("text", -3, 5)).toBe("");
+    expect(captionExcerpt("text", undefined, 3)).toBe("");
   });
 });

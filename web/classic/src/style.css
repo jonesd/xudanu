@@ -387,6 +387,33 @@ body.paper .stack-handle { background: #faf6ec; }
 .stack-work.collapsed .stack-work-head { cursor: pointer; padding: 4px 12px; }
 .stack-work.collapsed .stack-work-title { color: var(--ink-dim); }
 .stack-work.collapsed .stack-work-head:hover .stack-work-title { color: var(--ink); }
+
+/* The stack's memory: why each buried work arrived — the followed
+   passage (a dot in its connection's color), the search snippet (⌕),
+   the similar card's excerpt (≈) — one quiet line under the title,
+   ellipsized; the full fragment rides the tooltip. The column reads
+   as short texts that build up, each opening into the work behind
+   it. */
+.stack-work.collapsed .stack-caption {
+  margin: -2px 12px 6px 26px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.stack-work.collapsed .stack-caption:hover,
+.stack-work.collapsed .stack-work-head:hover + .stack-caption { color: var(--ink); }
+.stack-caption .cap-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 6px;
+}
+.stack-caption .cap-glyph { margin-right: 5px; }
 .stack-cue { color: var(--ink-dim); font-size: 11px; margin-right: 4px; }
 /* Identity chip: the work's id rides every label — column entries,
  * the stack directory, window heads. Quiet by design: identity is

@@ -67,6 +67,68 @@ export async function makeWorks(
   }, { a, b, link });
 }
 
+/** A [start, end) span of a known substring — the plain text offsets
+ *  the works store, computed against the source text. */
+export function span(text: string, needle: string): [number, number] {
+  const s = text.indexOf(needle);
+  return [s, s + needle.length];
+}
+
+/** Wire setup: several works and several disagreement connections
+ *  between them, passage-to-passage (marks on BOTH ends). Links name
+ *  works by index into `works`. This is the shape of a quarrel:
+ *  repeated connections between few documents. Returns created ids. */
+export async function makeNet(
+  page: Page,
+  works: { text: string }[],
+  links: { from: number; to: number; near: [number, number]; far: [number, number] }[],
+): Promise<{ ids: number[]; linkIds: number[] }> {
+  return page.evaluate(async ({ works, links }) => {
+    const ws = new WebSocket(`ws://${location.host}/xudanu?format=json&version=2`);
+    await new Promise<void>((res, rej) => { ws.onopen = () => res(); ws.onerror = () => rej(new Error("ws")); });
+    let id = 1;
+    const pending = new Map<number, { res: (v: unknown) => void; rej: (e: Error) => void }>();
+    ws.addEventListener("message", (ev) => {
+      const f = JSON.parse(ev.data);
+      if ((f.type === "response" || f.type === "error") && pending.has(f.id)) {
+        const p = pending.get(f.id)!; pending.delete(f.id);
+        f.type === "error" ? p.rej(new Error(f.message)) : p.res(f.value?.value ?? f.value);
+      }
+    });
+    const req = (op: string, payload: Record<string, unknown> = {}) =>
+      new Promise<unknown>((res, rej) => {
+        const i = id++; pending.set(i, { res, rej });
+        ws.send(JSON.stringify({ v: 2, type: "request", id: i, op, payload }));
+        setTimeout(() => rej(new Error(`timeout: ${op}`)), 5000);
+      });
+    await req("session_connect");
+    await req("session_login_public");
+    const ids: number[] = [];
+    for (const w of works) ids.push((await req("work_create", { edition: { text: w.text } })) as number);
+    const mkRef = (work: number, r: [number, number], text: string) => ({
+      kind: "single",
+      work_context: work,
+      original_context: null,
+      path_context: null,
+      excerpt: text.slice(r[0], r[1]),
+      start_position: r[0],
+      end_position: r[1],
+    });
+    const linkIds: number[] = [];
+    for (const l of links) {
+      linkIds.push((await req("link_create", {
+        origin: ids[l.from],
+        destination: ids[l.to],
+        origin_ref: mkRef(ids[l.from], l.near, works[l.from].text),
+        destination_ref: mkRef(ids[l.to], l.far, works[l.to].text),
+        link_types: [2],
+      })) as number);
+    }
+    ws.close();
+    return { ids, linkIds };
+  }, { works, links });
+}
+
 /** Select a character range inside a work's body by walking its text
  *  nodes — plain text offsets, as the works store them. Shared by
  *  the specs that drive selection-driven features. */

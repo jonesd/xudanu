@@ -60,3 +60,15 @@ export function libraryLabel(w: WorkListing): string {
 export function workIdChip(workId: number): string {
   return `<span class="work-id" title="work ${workId} — the id is unique; labels are not">#${workId}</span>`;
 }
+
+/** The one-line caption a collapsed stack row carries: the fragment
+ *  that pulled the work into its column — a followed passage, a
+ *  search snippet — flattened to a single line. Positions are plain
+ *  text offsets, as the works store them; a span outside the text
+ *  carries no caption (honesty over guessing). */
+export function captionExcerpt(text: string, start: number | undefined, end: number | undefined): string {
+  if (start === undefined || start < 0 || start >= text.length) return "";
+  const e = Math.min(end ?? start, text.length);
+  if (e <= start) return "";
+  return text.slice(start, e).replace(/\s+/g, " ").trim();
+}

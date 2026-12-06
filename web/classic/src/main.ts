@@ -12,6 +12,7 @@ import {
 import { CrdtEditor, type WorkEditor } from "./editor";
 import {
   type WorkListing,
+  captionExcerpt,
   decimalWorkId,
   firstLine,
   libraryLabel,
@@ -234,6 +235,13 @@ function setStatus(msg: string): void {
   if (msg) statusTimer = window.setTimeout(() => { el.textContent = ""; }, 5000);
 }
 
+/** Why a work stands in a column: the fragment that pulled it in — a
+ *  followed passage (with its connection's color), a search snippet, a
+ *  similar card's excerpt. Collapsed rows show it as their caption, so
+ *  the stack reads as short texts that build up, each opening into the
+ *  work behind it. */
+type StackEntry = { kind: "link" | "search" | "similar"; excerpt: string; color?: string };
+
 interface Pane {
   workId: number;
   title: string;
@@ -242,6 +250,7 @@ interface Pane {
   inline?: InlineTransclusions;
   attribution?: AttributionSpan[];
   revisionCount?: number;
+  entry?: StackEntry;
   _stackOldText?: string;
 }
 
@@ -461,11 +470,12 @@ function paneAt(tag: Col): Pane | null {
 }
 
 /** Refresh one work's entry in a column's stack, wherever it sits —
- *  the top or an expanded work below it. */
+ *  the top or an expanded work below it. A refresh replaces content,
+ *  never the reason the work is here. */
 function updateStackEntry(tag: Col, workId: number, pane: Pane): void {
   const stack = stackAt(tag);
   const i = stack.findIndex((w) => w.workId === workId);
-  if (i !== -1) stack[i] = pane;
+  if (i !== -1) stack[i] = { ...pane, entry: stack[i].entry };
 }
 
 /** Replace the active work in a column. */
@@ -481,17 +491,22 @@ function setPane(tag: Col, p: Pane | null): void {
 }
 
 /** Append a work to a column's stack — the reading stream gesture.
- *  If the work is already in the stack, activate it instead. */
-function appendToStack(tag: Col, p: Pane): void {
+ *  If the work is already in the stack, activate it instead. The
+ *  entry fragment rides along: the newest pull is the truest reason a
+ *  work stands here; with no new one, the old reason survives the
+ *  re-fetch. */
+function appendToStack(tag: Col, p: Pane, entry?: StackEntry): void {
   const stack = stackAt(tag);
   const existing = stack.findIndex((w) => w.workId === p.workId);
   if (existing !== -1) {
+    p.entry = entry ?? stack[existing].entry;
     // already in the stack: move it to the top (re-activate)
     stack.splice(existing, 1);
     stack.unshift(p);
     expandedStack.delete(`${tag}:${p.workId}`);
     return;
   }
+  p.entry = entry;
   stack.unshift(p);
   if (stack.length > STACK_CAP) stack.pop();
 }
@@ -712,7 +727,7 @@ function farId(l: LinkEntryClassic, from: number): number | null {
  *  line of its resolved text. The sidebar shows the same title, so
  *  one work has one name everywhere. */
 
-async function openWork(workId: number, pane: "A" | "B" | "C", push = true): Promise<void> {
+async function openWork(workId: number, pane: "A" | "B" | "C", push = true, entry?: StackEntry): Promise<void> {
   if (!client) return;
   if (editing) {
     await editor?.cancel(editing.workId);
@@ -722,7 +737,7 @@ async function openWork(workId: number, pane: "A" | "B" | "C", push = true): Pro
   const p = await fetchPane(client, workId);
   const col = pane.toLowerCase() as Col;
   if (push) pushHist(workId, col);
-  appendToStack(col, p);
+  appendToStack(col, p, entry);
   render();
   peekStack(col);
   deckFocus(col);
@@ -787,11 +802,28 @@ function paneHtml(tag: Col): string {
     // the title in both postures (collapsed and expanded), so near-twin
     // labels are tellable apart by construction, not by archaeology.
     const chip = workIdChip(wk.workId);
+    // The caption: the fragment that pulled this work into the column,
+    // shown only while the row is folded — the stack reads as short
+    // texts that build up, each opening into the work behind it. The
+    // glyph says HOW it arrived (a colored dot for a followed
+    // connection, ⌕ for a search hit, ≈ for a similar card); the full
+    // fragment rides the tooltip, the visible line is ellipsized.
+    const ent = collapsed ? wk.entry : undefined;
+    const capText = ent ? ent.excerpt.replace(/\s+/g, " ").trim() : "";
+    const capGlyph = ent
+      ? ent.kind === "link"
+        ? `<span class="cap-dot"${ent.color ? ` style="background:${ent.color}"` : ""}></span>`
+        : `<span class="cap-glyph">${ent.kind === "similar" ? "≈" : "⌕"}</span>`
+      : "";
+    const caption = ent && capText
+      ? `<p class="stack-caption" title="${esc(ent.excerpt)}">${capGlyph}${esc(capText)}</p>`
+      : "";
     return `<div class="stack-work${dimClass}${collapsed ? " collapsed" : ""}" id="work-${tag}-${i}" data-work-id="${wk.workId}"${rowAttr}>
       <div class="stack-work-head">
         <h3 class="stack-work-title">${collapsed ? `<span class="stack-cue">&#9656;</span>` : ""}${esc(wk.title)}${chip}</h3>
         <span class="win-tools">${wTools.join("")}</span>
       </div>
+      ${caption}
       ${collapsed ? "" : `<div class="stack-work-body" id="scroll-${tag}-${i}">${body}</div>`}
     </div>`;
   }).join("");
@@ -1565,10 +1597,10 @@ async function ensureWorks(force = false): Promise<void> {
  *  click (the column count never moves). While a connection is held
  *  at its origin stage, the click handlers route the work to
  *  chooseFarWork instead — the far end of the link, not an open. */
-async function openBeside(workId: number): Promise<void> {
+async function openBeside(workId: number, entry?: StackEntry): Promise<void> {
   if (mode !== "panes") {
     const wasOpen = stackAt("a").find((w) => w.workId === workId);
-    await openWork(workId, "A");
+    await openWork(workId, "A", true, entry);
     if (wasOpen) setStatus(`${wasOpen.title} — already open`);
     return;
   }
@@ -1576,13 +1608,13 @@ async function openBeside(workId: number): Promise<void> {
   // pushing existing works down. The trail grows where you are.
   const target = focusPane;
   if (stackAt(target).length === 0 && target === "a") {
-    await openWork(workId, "A");
+    await openWork(workId, "A", true, entry);
     return;
   }
   const wasOpen = stackAt(target).find((w) => w.workId === workId);
   const p = await fetchPane(client!, workId);
   pushHist(workId, target);
-  appendToStack(target, p);
+  appendToStack(target, p, entry);
   render();
   peekStack(target);
   deckFocus(target);
@@ -1809,7 +1841,10 @@ function wireSearch(): void {
             chooseFarWork(wid, a.textContent?.trim() ?? `work ${wid}`);
             return;
           }
-          openBeside(wid).catch((e) => setStatus((e as Error).message));
+          // the snippet that matched is the fragment that pulled the
+          // work in — it becomes the row's caption when the row sinks
+          const ctx = entries.find((x) => x.work_id === wid)?.matches?.[0]?.context ?? "";
+          openBeside(wid, ctx ? { kind: "search", excerpt: ctx } : undefined).catch((e) => setStatus((e as Error).message));
         };
       });
     } catch (e) {
@@ -2046,10 +2081,16 @@ async function follow(linkId: number, from: Col = "a", owner?: number): Promise<
     return;
   }
   const already = stackAt(target).some((w) => w.workId === far);
+  // The caption a collapsed row will carry later: the twin passage —
+  // the very text the beam lands on — so the stack remembers WHY the
+  // work arrived, not just its title.
+  const farRef = l.origin === far ? l.origin_ref : l.destination_ref;
+  const cap = farRef ? captionExcerpt(p.text, farRef.start_position, farRef.end_position) : "";
+  const entry: StackEntry | undefined = cap ? { kind: "link", excerpt: cap, color: typeOf(l).color } : undefined;
   // A follow is a history entry like any other open: back closes the
   // far column and returns the spread, forward reopens it.
   if (stackAt(target)[0]?.workId !== far) pushHist(far, target, l.link_id);
-  appendToStack(target, p);
+  appendToStack(target, p, entry);
   render();
   revealTwin(target, far, l.link_id);
   deckFocus(target);
@@ -2183,8 +2224,11 @@ function wireSimilar(): void {
   document.querySelectorAll<HTMLButtonElement>(".similar-card").forEach((b) => {
     b.addEventListener("click", () => {
       const workId = Number(b.dataset.similarWork);
+      // the card's snippet is the fragment that pulled the work in —
+      // it becomes the row's caption when the row sinks
+      const r = similarResults?.[Number(b.dataset.similarIdx ?? 0)];
       similarResults = null;
-      openBeside(workId).catch((e) => setStatus((e as Error).message));
+      openBeside(workId, r?.snippet ? { kind: "similar", excerpt: r.snippet } : undefined).catch((e) => setStatus((e as Error).message));
     });
   });
   document.getElementById("similar-close")?.addEventListener("click", () => {
