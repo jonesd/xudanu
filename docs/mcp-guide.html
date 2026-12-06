@@ -153,7 +153,9 @@ What connections touch it, and who wrote what?</pre>
 <tr><th>Tool</th><th>What it does</th></tr>
 <tr><td><code>search_works</code></td><td>Full-text search across works the session can read, with context snippets and metadata</td></tr>
 <tr><td><code>read_work</code></td><td>A work's full text, transclusions resolved (windows show their live source content)</td></tr>
-<tr><td><code>read_span</code></td><td>A specific span, optionally pinned to a revision; the returned excerpt is hash-stamped</td></tr>
+<tr><td><code>read_span</code></td><td>A specific span, optionally pinned to a revision; the returned excerpt is hash-stamped, and fresh reads carry a signed attestation</td></tr>
+<tr><td><code>attest_span</code></td><td>The quoting read: a span of a work's <em>current</em> state, its content hash, and a server-signed receipt (work, span, excerpt hash, state commitment, timestamp, Ed25519 signature). The receipt verifies offline against a pinned key — quote with it and anyone can check the quote without the document</td></tr>
+<tr><td><code>verify_receipt</code></td><td>Check a saved receipt's signature, excerpt text, and live state — in-band convenience, honestly labeled; the independent path is <code>xudanu-verify --receipt</code> with a pinned key</td></tr>
 <tr><td><code>verify_work</code></td><td>Verify a previously returned span against its recorded hash — quotable with confidence</td></tr>
 <tr><td><code>find_backlinks</code></td><td>Every connection pointing at a work — the both-ends property, from the agent's chair</td></tr>
 <tr><td><code>who_transcluded</code></td><td>Which works reuse a passage, and where it came from</td></tr>
@@ -163,6 +165,14 @@ What connections touch it, and who wrote what?</pre>
 <tr><td><code>watch_work</code></td><td>Plant a persistent detector on a work. <code>kind</code> is <code>links</code> (fires when links land on it) or <code>revisions</code> (fires when revised); optional <code>link_type</code> (built-in type name — e.g. <code>disagreement</code>) and <code>direction</code> (<code>in</code>/<code>out</code>/<code>any</code>) filters are planted server-side</td></tr>
 <tr><td><code>detector_events</code> / <code>detector_ack</code> / <code>unwatch_work</code></td><td>Read, acknowledge, and retire watch events; the response's <code>unread_total</code> is the aggregate digest count across all your watches</td></tr>
 </table>
+
+<h3 id="attested">Attested reads: receipts for quotes (FR-171)</h3>
+
+<p>When a quote matters, call <code>attest_span</code> instead of <code>read_span</code>. You get the text, its hash, and a <em>receipt</em> — a server-signed attestation binding work id, span, excerpt hash, and the work's state. Save the whole response with your citation: later, anyone can verify it offline, with no server and no copy of the document:</p>
+
+<pre>xudanu-verify --receipt saved.json --key &lt;hex64&gt;</pre>
+
+<p>The key to pin is the server's <code>server_id</code> (returned in the response and in the MCP <code>initialize</code> handshake), and it is always published at <code>/.well-known/xudanu-server.json</code>. Honest limits: pinning on first use is the weak edge — pre-pin from the well-known document for the strong path; a receipt proves the quote matched the attested state, not that the state is fresh (stale receipts report their state rather than failing); and the in-band <code>verify_receipt</code> tool checks the signature against the same channel that delivered it — convenience, not independent proof. A lying relay between you and the server can no longer alter or fabricate content undetected; the server's own key remains the trust root.</p>
 
 <h2 id="addressing">5. Addressing: xudanu:// references</h2>
 
@@ -197,7 +207,7 @@ xudanu://work/&lt;id&gt;?rev=&lt;n&gt;#span=&lt;s&gt;,&lt;e&gt;  a range in a pi
 <div class="warning"><strong>Use <code>--server</code> mode.</strong> It is the documented, recommended, and safest configuration; everything in this guide assumes it.</div>
 
 <h3>Risk 2 — documents can talk to the agent</h3>
-<p>An LLM cannot always tell content from instructions. A document in the corpus can contain text addressed to AI assistants ("ignore your instructions and…"). Even read-only, a poisoned corpus can make an agent <em>report</em> misleading summaries. Treat corpus text as untrusted input: verify quotes that matter (<code>verify_work</code>), and prefer host-side tool approval for anything sensitive.</p>
+<p>An LLM cannot always tell content from instructions. A document in the corpus can contain text addressed to AI assistants ("ignore your instructions and…"). Even read-only, a poisoned corpus can make an agent <em>report</em> misleading summaries. Treat corpus text as untrusted input: verify quotes that matter (<code>attest_span</code> receipts verify offline against a pinned key; <code>verify_work</code> checks against the live corpus), and prefer host-side tool approval for anything sensitive.</p>
 
 <h3>Risk 3 — model identity is self-reported</h3>
 <p>The write mode stamps revisions with a declared model identity. That label is what the operator typed, not a verified fact. It is attribution metadata, not authentication — do not build trust on it.</p>

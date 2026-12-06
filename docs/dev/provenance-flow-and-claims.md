@@ -88,14 +88,20 @@ server, honestly, not a person.
   theirs).
 - **Timestamps.** The timestamp is inside the signed payload, but
   the clock is the server's. A signature proves "not created AFTER
-  verification time unless the signer lied about the clock." No
-  external anchoring yet (see roadmap).
+  verification time unless the signer lied about the clock."
+  External anchoring now exists — FR-60 OTS anchoring of the
+  attribution-log chain head (live-verified against real
+  calendars, Sept 2026), opt-in per server. It anchors the chain
+  head, not individual receipts; a natural follow-up is chaining
+  receipts into the anchored log.
 - **Anonymous sessions.** Server-key-signed spans prove content
   integrity, not human authorship. Say so plainly in demos.
 
 ### Known gaps (say these before a client discovers them)
 
-- No external timestamp anchoring (OpenTimestamps / RFC 3161)
+- OTS chain-head anchoring shipped (FR-60) but is opt-in and not
+  enabled everywhere; no RFC 3161; receipts are not yet chained
+  into the anchor
 - No key revocation UX beyond rotation proofs
 - Cross-org trust is manual (server directory + trust levels);
   verification across organizations works cryptographically but
@@ -123,9 +129,10 @@ per-passage cryptographic attribution."*
 
 ## 5. Cheap upgrades that strengthen the claims
 
-1. **OpenTimestamps anchoring of attribution-log chain heads** —
-   upgrades timestamps from server-asserted to externally verifiable;
-   ~1 day of work, closes the weakest claim.
+1. ~~**OpenTimestamps anchoring of attribution-log chain heads**~~ —
+   DONE (FR-60, live-verified): upgrades timestamps from
+   server-asserted to a trust-minimized existence floor. Follow-up:
+   chain FR-171 tool receipts into the anchored log.
 2. **PROV-JSON export of a work's provenance** — validator exists;
    makes the machinery interoperable with enterprise lineage tools.
 3. **C2PA manifest embedding for exported documents** — position as

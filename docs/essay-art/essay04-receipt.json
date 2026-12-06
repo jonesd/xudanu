@@ -1,0 +1,19 @@
+{
+  "attestation": {
+    "char_end": 215,
+    "char_start": 28,
+    "excerpt_hash": "bfdbf2806fb5e98b22f29a6d67697381d1a36544f003b5b535ce189f4eb56e40",
+    "range_crum": "e969edd22846f694bea773c82b1f16a5d7a73b2e73175d8629957355c56d5f15",
+    "root_crum": "d510e6d55dbeb28f522c7b58207faefe87e9cbd421121efab65f4678ffec4c7b",
+    "signature": "cf0982f9eccdbbcfd1effdc52ae35c590a5425428127f388f7fc46616e0bd8e2cfaebd6c2610461b01a1b427ec1713ae16ef3ac2b6d8f072882b6622be4d050f",
+    "timestamp": 1796579957,
+    "work_id": 1018
+  },
+  "content_hash": "e03499954c1717264cd8bb67bd321967aef9d68b45bfc3dc67b8f0485092a5e6",
+  "end": 215,
+  "server_id": "4d45b658efde68fa0f9166b44140e2540e993d815c68e6a0b233537914779fb3",
+  "start": 28,
+  "text": "Films, prose, poems, news, all branching and intertwining \u2014 the literature of tomorrow will be a literature of connection, and the connections will be visible, traversable, and permanent.",
+  "uri": "xudanu://work/1018#span=28,215",
+  "work_id": 1018
+}
