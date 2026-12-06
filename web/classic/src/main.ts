@@ -124,6 +124,13 @@ function showSelConnect(tag: Col, work: number, sel: Selection): void {
   b.id = "sel-connect";
   b.textContent = farEnd ? "⤳ make this the far end" : "⧉ connect this selection";
   b.title = farEnd ? "connect the held passage to this one" : "make a connection from this passage";
+  // A press on the pill must not eat the selection it rides: the
+  // default action of mousedown (collapse the selection, take focus)
+  // makes the app read "nothing selected anymore" and tear the pill
+  // down mid-click — the click lands nowhere and the reader's
+  // selection "doesn't stick". Preventing the default keeps the
+  // selection alive through the press; the click still fires.
+  b.onmousedown = (ev) => ev.preventDefault();
   b.onclick = (ev) => {
     ev.stopPropagation();
     hideSelConnect();
@@ -151,6 +158,9 @@ function showSelConnect(tag: Col, work: number, sel: Selection): void {
     p.id = "sel-connect-pair";
     p.textContent = "⧉ link these two passages";
     p.title = `pair this with the passage selected earlier in column ${other}`;
+    // same rule as the pill it sits beside: the press must not eat
+    // the selection it acts on
+    p.onmousedown = (ev) => ev.preventDefault();
     p.onclick = (ev) => {
       ev.stopPropagation();
       hideSelConnect();

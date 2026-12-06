@@ -1,7 +1,36 @@
 import { test, expect } from "@playwright/test";
-import { openHash, connect, makeWorks, activeTitle } from "./helpers";
+import { openHash, connect, makeWorks, activeTitle, selectSpan } from "./helpers";
 
 test.describe("classic as a complete authoring loop on the shared model", () => {
+  test("the selection pill survives a human-paced press — the origin still sticks", async ({ page }) => {
+    await connect(page);
+    const TEXT = "PILL PRESS WORK.\nthe slowly pressed passage stands right here";
+    const { a } = await makeWorks(page, { text: TEXT }, { text: "PILL PRESS FAR.\nthe far end" });
+    await openHash(page, a);
+    await expect(activeTitle(page, "a")).toContainText("PILL PRESS WORK");
+
+    const s = TEXT.indexOf("slowly pressed");
+    await selectSpan(page, "#scroll-a-0", s, s + 15);
+    await expect(page.locator("#sel-connect")).toBeVisible();
+
+    // a real hand presses the pill and holds for a beat before
+    // releasing. The press itself must not eat the selection: the
+    // mousedown default (collapse the selection, take focus) made
+    // the app read "nothing selected anymore" and tear the pill down
+    // mid-click — the click landed nowhere, and the selection
+    // "didn't stick". The pill must prevent that default.
+    await page.evaluate(() => {
+      const w = window as unknown as { __pillPrevented?: boolean | null };
+      w.__pillPrevented = null;
+      document.getElementById("sel-connect")?.addEventListener("mousedown", (e) => {
+        w.__pillPrevented = e.defaultPrevented;
+      });
+    });
+    await page.locator("#sel-connect").click({ delay: 250 });
+    expect(await page.evaluate(() => (window as unknown as { __pillPrevented?: boolean | null }).__pillPrevented)).toBe(true);
+    await expect(page.locator("#head-status")).toContainText("origin held");
+  });
+
   test("create → write → connect, all persisted server-side", async ({ page }) => {
     await connect(page);
 
