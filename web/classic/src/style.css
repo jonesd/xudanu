@@ -5,6 +5,7 @@
   --paper-inset: #16161c;
   --rule: #2a2a33;
   --accent: #d29922;
+  --arrival-tint: rgba(210, 153, 34, 0.09);
 }
 
 /* Paper skin — the mockup look: cream stock, black ink,
@@ -16,6 +17,7 @@ body.paper {
   --paper-inset: #faf6ec;
   --rule: #b3a893;
   --accent: #8a6d1f;
+  --arrival-tint: rgba(138, 109, 31, 0.1);
 }
 body.paper .win { box-shadow: 2px 3px 0 rgba(29, 26, 21, 0.16); }
 
@@ -414,6 +416,20 @@ body.paper .stack-handle { background: #faf6ec; }
   margin-right: 6px;
 }
 .stack-caption .cap-glyph { margin-right: 5px; }
+
+/* Where a click landed: a work that just arrived in a column holds a
+   quiet accent wash and a left edge, so the reader can find WHERE the
+   change happened even seconds after the click — the old pulses died
+   in ~1.1s, before the eye ever left the thing it clicked. The mark
+   holds near-full for ~5s, then fades; it retires early when the row
+   is approached (seen is seen) and on its own when its window passes,
+   so an old mark never lies about being new. The 7s here matches
+   FRESH_MS in main.ts. */
+.stack-work.arrived { animation: arrival-fade 7s linear forwards; }
+@keyframes arrival-fade {
+  0%, 72% { background: var(--arrival-tint); box-shadow: inset 3px 0 0 var(--accent); }
+  100% { background: transparent; box-shadow: inset 3px 0 0 transparent; }
+}
 .stack-cue { color: var(--ink-dim); font-size: 11px; margin-right: 4px; }
 /* Identity chip: the work's id rides every label — column entries,
  * the stack directory, window heads. Quiet by design: identity is

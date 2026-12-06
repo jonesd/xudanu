@@ -25,6 +25,7 @@ import {
   keptExpandedKeys,
   parseSavedLayout,
 } from "./layout";
+import { nextSweepDelay } from "./fresh";
 import { WindowsView } from "./windows";
 
 const app = document.getElementById("app")!;
@@ -549,6 +550,48 @@ function revealTwin(tag: Col, workId: number, linkId: number): void {
   twin.classList.add("flash-twin");
 }
 
+/** The arrival mark. A click lands a work in a column the eye wasn't
+ *  watching; the twin pulse that answers it dies in ~1.1s — before
+ *  the reader has even decided where to look. The mark instead holds
+ *  for a real reading window (FRESH_MS, kept in step with the
+ *  arrival-fade animation in style.css): the landed row wears a quiet
+ *  tint that survives re-renders (state, not a one-shot class — rapid
+ *  follows keep the whole trail marked), retires when the row is
+ *  approached (seen is seen), and retires on its own so an old mark
+ *  never lies about being new. Navigation (URL, back, forward) never
+ *  marks: the reader went there themselves. */
+const FRESH_MS = 7000;
+const freshArrivals = new Map<string, number>();
+let freshTimer: number | null = null;
+
+/** Mark a row as freshly landed; key is the stack key `${col}:${id}`. */
+function markArrival(tag: Col, workId: number): void {
+  freshArrivals.set(`${tag}:${workId}`, Date.now() + FRESH_MS);
+  scheduleFreshSweep();
+}
+
+/** One self-rescheduling sweep: at the earliest expiry, forget the
+ *  spent marks and strip their class from the live DOM (no re-render
+ *  needed), then sleep until the next. */
+function scheduleFreshSweep(): void {
+  if (freshTimer !== null) return;
+  const step = () => {
+    freshTimer = null;
+    const now = Date.now();
+    for (const [k, exp] of freshArrivals) if (exp <= now) freshArrivals.delete(k);
+    document.querySelectorAll<HTMLElement>(".stack-work.arrived").forEach((el) => {
+      const key = el.dataset.arrival;
+      if (!key || !freshArrivals.has(key)) {
+        el.classList.remove("arrived");
+        delete el.dataset.arrival;
+      }
+    });
+    const delay = nextSweepDelay([...freshArrivals.values()], now);
+    if (delay !== null) freshTimer = window.setTimeout(step, Math.max(delay, 50));
+  };
+  freshTimer = window.setTimeout(step, FRESH_MS + 300);
+}
+
 /** Activate a specific work within a stack (by index). */
 let activeLink: LinkEntryClassic | null = null;
 let inspectLink: number | null = null;
@@ -798,6 +841,11 @@ function paneHtml(tag: Col): string {
       : `<pre class="prose">${renderText(wk)}</pre>`;
 
     const rowAttr = collapsed ? ` data-stack-expand="${key}"` : "";
+    // The arrival mark rides the row while its window is open — a
+    // freshly landed work stays tellable-from-where-the-change-set-in
+    // for seconds, through re-renders, until approached or expired.
+    const freshUntil = freshArrivals.get(key);
+    const arrived = freshUntil !== undefined && freshUntil > Date.now();
     // Identity is visible wherever a thing is shown: the id chip rides
     // the title in both postures (collapsed and expanded), so near-twin
     // labels are tellable apart by construction, not by archaeology.
@@ -818,7 +866,7 @@ function paneHtml(tag: Col): string {
     const caption = ent && capText
       ? `<p class="stack-caption" title="${esc(ent.excerpt)}">${capGlyph}${esc(capText)}</p>`
       : "";
-    return `<div class="stack-work${dimClass}${collapsed ? " collapsed" : ""}" id="work-${tag}-${i}" data-work-id="${wk.workId}"${rowAttr}>
+    return `<div class="stack-work${dimClass}${collapsed ? " collapsed" : ""}${arrived ? " arrived" : ""}" id="work-${tag}-${i}" data-work-id="${wk.workId}"${arrived ? ` data-arrival="${key}"` : ""}${rowAttr}>
       <div class="stack-work-head">
         <h3 class="stack-work-title">${collapsed ? `<span class="stack-cue">&#9656;</span>` : ""}${esc(wk.title)}${chip}</h3>
         <span class="win-tools">${wTools.join("")}</span>
@@ -1107,6 +1155,7 @@ async function commitDraft(type: number): Promise<void> {
     // arrives as a chip on it, not as a column beside it
     render();
   } else {
+    markArrival("b", d.farWork);
     await openWork(d.farWork, "B");
   }
   setStatus("connection made — ⌘Z takes it back");
@@ -1608,6 +1657,7 @@ async function openBeside(workId: number, entry?: StackEntry): Promise<void> {
   // pushing existing works down. The trail grows where you are.
   const target = focusPane;
   if (stackAt(target).length === 0 && target === "a") {
+    markArrival(target, workId);
     await openWork(workId, "A", true, entry);
     return;
   }
@@ -1615,6 +1665,7 @@ async function openBeside(workId: number, entry?: StackEntry): Promise<void> {
   const p = await fetchPane(client!, workId);
   pushHist(workId, target);
   appendToStack(target, p, entry);
+  markArrival(target, workId);
   render();
   peekStack(target);
   deckFocus(target);
@@ -2091,6 +2142,7 @@ async function follow(linkId: number, from: Col = "a", owner?: number): Promise<
   // far column and returns the spread, forward reopens it.
   if (stackAt(target)[0]?.workId !== far) pushHist(far, target, l.link_id);
   appendToStack(target, p, entry);
+  markArrival(target, far);
   render();
   revealTwin(target, far, l.link_id);
   deckFocus(target);
@@ -2938,6 +2990,15 @@ document.addEventListener("mouseout", (ev) => {
   const to = ev.relatedTarget as Node | null;
   if (to && hoverPreviewEl.contains(to)) return;
   hideHoverPreview();
+});
+// Approaching a freshly landed row retires its arrival mark — seen
+// is seen. Delegated at the document so re-renders never unwire it.
+document.addEventListener("pointerover", (ev) => {
+  const row = (ev.target as HTMLElement | null)?.closest?.(".stack-work[data-arrival]") as HTMLElement | null;
+  if (!row || !row.dataset.arrival) return;
+  freshArrivals.delete(row.dataset.arrival);
+  row.classList.remove("arrived");
+  delete row.dataset.arrival;
 });
 document.addEventListener("click", hideHoverPreview, true);
 window.addEventListener("scroll", () => { hideHoverPreview(); hideSelConnect(); }, true);
