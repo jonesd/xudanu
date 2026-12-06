@@ -762,7 +762,7 @@ function paneHtml(tag: Col): string {
         if (!isActive) wTools.push(`<button class="close-pane" data-stack-collapse="${key}" title="collapse to a line">▾</button>`);
         if (i > 0) wTools.push(`<button class="close-pane" data-reorder-pane="${tag}" data-reorder-idx="${i}" data-reorder-dir="up" title="move up">↑</button>`);
         if (i < stack.length - 1) wTools.push(`<button class="close-pane" data-reorder-pane="${tag}" data-reorder-idx="${i}" data-reorder-dir="down" title="move down">↓</button>`);
-        wTools.push(`<button class="close-pane" data-similar-pane="${tag}" data-similar-idx="${i}" title="find more like this passage">⇄</button>`);
+        wTools.push(`<button class="close-pane" data-similar-pane="${tag}" data-similar-idx="${i}" title="find more like this — select a passage first, then click">≈</button>`);
         if (canConnect()) wTools.push(`<button class="close-pane" data-link-pane="${tag}" data-work-idx="${i}" title="connect this selection">⧉</button>`);
         if (canWrite()) wTools.push(`<button class="close-pane" data-revise-pane="${tag}" data-revise-idx="${i}" title="revise this work">✎</button>`);
       }
@@ -1484,16 +1484,22 @@ let capturedSelection = "";
 let similarResults: Array<{ work_id: number; title: string; snippet: string }> | null = null;
 let similarOrigin: { text: string; workId: number } | null = null;
 
-async function findSimilarFromSelection(from: Col): Promise<void> {
-  if (!client) return;
-  const pane = paneAt(from);
-  if (!pane) return;
+/** The ≈ tool: more-like-this. The reader selects a passage; the
+ *  most distinctive word in it searches the docuverse and the hits
+ *  come back as cards. Returns false when nothing was searched (no
+ *  selection, no work) so the caller can make the miss visible. */
+async function findSimilarFromSelection(from: Col, idx = 0): Promise<boolean> {
+  if (!client) return false;
+  // the work the reader clicked ≈ on — not the column's top work
+  // (a lower, expanded work's ≈ must search that work)
+  const pane = stackAt(from)[idx] ?? paneAt(from);
+  if (!pane) return false;
   // Use the captured selection (mouse-up) — the button click clears
   // the live selection before the handler runs
   let text = capturedSelection;
   if (text.trim().length < 10) {
-    setStatus("select a passage first (at least 10 characters)");
-    return;
+    setStatus("select a passage first (10+ characters) — then ≈ finds more like it");
+    return false;
   }
   capturedSelection = "";
   setStatus("searching for similar passages…");
@@ -1506,6 +1512,7 @@ async function findSimilarFromSelection(from: Col): Promise<void> {
   } catch (e) {
     setStatus((e as Error).message);
   }
+  return true;
 }
 
 function similarPanelHtml(): string {
@@ -2149,7 +2156,19 @@ document.addEventListener("mouseup", () => {
 
 function wireSimilar(): void {
   document.querySelectorAll<HTMLButtonElement>("[data-similar-pane]").forEach((b) => {
-    b.addEventListener("click", () => void findSimilarFromSelection((b.dataset.similarPane ?? "a") as Col));
+    b.addEventListener("click", () => {
+      void findSimilarFromSelection((b.dataset.similarPane ?? "a") as Col, Number(b.dataset.similarIdx ?? 0)).then(
+        (started) => {
+          // a dead-feeling click is the worst outcome: when nothing
+          // was searched (no passage selected), say so in the status
+          // line AND flash the button the reader clicked
+          if (!started) {
+            b.classList.add("flash");
+            setTimeout(() => b.classList.remove("flash"), 900);
+          }
+        },
+      );
+    });
   });
   document.querySelectorAll<HTMLButtonElement>(".similar-card").forEach((b) => {
     b.addEventListener("click", () => {

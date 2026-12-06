@@ -67,6 +67,34 @@ export async function makeWorks(
   }, { a, b, link });
 }
 
+/** Select a character range inside a work's body by walking its text
+ *  nodes — plain text offsets, as the works store them. Shared by
+ *  the specs that drive selection-driven features. */
+export async function selectSpan(page: import("@playwright/test").Page, bodySel: string, start: number, end: number): Promise<void> {
+  await page.evaluate(([sel, start, end]) => {
+    const pre = document.querySelector(`${sel} pre`)!;
+    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+    const r = document.createRange();
+    let pos = 0;
+    let started = false;
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (!started && pos + node.length > start) {
+        r.setStart(node, start - pos);
+        started = true;
+      }
+      if (started && pos + node.length >= end) {
+        r.setEnd(node, end - pos);
+        break;
+      }
+      pos += node.length;
+    }
+    const s = window.getSelection();
+    s?.removeAllRanges();
+    s?.addRange(r);
+  }, [bodySel, start, end]);
+}
+
 /** The classic client's connect gate. */
 export async function connect(page: Page): Promise<void> {
   await page.goto("/");

@@ -492,6 +492,15 @@ body.paper .stack-handle { background: #faf6ec; }
   border-radius: 4px;
 }
 
+/* The ≈ tool flashes when it has nothing to search — a click that
+   does nothing must at least say why, at the place it was clicked */
+.close-pane.flash {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 3px;
+  color: var(--accent);
+}
+
 /* The reading deck — phones. The spread becomes a horizontal deck
    of panes with a peek of the next card; the shelf collapses to a
    strip above; beams are suppressed (a line between off-screen

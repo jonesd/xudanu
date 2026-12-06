@@ -1,32 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { openHash, connect, makeWorks, activeTitle } from "./helpers";
-
-/** Select a character range inside a work's body by walking its text
- *  nodes — plain text offsets, as the works store them. */
-async function selectSpan(page: Page, bodySel: string, start: number, end: number): Promise<void> {
-  await page.evaluate(([sel, start, end]) => {
-    const pre = document.querySelector(`${sel} pre`)!;
-    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
-    const r = document.createRange();
-    let pos = 0;
-    let started = false;
-    while (walker.nextNode()) {
-      const node = walker.currentNode;
-      if (!started && pos + node.length > start) {
-        r.setStart(node, start - pos);
-        started = true;
-      }
-      if (started && pos + node.length >= end) {
-        r.setEnd(node, end - pos);
-        break;
-      }
-      pos += node.length;
-    }
-    const s = window.getSelection();
-    s?.removeAllRanges();
-    s?.addRange(r);
-  }, [bodySel, start, end]);
-}
+import { openHash, connect, makeWorks, activeTitle, selectSpan } from "./helpers";
 
 /** Wire truth: the links a work currently carries, straight from the
  *  server. The windows posture must agree with this, not just with
