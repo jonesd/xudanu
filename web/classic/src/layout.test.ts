@@ -97,3 +97,38 @@ describe("keptExpandedKeys — expanded only for what came back", () => {
     expect(keptExpandedKeys(bare, "a", [1011])).toEqual([]);
   });
 });
+
+describe("seats — the staging, not just the cast (FR-172 §5)", () => {
+  it("parses per-column seats; junk, negative, and zero entries heal away", () => {
+    const parsed = parseSavedLayout({ cols: { a: [1011], b: [1029] }, expanded: [], seats: { a: 640, b: "top", c: -12 } });
+    // 0 and negative and non-numeric are all "top" — and top is the
+    // absence of a seat, not a seat worth recording.
+    expect(parsed?.seats).toEqual({ a: 640 });
+  });
+
+  it("omits seats entirely when the slot has none — an older slot parses unchanged", () => {
+    const parsed = parseSavedLayout({ cols: { a: [1011] }, expanded: [] });
+    expect(parsed).toEqual({ cols: { a: [1011], b: [], c: [] }, expanded: [] });
+    expect(parsed?.seats).toBeUndefined();
+  });
+
+  it("a non-object seats field heals to no seats, columns intact", () => {
+    expect(parseSavedLayout({ cols: { a: [1011] }, expanded: [], seats: 42 })?.seats).toBeUndefined();
+    expect(parseSavedLayout({ cols: { a: [1011] }, expanded: [], seats: [640] })?.seats).toBeUndefined();
+  });
+
+  it("round-trips seats through JSON, as localStorage will write and read them", () => {
+    const withSeats: SavedLayout = {
+      cols: { a: [1011], b: [1029], c: [] },
+      expanded: [],
+      seats: { a: 640.7, b: 128 },
+    };
+    const parsed = parseSavedLayout(JSON.parse(JSON.stringify(withSeats)) as unknown);
+    // whole pixels only — a seat is a scroll offset, not a fraction
+    expect(parsed).toEqual({
+      cols: { a: [1011], b: [1029], c: [] },
+      expanded: [],
+      seats: { a: 640, b: 128 },
+    });
+  });
+});

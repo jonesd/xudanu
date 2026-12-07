@@ -295,9 +295,31 @@ const LAYOUT_KEY = "xudanu_classic_layout";
  *  restored, and would wipe the saved session with an empty one. */
 let layoutLive = false;
 
+/** Seats staged by a restore: the saved arrangement's reading
+ *  positions, replayed by the render that rebuilds the columns and
+ *  consumed there — never held across renders (a later render's
+ *  keepScroll pass preserves whatever the replay established). */
+let pendingSeats: SavedLayout["seats"] | null = null;
+/** A restore is its own scroll history: the render that follows must
+ *  NOT replay the displaced arrangement's offsets (the ordinary
+ *  keepScroll pass) — it replays the saved seats, or top where the
+ *  spread never recorded one. */
+let restoringLayout = false;
+
 /** The current arrangement as a value — the shape both the
  *  anonymous session slot and named spreads are made of. */
 function currentLayout(): SavedLayout {
+  // Seats are read while the OLD DOM still stands: currentLayout
+  // runs at the top of render() and at spread-save time, both before
+  // any rebuild. A column absent from the DOM (gate, home article)
+  // has no seat — and no seat means top, which is what an absent
+  // column honestly is.
+  const seats: NonNullable<SavedLayout["seats"]> = {};
+  for (const tag of COLS) {
+    const sc = document.getElementById(`scroll-${tag}`);
+    const top = sc ? Math.round(sc.scrollTop) : 0;
+    if (top > 0) seats[tag] = top;
+  }
   return {
     cols: {
       a: stackA.map((w) => w.workId),
@@ -305,6 +327,7 @@ function currentLayout(): SavedLayout {
       c: stackC.map((w) => w.workId),
     },
     expanded: [...expandedStack],
+    seats,
   };
 }
 
@@ -351,6 +374,28 @@ function storeSpreads(map: Record<string, SavedSpread>): void {
   }
 }
 
+/** FR-172 §4.3: the one-time save prompt. Fires once per session at
+ *  the moment an arrangement worth keeping first exists — a second
+ *  column filled while the first still stands, and no spread saved
+ *  yet. Quiet by design: the status line, never a modal, and delayed
+ *  ~1.5s so it cannot clobber the follow's own status. The dismissal
+ *  IS the act — saving a spread retires it permanently (the
+ *  empty-spreads check); a reader who saves nothing hears it once per
+ *  session, which is the most the room will ever say about it. */
+let spreadPrompted = false;
+let spreadPromptTimer: number | null = null;
+function maybeSpreadPrompt(): void {
+  if (spreadPrompted) return;
+  if (stackB.length === 0 || stackA.length === 0) return;
+  if (Object.keys(loadSpreads()).length > 0) return;
+  spreadPrompted = true;
+  if (spreadPromptTimer !== null) window.clearTimeout(spreadPromptTimer);
+  spreadPromptTimer = window.setTimeout(() => {
+    spreadPromptTimer = null;
+    setStatus("keeping this shape? name it a spread — shelf · spreads");
+  }, 1500);
+}
+
 /** Rebuild the columns from a saved arrangement (the history entry
  *  restorer below is a different animal: depths and one work, not
  *  whole memberships). The shape rules live in layout.ts: the
@@ -362,6 +407,12 @@ function storeSpreads(map: Record<string, SavedSpread>): void {
  *  says it). */
 async function restoreColumns(saved: SavedLayout): Promise<{ any: boolean; gone: number }> {
   if (!client) return { any: false, gone: 0 };
+  // Stage the saved staging (§5 seats) and mark the next render as a
+  // restore: it will replay these offsets — or top, where the spread
+  // never recorded a seat — instead of preserving the displaced
+  // arrangement's scroll positions.
+  restoringLayout = true;
+  pendingSeats = saved.seats ?? null;
   const nextExpanded = new Set<string>();
   let any = false;
   let gone = 0;
@@ -988,14 +1039,28 @@ function gatherableEnds(): GatherableEnd[] {
   return out;
 }
 
+/** FR-172 §4.3: gather gets its one line of context. The panel that
+ *  offers gathering renders only mid-authoring, deep in a flow a new
+ *  reader may have entered by accident — and "an end can hold
+ *  several passages" is exactly the concept that has no other
+ *  introduction (§1's finding). The line rides the panel's FIRST
+ *  appearances of the session and retires at the first successful
+ *  gather: taught until practiced, then out of the way. Not
+ *  persisted — a new session may teach again, which is the docent's
+ *  right. */
+let gatherTaught = false;
+
 function gatherPanelHtml(): string {
   const ends = gatherableEnds();
   if (ends.length === 0) return "";
   const chips = ends
     .map((e) => `<button class="type-pick gather-pick" data-gather-link="${e.linkId}" data-gather-end="${e.endName}" style="border-color:${e.color};color:${e.color}">+ ${esc(e.label)} <span class="quiet">(${e.count})</span></button>`)
     .join("");
+  const context = gatherTaught ? "" :
+    `<p class="quiet small gather-context">an end of a connection can hold several passages — gathering adds this one to the end it names, and every member keeps its place as an ordinal (2/3)</p>`;
   return `<div class="type-panel" id="gather-panel">
     <h3>or gather this passage into an existing end</h3>
+    ${context}
     <div class="type-row">${chips}</div>
   </div>`;
 }
@@ -1015,6 +1080,9 @@ async function gatherDraftSelection(linkId: number, endName: string): Promise<vo
     return;
   }
   undoLog.push({ kind: "gather", linkId, endName, attachment, works: [originPane.workId] });
+  // Taught until practiced: the gather panel's context line retires
+  // with this, the reader's first successful gather.
+  gatherTaught = true;
   if (undoLog.length > 10) undoLog.shift();
   updateStackEntry(d.from, originPane.workId, { ...originPane, links: await client.linksFor(originPane.workId) });
   render();
@@ -1217,10 +1285,19 @@ function render(): void {
     app.innerHTML = `<div class="gate">
       <h1>Xudanu <span>classic</span></h1>
       <p class="quiet">A reading posture for the docuverse.<br>${gateSubtitle()}</p>
+      <p class="quiet small gate-walk">new here? <a href="#" id="gate-walk">take the ninety-second walk</a> — three short works, one lesson each</p>
       <button id="connect">connect</button>
       <p id="gate-status" class="quiet"></p>
     </div>`;
     document.getElementById("connect")!.onclick = () => void connect();
+    // The docent's front door (FR-172): connect, then open First
+    // Steps 1. walkIntent defers the open until the session stands —
+    // the work list must load before the title lookup can answer.
+    document.getElementById("gate-walk")?.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      walkIntent = true;
+      void connect();
+    });
     return;
   }
 
@@ -1245,8 +1322,11 @@ function render(): void {
       </div>`
     : openTrail
       ? trailArticle(openTrail)
-      : `<article><p class="quiet">Search, or follow a trail. Underlines are live connections —
-        click one to open the far end beside this work, joined by a beam.</p></article>`;
+      : `<article>
+        <p class="quiet">New here? <a href="#" class="walk-link" id="home-walk">Take the ninety-second walk</a> — three short works, one lesson each.</p>
+        <p class="quiet">Search, or follow a trail. Underlines are live connections —
+          click one to open the far end beside this work, joined by a beam.</p>
+      </article>`;
 
   // The draft panels are modals over the whole surface, not parts of
   // the panes grid: they render in BOTH postures. In the windows
@@ -1275,7 +1355,7 @@ function render(): void {
           <button id="hist-fwd" title="forward (alt-→)">›</button>
           <button id="mode-toggle" title="switch posture">${mode === "windows" ? "⧉ windows" : "▤ panes"}</button>
           <button id="skin-toggle" title="switch skin — ink or the mockup paper look">${skin === "paper" ? "paper" : "ink"}</button>
-          <button id="nav-toggle" title="show or hide the shelf">☰</button>
+          <button id="nav-toggle" title="show or hide the shelf">☰ shelf</button>
           ${canWrite() ? `<button id="new-work" title="create a new work in the docuverse">+</button>` : ""}
         </span>
         ${!canWrite() ? `<span class="quiet small room-label" title="${canConnect() ? "reading and connecting are open — writing is signed-in in the workspace" : "this server is read-only"}">${canConnect() ? "◦ reading room" : "◦ read-only"}</span>` : ""}
@@ -1297,10 +1377,26 @@ function render(): void {
   // The deck keeps its place across a re-render (render rebuilds the
   // whole tree; without this every state change would snap back to A).
   if (keepDeck > 0) document.getElementById("panes")?.scrollTo({ left: keepDeck });
-  for (const tag of COLS) {
-    if (keepScroll[tag] !== undefined) {
+  if (restoringLayout) {
+    // A restore is its own scroll history: the offsets captured above
+    // belong to the displaced arrangement, which is gone. Replay the
+    // saved seats — the staging, not just the cast — or top where the
+    // spread never recorded one (and for every seat an older build
+    // never wrote). Consumed here: later renders keep whatever this
+    // one established, the ordinary way.
+    restoringLayout = false;
+    const seats = pendingSeats;
+    pendingSeats = null;
+    for (const tag of COLS) {
       const sc = document.getElementById(`scroll-${tag}`);
-      sc?.scrollTo({ top: keepScroll[tag] });
+      sc?.scrollTo({ top: seats?.[tag] ?? 0 });
+    }
+  } else {
+    for (const tag of COLS) {
+      if (keepScroll[tag] !== undefined) {
+        const sc = document.getElementById(`scroll-${tag}`);
+        sc?.scrollTo({ top: keepScroll[tag] });
+      }
     }
   }
 
@@ -1310,6 +1406,7 @@ function render(): void {
   renderLibraryPanel();
   wireSearch();
   wireMainWorkLinks();
+  wireWalkLinks();
   wireHistoryButtons();
   wireRevise();
   wireLinkDraft();
@@ -1623,19 +1720,42 @@ function similarPanelHtml(): string {
 let worksList: WorkListing[] = [];
 let worksLoaded = false;
 
-async function ensureWorks(force = false): Promise<void> {
-  if ((worksLoaded && !force) || !client) return;
+/** FR-172 (the docent): the walk's first work, found by title
+ *  prefix — corpus-agnostic, since ids differ per door (the VPS
+ *  lesson). Seeded by scripts/seed-first-steps.mjs; on a door that
+ *  carries no walk, the affordances degrade to a quiet note. */
+const WALK_TITLE_PREFIX = "First Steps — 1";
+function walkWorkId(): number | null {
+  const w = worksList.find((x) => x.title.startsWith(WALK_TITLE_PREFIX));
+  return w ? decimalWorkId(w.work_id) : null;
+}
+/** Set by the gate's "take the walk" line: connect first, then open
+ *  the walk's first work. One shot — consumed on the booting
+ *  connect, when the work list can answer the title lookup. */
+let walkIntent = false;
+
+let worksInFlight: Promise<void> | null = null;
+function ensureWorks(force = false): Promise<void> {
+  const c = client;
+  if (!c) return Promise.resolve();
+  if (worksInFlight && !force) return worksInFlight;
+  if (worksLoaded && !force) return Promise.resolve();
   worksLoaded = true;
-  try {
-    worksList = await client.listWorks();
-    // The server lists works sorted by title (work id as tiebreak) —
-    // the sidebar renders that order directly. Do NOT re-sort here:
-    // localeCompare treats punctuation (the "—" in "Gallery — …")
-    // as sorting before letters, which scrambles reader expectation.
-    renderLibraryPanel();
-  } catch {
-    worksList = [];
-  }
+  worksInFlight = (async () => {
+    try {
+      worksList = await c.listWorks();
+      // The server lists works sorted by title (work id as tiebreak) —
+      // the sidebar renders that order directly. Do NOT re-sort here:
+      // localeCompare treats punctuation (the "—" in "Gallery — …")
+      // as sorting before letters, which scrambles reader expectation.
+      renderLibraryPanel();
+    } catch {
+      worksList = [];
+    } finally {
+      worksInFlight = null;
+    }
+  })();
+  return worksInFlight;
 }
 
 /** Open a work from a reader gesture — a docuverse click, a search
@@ -1672,6 +1792,7 @@ async function openBeside(workId: number, entry?: StackEntry): Promise<void> {
   // render() rebuilds the status line empty — any message must land
   // after it. A re-activation changed nothing the eye can see.
   if (wasOpen) setStatus(`${wasOpen.title} — already open in this column`);
+  maybeSpreadPrompt();
 }
 
 /** Compact age for the spreads list ("4m", "2h", "3d"). */
@@ -1694,18 +1815,15 @@ function renderLibraryPanel(): void {
   // but a quiet grey line at the top of the screen is easy to miss —
   // the panel the reader is about to click carries the sign itself.
   const held = draft !== null && draft.stage === "origin";
-  // Spreads: the reader's own arrangements, summoned by name. The
-  // save row is always present — the standing affordance that this
-  // arrangement is keepable; the list beneath says what is kept.
+  // Spreads: the reader's own arrangements, summoned by name. FR-172
+  // moved the section to the TOP of the shelf — the NeXT shelf logic:
+  // kept places before the corpus, so "spread" is a word the reader
+  // meets at first glance instead of three layers down. The save row
+  // is always present — the standing affordance that this arrangement
+  // is keepable; the list beneath says what is kept.
   const spreads = loadSpreads();
   const names = Object.keys(spreads).sort((x, y) => spreads[y].at - spreads[x].at);
-  el.innerHTML = `<h3>${held ? `docuverse — click a work to choose the far end` : `docuverse`}</h3>` +
-    worksList
-      // One id encoding everywhere: decimal, matching the #w1036 URL
-      // form — identity.ts owns the rule (and its unit tests).
-      .map((w) => `<a href="#" data-work="${decimalWorkId(w.work_id)}">${esc(libraryLabel(w))}</a>`)
-      .join("") +
-    `<h3>spreads</h3>
+  el.innerHTML = `<h3>spreads</h3>
     <div class="spread-save-row">
       <input id="spread-name" placeholder="name this arrangement" maxlength="48" autocomplete="off">
       <button id="spread-save" class="revise-btn" title="record the current three-column arrangement under this name">save</button>
@@ -1714,7 +1832,13 @@ function renderLibraryPanel(): void {
       <a href="#" data-spread="${esc(n)}" title="restore this arrangement">${esc(n)}</a>
       <span class="quiet small spread-age">${ago(spreads[n].at)}</span>
       <button class="close-pane" data-spread-del="${esc(n)}" title="forget this spread">×</button>
-    </div>`).join("") || `<p class="quiet small">none saved yet</p>`}`;
+    </div>`).join("") || `<p class="quiet small">none saved yet</p>`}
+    <h3>${held ? `docuverse — click a work to choose the far end` : `docuverse`}</h3>
+    ${worksList
+      // One id encoding everywhere: decimal, matching the #w1036 URL
+      // form — identity.ts owns the rule (and its unit tests).
+      .map((w) => `<a href="#" data-work="${decimalWorkId(w.work_id)}">${esc(libraryLabel(w))}</a>`)
+      .join("")}`;
   el.querySelectorAll<HTMLAnchorElement>("a[data-work]").forEach((a) => {
     a.onclick = (ev) => {
       ev.preventDefault();
@@ -1856,6 +1980,20 @@ async function connect(): Promise<void> {
       history.replaceState(st, "", `#w${top}`);
       if (wm && !inLayout) void openWork(w, "A", false);
     }
+    // The gate's walk line (FR-172): the session stands and the
+    // works are listed — open First Steps 1 in column A. Rides on
+    // top of whatever the session restored; a door without the
+    // seeds answers honestly instead of silently doing nothing.
+    if (walkIntent) {
+      walkIntent = false;
+      const wid = walkWorkId();
+      if (wid === null) {
+        setStatus("the walk is not seeded on this door");
+      } else {
+        await openWork(wid, "A", true);
+        setStatus("the walk — follow the underline in this work");
+      }
+    }
   }
   lastNavKey = histKey();
 }
@@ -1982,6 +2120,21 @@ document.addEventListener("click", (ev) => {
     openBeside(wid).catch((e) => setStatus((e as Error).message));
   }
 });
+
+/** The docent's second door (FR-172): the home article's walk link,
+ *  live only in the connected empty state. The gate's line goes
+ *  through walkIntent instead — see connect(). */
+function wireWalkLinks(): void {
+  document.getElementById("home-walk")?.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    const wid = walkWorkId();
+    if (wid === null) {
+      setStatus("the walk is not seeded on this door");
+      return;
+    }
+    void openWork(wid, "A", true).catch((e) => setStatus((e as Error).message));
+  });
+}
 
 function wireMainWorkLinks(): void {
   document.querySelectorAll<HTMLAnchorElement>("main a[data-work]").forEach((a) => {
@@ -2159,6 +2312,7 @@ async function follow(linkId: number, from: Col = "a", owner?: number): Promise<
   setStatus(firstLine(p.text, far) + (already
     ? " — already open in column " + target.toUpperCase()
     : " — column " + target.toUpperCase()));
+  maybeSpreadPrompt();
 }
 
 let chipTimer: number | null = null;
