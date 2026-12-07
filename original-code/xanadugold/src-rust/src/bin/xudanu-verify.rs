@@ -7,14 +7,19 @@
 //! saved attest_span attestation against a pinned key — no server,
 //! no data dir.
 //!
+//! FR-173 extends receipts to whole documents: an attest_work
+//! response (or its bare attestation, recognized by the
+//! `"type": "work"` discriminator) verifies the same way.
+//!
 //! Usage:
 //!   xudanu-verify <data-dir> [--work <id>...]
 //!   xudanu-verify --receipt <saved.json> --key <hex64> [--text <quote>]
 //!
-//! The receipt file may be the whole attest_span response (it
-//! carries `attestation` and `text`) or the bare attestation
-//! object. Exit 0 when every check passes, 1 otherwise. Report is
-//! printed as JSON on stdout; diagnostics go to stderr.
+//! The receipt file may be the whole attest_span / attest_work
+//! response (it carries `attestation` and optional `text`) or the
+//! bare attestation object. Exit 0 when every check passes, 1
+//! otherwise. Report is printed as JSON on stdout; diagnostics go
+//! to stderr.
 
 use std::path::Path;
 

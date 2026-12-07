@@ -152,10 +152,11 @@ What connections touch it, and who wrote what?</pre>
 <table>
 <tr><th>Tool</th><th>What it does</th></tr>
 <tr><td><code>search_works</code></td><td>Full-text search across works the session can read, with context snippets and metadata</td></tr>
-<tr><td><code>read_work</code></td><td>A work's full text, transclusions resolved (windows show their live source content)</td></tr>
+<tr><td><code>read_work</code></td><td>A work's full text, transclusions resolved (windows show their live source content), with its content hash; fresh untruncated reads carry a signed whole-document attestation</td></tr>
 <tr><td><code>read_span</code></td><td>A specific span, optionally pinned to a revision; the returned excerpt is hash-stamped, and fresh reads carry a signed attestation</td></tr>
 <tr><td><code>attest_span</code></td><td>The quoting read: a span of a work's <em>current</em> state, its content hash, and a server-signed receipt (work, span, excerpt hash, state commitment, timestamp, Ed25519 signature). The receipt verifies offline against a pinned key — quote with it and anyone can check the quote without the document</td></tr>
-<tr><td><code>verify_receipt</code></td><td>Check a saved receipt's signature, excerpt text, and live state — in-band convenience, honestly labeled; the independent path is <code>xudanu-verify --receipt</code> with a pinned key</td></tr>
+<tr><td><code>attest_work</code></td><td>The document read: a work's <em>current</em> resolved reading (the unit an agent consumes), its content hash, and a server-signed receipt (work, revision, content hash, char count, state commitment, Ed25519 signature). Verifies offline against a pinned key — save the whole response and anyone can prove the document without the server and without a copy of the corpus. Works over the 100,000-char tool limit are refused honestly — attest a range instead</td></tr>
+<tr><td><code>verify_receipt</code></td><td>Check a saved receipt — span or whole document — for signature validity, text match, and live state; in-band convenience, honestly labeled; the independent path is <code>xudanu-verify --receipt</code> with a pinned key</td></tr>
 <tr><td><code>verify_work</code></td><td>Verify a previously returned span against its recorded hash — quotable with confidence</td></tr>
 <tr><td><code>find_backlinks</code></td><td>Every connection pointing at a work — the both-ends property, from the agent's chair</td></tr>
 <tr><td><code>who_transcluded</code></td><td>Which works reuse a passage, and where it came from</td></tr>
@@ -173,6 +174,18 @@ What connections touch it, and who wrote what?</pre>
 <pre>xudanu-verify --receipt saved.json --key &lt;hex64&gt;</pre>
 
 <p>The key to pin is the server's <code>server_id</code> (returned in the response and in the MCP <code>initialize</code> handshake), and it is always published at <code>/.well-known/xudanu-server.json</code>. Honest limits: pinning on first use is the weak edge — pre-pin from the well-known document for the strong path; a receipt proves the quote matched the attested state, not that the state is fresh (stale receipts report their state rather than failing); and the in-band <code>verify_receipt</code> tool checks the signature against the same channel that delivered it — convenience, not independent proof. A lying relay between you and the server can no longer alter or fabricate content undetected; the server's own key remains the trust root.</p>
+
+<h3 id="attested-docs">Attested documents: receipts for whole works (FR-173)</h3>
+
+<p>The unit an agent actually consumes is the document, not the span. <code>attest_work</code> is <code>attest_span</code> lifted to that unit: it returns the work's current reading — transclusions resolved to their live source text — plus a receipt binding work id, revision, content hash, and char count under the server's Ed25519 key. <code>read_work</code> carries the same receipt automatically on fresh reads that are not truncated. Save the whole response; the receipt is the proof:</p>
+
+<pre>xudanu-verify --receipt saved.json --key &lt;hex64&gt;          # exit 0: the document is what the server attested
+xudanu-verify --receipt saved.json --key &lt;hex64&gt; --text 'the text you have'   # check a specific copy
+echo $? </pre>
+
+<p>Work receipts carry <code>"type": "work"</code>; the older span receipts have no type field and verify unchanged — one verifier handles both. What the proof says: the text you hold is bit-identical to the reading the server attested at the receipt's timestamp, signed by the pinned key — so no party between you and the server can alter or fabricate the document undetected. What it does <em>not</em> say: that the state is current (stale receipts report <code>live_state.unchanged=false</code> rather than failing), or that the key deserves your trust — pin it from the well-known document before the first session for the strong path. A work whose reading exceeds the tool's 100,000-character limit is refused, not fudged: a receipt over part of the reading would claim the whole — attest ranges of such works with <code>attest_span</code>.</p>
+
+<p>Recipe: for any document you will summarize, relay, quote from, or hand to another agent, call <code>attest_work</code> once and keep the response with your output. The pair (receipt + text) is self-contained, machine-checkable evidence — the report prints as JSON, and the exit code is 0 or 1, so an automated pipeline can gate on it.</p>
 
 <h2 id="addressing">5. Addressing: xudanu:// references</h2>
 

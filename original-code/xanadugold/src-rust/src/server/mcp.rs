@@ -17,9 +17,14 @@ pub const MCP_INSTRUCTIONS: &str = "\
 This is a Xudanu docuverse: documents (works) connected by typed, two-way \
 links, where text can be shared between works by transclusion. \
 Work method: search_works finds candidate works by content; read_work reads \
-one fully (transclusions resolve to their live source text); when quoting, \
-use read_span — pin a revision (?rev=N) when the exact wording matters — \
-and confirm quotes with verify_work before repeating them. \
+one fully (transclusions resolve to their live source text; fresh untruncated \
+reads carry a signed attestation); when quoting, use read_span — pin a \
+revision (?rev=N) when the exact wording matters — and confirm quotes with \
+verify_work before repeating them. For a whole document you will consume, \
+relay, or cite, call attest_work instead: it returns the text plus a \
+server-signed receipt that verifies offline against the pinned key \
+(xudanu-verify --receipt), proving the document bit-identical to the \
+attested state; attest_span does the same for an exact span. \
 find_backlinks and who_transcluded explore connections; get_prov answers \
 authorship; compare_versions shows change over time; watch_work subscribes \
 to changes. Cite content by its reference: \
@@ -185,7 +190,7 @@ pub fn tool_descriptors(writes_enabled: bool) -> Vec<Value> {
         }),
         json!({
             "name": "read_work",
-            "description": "Read a work with inline transclusions resolved. Returns the flattened text plus provenance-bearing span ranges.",
+            "description": "Read a work with inline transclusions resolved. Returns the flattened text (with its BLAKE3 content hash), provenance-bearing span ranges, and — on fresh reads that are not truncated — a signed attestation binding the whole reading to the server's current state; works too large to return whole are not attestable (use attest_span for ranges of them).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -222,13 +227,24 @@ pub fn tool_descriptors(writes_enabled: bool) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "verify_receipt",
-            "description": "Check a saved attestation (the attestation object from attest_span): signature validity, excerpt-text match when text is supplied, and whether the span is still live and unchanged. Honest limits: the signature is checked against THIS server's key, in-band — convenient, but the channel verifying itself is circular; for independent verification pin the key and run xudanu-verify --receipt offline. A stale receipt is not a failure: it reports 'true at the notarized state' and live_state.unchanged=false.",
+            "name": "attest_work",
+            "description": "Notarize a work's CURRENT reading — the whole document an agent consumes, transclusions resolved to their live source text: returns the full text, its BLAKE3 content hash, and a server-signed attestation (receipt) binding work, revision, content hash, and char count. The receipt verifies offline against a pinned key (xudanu-verify --receipt) — save the whole response and anyone can prove the document bit-identical to the state the server attested, with no server and no document store. Works whose reading exceeds the 100,000-char tool limit are refused (a truncated reading cannot be notarized honestly) — attest a range with attest_span instead. The server_id field is the server's Ed25519 verifying key in hex (trust-on-first-use; the strong path is pre-pinning it from the server's /.well-known/xudanu-server.json identity document).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "receipt": {"type": "object", "description": "The attestation object from attest_span"},
-                    "text": {"type": "string", "description": "Optional text to check against the receipt's excerpt hash"}
+                    "work": {"type": "integer", "description": "Work id"}
+                },
+                "required": ["work"]
+            }
+        }),
+        json!({
+            "name": "verify_receipt",
+            "description": "Check a saved attestation (the attestation object from attest_span or attest_work): signature validity, text match when text is supplied, and whether the content is still live and unchanged. Honest limits: the signature is checked against THIS server's key, in-band — convenient, but the channel verifying itself is circular; for independent verification pin the key and run xudanu-verify --receipt offline. A stale receipt is not a failure: it reports 'true at the notarized state' and live_state.unchanged=false.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "receipt": {"type": "object", "description": "The attestation object from attest_span or attest_work"},
+                    "text": {"type": "string", "description": "Optional text to check against the receipt's content hash"}
                 },
                 "required": ["receipt"]
             }
@@ -737,6 +753,27 @@ fn call_tool(agent: &mut AgentSession, name: &str, args: &Value) -> Result<Value
             let total_chars = resolved.text.chars().count();
             let truncated = total_chars > MAX_TOOL_TEXT_CHARS;
             let text: String = resolved.text.chars().take(MAX_TOOL_TEXT_CHARS).collect();
+            // FR-173: content hash of the RETURNED text (the
+            // verbatim thing, read_span's convention) — integrity
+            // half. Fresh untruncated reads additionally carry the
+            // authenticity half: the whole-work receipt. Truncated
+            // readings stay honestly unattested (a receipt over part
+            // of the reading would claim the whole).
+            let content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+            let attestation = if truncated {
+                None
+            } else {
+                let n = server
+                    .notarize_work(session, work)
+                    .map_err(|e| format!("notarization failed: {}", e))?;
+                if !n.verify_content(&text) {
+                    return Err(
+                        "internal inconsistency: notarization does not match the returned text"
+                            .to_string(),
+                    );
+                }
+                Some(n.to_json())
+            };
             let span_count = resolved.span_ranges.len();
             let span_ranges: Vec<Value> = resolved
                 .span_ranges
@@ -750,17 +787,22 @@ fn call_tool(agent: &mut AgentSession, name: &str, args: &Value) -> Result<Value
                     })
                 })
                 .collect();
-            Ok(json!({
+            let mut result = json!({
                 "work_id": work,
                 "title": title,
                 "revision_count": revision_count,
                 "uri": WorkRef::work(work).to_uri(),
                 "total_chars": total_chars,
                 "truncated": truncated,
+                "content_hash": content_hash,
                 "text": text,
                 "span_ranges": span_ranges,
                 "span_range_count": span_count
-            }))
+            });
+            if let Some(a) = attestation {
+                result["attestation"] = a;
+            }
+            Ok(result)
         }
         "read_span" => {
             let work = work_arg(args)?;
@@ -899,6 +941,78 @@ fn call_tool(agent: &mut AgentSession, name: &str, args: &Value) -> Result<Value
                 "server_id": server_id,
             }))
         }
+        "attest_work" => {
+            // FR-173: the document read that proves itself —
+            // whole-work sibling of attest_span. The server
+            // re-resolves the current reading and signs what IS.
+            // Truncation is refused, not fudged: a receipt over part
+            // of the reading would claim the whole.
+            let work = work_arg(args)?;
+            server
+                .ensure_can_read(session, work)
+                .map_err(|e| format!("work {} not readable: {}", work, e))?;
+            let title = server.work_title(work);
+            let resolved = server
+                .resolve_inline_transclusions(work)
+                .map_err(|e| format!("resolution failed: {}", e))?;
+            // Read after resolution: materializing virtual elements
+            // can revise the work, and the receipt (notarize_work
+            // reads this after ITS resolve) must name the same state.
+            let revision_count = server
+                .work(work)
+                .map_err(|e| format!("work {} not found: {}", work, e))?
+                .revision_count();
+            let total_chars = resolved.text.chars().count();
+            if total_chars > MAX_TOOL_TEXT_CHARS {
+                return Err(format!(
+                    "work {} is {} chars, over the {}-char tool limit — a truncated \
+                     reading cannot be notarized honestly; attest a range instead \
+                     (attest_span)",
+                    work, total_chars, MAX_TOOL_TEXT_CHARS
+                ));
+            }
+            let text = resolved.text;
+            let content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+            let n = server
+                .notarize_work(session, work)
+                .map_err(|e| format!("notarization failed: {}", e))?;
+            // Pairing guard: the receipt must cover exactly the
+            // returned text — the agent relays what it was shown.
+            if !n.verify_content(&text) || n.revision != revision_count {
+                return Err(
+                    "internal inconsistency: notarization does not match the returned reading"
+                        .to_string(),
+                );
+            }
+            let vk = server.server_verifying_key();
+            let server_id = hex_string(vk.as_bytes());
+            let mut reference = WorkRef::work(work);
+            reference.revision = Some(n.revision);
+            let span_ranges: Vec<Value> = resolved
+                .span_ranges
+                .iter()
+                .take(MAX_SPAN_RANGES)
+                .map(|s| {
+                    json!({
+                        "flat_start": s.flat_start,
+                        "flat_end": s.flat_end,
+                        "resolved_content": s.resolved_content.chars().take(MAX_TOOL_TEXT_CHARS).collect::<String>()
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "work_id": work,
+                "title": title,
+                "revision": n.revision,
+                "content_hash": content_hash,
+                "char_count": n.char_count,
+                "uri": reference.to_uri(),
+                "text": text,
+                "span_ranges": span_ranges,
+                "attestation": n.to_json(),
+                "server_id": server_id,
+            }))
+        }
         "verify_receipt" => {
             // FR-171: in-band receipt check — convenience, honestly
             // labeled (the channel verifying itself is circular;
@@ -912,6 +1026,46 @@ fn call_tool(agent: &mut AgentSession, name: &str, args: &Value) -> Result<Value
                 .get("text")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            // FR-173: work receipts carry a "type" discriminator;
+            // span receipts (shipped earlier) have none and keep
+            // their shape unchanged.
+            if receipt.get("type").and_then(|t| t.as_str()) == Some("work") {
+                let n = crate::edition::notarize::WorkNotarization::from_json(&receipt)
+                    .map_err(|e| format!("invalid receipt: {}", e))?;
+                let vk = server.server_verifying_key();
+                let signature_valid = n.verify_signature(&vk);
+                let text_matches = match &text {
+                    Some(t) => Some(n.verify_content(t)),
+                    None => None,
+                };
+                // Live state: re-resolve the CURRENT reading and ask
+                // whether it still hashes to the receipt's content
+                // (the document question — sources included, since
+                // transclusions resolve live).
+                let live_state = if server.work(n.work_id).is_ok() {
+                    match server.resolve_inline_transclusions(n.work_id) {
+                        Ok(resolved) => {
+                            let unchanged =
+                                crate::edition::notarize::work_content_hash(&resolved.text)
+                                    == n.content_hash;
+                            json!({"checked": true, "unchanged": unchanged})
+                        }
+                        Err(e) => json!({"checked": false, "reason": e.to_string()}),
+                    }
+                } else {
+                    json!({"checked": false, "reason": "work not found on this server"})
+                };
+                return Ok(json!({
+                    "work_id": n.work_id,
+                    "revision": n.revision,
+                    "char_count": n.char_count,
+                    "timestamp": n.timestamp,
+                    "signature_valid": signature_valid,
+                    "text_matches": text_matches,
+                    "live_state": live_state,
+                    "note": "signature is checked in-band against this server's key; for independent verification pin the key and run xudanu-verify --receipt offline. A stale receipt reports its state honestly: true at the notarized timestamp, live_state.unchanged=false."
+                }));
+            }
             let n = crate::edition::notarize::RangeNotarization::from_json(&receipt)
                 .map_err(|e| format!("invalid receipt: {}", e))?;
             let vk = server.server_verifying_key();
@@ -1782,6 +1936,9 @@ fn work_arg(args: &Value) -> Result<u64, String> {
 /// carries `attestation` and optional `text`). `key_hex` is the
 /// pinned Ed25519 verifying key. No server, no data dir — the
 /// strong, independent path.
+/// FR-173: work receipts (`"type": "work"` — the attestation from
+/// attest_work, bare or wrapped in the whole response) verify the
+/// same way; span receipts keep their shape unchanged.
 pub fn verify_receipt_value(file: &Value, key_hex: &str, text_arg: Option<&str>) -> Value {
     let vk = match verifying_key_from_hex(key_hex) {
         Ok(vk) => vk,
@@ -1794,6 +1951,39 @@ pub fn verify_receipt_value(file: &Value, key_hex: &str, text_arg: Option<&str>)
         }
     };
     let receipt = file.get("attestation").unwrap_or(file);
+    // FR-173: the type discriminator routes whole-document
+    // receipts; span receipts predate it and parse unchanged.
+    if receipt.get("type").and_then(|t| t.as_str()) == Some("work") {
+        let n = match crate::edition::notarize::WorkNotarization::from_json(receipt) {
+            Ok(n) => n,
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "mode": "receipt",
+                    "receipt_type": "work",
+                    "error": format!("invalid receipt: {}", e),
+                })
+            }
+        };
+        let text = text_arg.or_else(|| file.get("text").and_then(|t| t.as_str()));
+        let signature_valid = n.verify_signature(&vk);
+        let text_matches = text.map(|t| n.verify_content(t));
+        let char_count_matches = text.map(|t| t.chars().count() as u64 == n.char_count);
+        let ok = signature_valid && text_matches.unwrap_or(true);
+        return json!({
+            "ok": ok,
+            "mode": "receipt",
+            "receipt_type": "work",
+            "work_id": n.work_id,
+            "revision": n.revision,
+            "char_count": n.char_count,
+            "timestamp": n.timestamp,
+            "signature_valid": signature_valid,
+            "text_matches": text_matches,
+            "char_count_matches": char_count_matches,
+            "checks_note": "offline verification: the document text is bit-identical to the state the server attested at the receipt timestamp, signed by the pinned key. Says nothing about freshness, availability, or the key-to-identity binding.",
+        });
+    }
     let n = match crate::edition::notarize::RangeNotarization::from_json(receipt) {
         Ok(n) => n,
         Err(e) => {
@@ -1811,6 +2001,7 @@ pub fn verify_receipt_value(file: &Value, key_hex: &str, text_arg: Option<&str>)
     json!({
         "ok": ok,
         "mode": "receipt",
+        "receipt_type": "range",
         "work_id": n.work_id,
         "char_start": n.char_start,
         "char_end": n.char_end,
@@ -2719,6 +2910,345 @@ mod tests {
         let forged: Value = serde_json::from_str(
             &std::fs::read_to_string(format!("{}/mcp-receipt-forged.json", dir))
                 .expect("mcp-receipt-forged.json fixture"),
+        )
+        .expect("forged fixture is JSON");
+        let report = verify_receipt_value(&forged, &key, None);
+        assert!(!report["ok"].as_bool().unwrap());
+        assert!(
+            !report["signature_valid"].as_bool().unwrap(),
+            "forged signature must not verify"
+        );
+        // The forged receipt still parses and reports fields —
+        // failures are data, not crashes.
+        assert_eq!(report["work_id"], forged["work_id"]);
+    }
+
+    // ---- FR-173: attested documents ----
+
+    #[test]
+    fn attest_work_returns_verifiable_document_receipt() {
+        let (mut agent, works) = agent_with_works();
+        let result = call(&mut agent, "attest_work", json!({"work": works[0]})).unwrap();
+        assert_eq!(result["text"], "alpha beta gamma delta");
+        assert_eq!(result["char_count"], 22);
+        assert_eq!(
+            result["content_hash"].as_str().unwrap(),
+            blake3::hash(b"alpha beta gamma delta").to_hex().to_string()
+        );
+        let receipt_json = result["attestation"].clone();
+        let n = crate::edition::notarize::WorkNotarization::from_json(&receipt_json)
+            .expect("receipt parses");
+        assert_eq!(n.work_id, works[0]);
+        assert_eq!(n.char_count, 22);
+        // Response revision == receipt revision == the work's live
+        // revision count (read after resolution, like the receipt).
+        let rev = result["revision"].as_u64().unwrap();
+        assert_eq!(n.revision, rev);
+        assert_eq!(agent.server.work(works[0]).unwrap().revision_count(), rev);
+        // The response carries the verifying key, and it is the SAME
+        // key the well-known identity document serves — the key
+        // distribution loop closes.
+        let server_id = result["server_id"].as_str().expect("server_id present");
+        assert_eq!(
+            agent.server.well_known_identity()["server_id"]
+                .as_str()
+                .unwrap(),
+            server_id
+        );
+        // Signature + content verify with that key, fully offline.
+        let vk = key_from_hex(server_id);
+        assert!(n.verify_signature(&vk), "receipt signature verifies");
+        assert!(
+            n.verify_content("alpha beta gamma delta"),
+            "receipt covers the document"
+        );
+        // The type discriminator routes: a work receipt must never
+        // parse as a span receipt (cross-kind replay fails closed).
+        assert!(crate::edition::notarize::RangeNotarization::from_json(&receipt_json).is_err());
+    }
+
+    #[test]
+    fn attest_work_tamper_and_wrong_key_are_detected() {
+        let (mut agent, works) = agent_with_works();
+        let result = call(&mut agent, "attest_work", json!({"work": works[0]})).unwrap();
+        let vk = key_from_hex(result["server_id"].as_str().unwrap());
+        let receipt_json = result["attestation"].clone();
+        let n = crate::edition::notarize::WorkNotarization::from_json(&receipt_json).unwrap();
+        assert!(n.verify_signature(&vk));
+
+        // One flipped signature nibble.
+        let mut tampered = receipt_json.clone();
+        let sig = tampered["signature"].as_str().unwrap().to_string();
+        let flipped = if sig.starts_with('0') {
+            format!("1{}", &sig[1..])
+        } else {
+            format!("0{}", &sig[1..])
+        };
+        tampered["signature"] = json!(flipped);
+        let n2 = crate::edition::notarize::WorkNotarization::from_json(&tampered).unwrap();
+        assert!(!n2.verify_signature(&vk), "tampered signature detected");
+
+        // Wrong key (a fresh, unrelated keypair).
+        let other = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        assert!(
+            !n.verify_signature(&other.verifying_key()),
+            "wrong key detected"
+        );
+
+        // Tampered text fails the content check.
+        assert!(
+            !n.verify_content("alpha beta gamma deltX"),
+            "tampered text detected"
+        );
+        // Cross-work confusion: a receipt for work A cannot prove
+        // work B's content.
+        let result_b = call(&mut agent, "attest_work", json!({"work": works[1]})).unwrap();
+        let n_b =
+            crate::edition::notarize::WorkNotarization::from_json(&result_b["attestation"].clone())
+                .unwrap();
+        assert!(
+            !n_b.verify_content("alpha beta gamma delta"),
+            "receipt is work-specific"
+        );
+    }
+
+    #[test]
+    fn read_work_carries_attestation_when_untruncated() {
+        let (mut agent, works) = agent_with_works();
+        let read = call(&mut agent, "read_work", json!({"work": works[0]})).unwrap();
+        assert_eq!(read["text"], "alpha beta gamma delta");
+        assert_eq!(read["truncated"], false);
+        assert_eq!(
+            read["content_hash"].as_str().unwrap(),
+            blake3::hash(b"alpha beta gamma delta").to_hex().to_string()
+        );
+        let receipt = read["attestation"].clone();
+        assert!(
+            receipt.is_object(),
+            "fresh untruncated read_work carries attestation"
+        );
+        let n = crate::edition::notarize::WorkNotarization::from_json(&receipt).unwrap();
+        let vk = key_from_hex(
+            agent.server.well_known_identity()["server_id"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(n.verify_signature(&vk));
+        assert!(n.verify_content("alpha beta gamma delta"));
+    }
+
+    #[test]
+    fn read_work_truncated_stays_unattested_and_attest_work_refuses() {
+        // A work over the tool-text limit: read_work truncates
+        // honestly (no receipt over part of the reading), and
+        // attest_work refuses — pointing at attest_span.
+        let (mut agent, _) = agent_with_works();
+        let big: String = "x".repeat(MAX_TOOL_TEXT_CHARS + 1);
+        let id = agent
+            .server
+            .create_work(agent.session, Edition::from_text(&big))
+            .unwrap();
+        let read = call(&mut agent, "read_work", json!({"work": id})).unwrap();
+        assert_eq!(read["truncated"], true);
+        assert_eq!(
+            read["text"].as_str().unwrap().chars().count(),
+            MAX_TOOL_TEXT_CHARS
+        );
+        // The hash still covers the RETURNED (truncated) text.
+        assert_eq!(
+            read["content_hash"].as_str().unwrap(),
+            blake3::hash("x".repeat(MAX_TOOL_TEXT_CHARS).as_bytes())
+                .to_hex()
+                .to_string()
+        );
+        assert!(
+            read.get("attestation").is_none(),
+            "truncated readings stay unattested (a receipt over part of the reading would claim the whole)"
+        );
+        let err = call(&mut agent, "attest_work", json!({"work": id})).unwrap_err();
+        assert!(
+            err.contains("attest_span"),
+            "refusal names the range alternative: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn verify_receipt_handles_work_receipts_in_band() {
+        let (mut agent, works) = writable_agent();
+        let result = call(&mut agent, "attest_work", json!({"work": works[0]})).unwrap();
+        let receipt = result["attestation"].clone();
+        // Live: signature ok, text ok, reading unchanged.
+        let live = call(
+            &mut agent,
+            "verify_receipt",
+            json!({"receipt": receipt, "text": "alpha beta gamma delta"}),
+        )
+        .unwrap();
+        assert!(live["signature_valid"].as_bool().unwrap());
+        assert!(live["text_matches"].as_bool().unwrap());
+        assert!(live["live_state"]["checked"].as_bool().unwrap());
+        assert!(live["live_state"]["unchanged"].as_bool().unwrap());
+        assert_eq!(live["revision"], result["revision"]);
+        assert_eq!(live["char_count"], 22);
+
+        // Revise the work; the OLD receipt is stale, not invalid.
+        call(
+            &mut agent,
+            "revise",
+            json!({"work": works[0], "text": "epsilon zeta eta theta"}),
+        )
+        .unwrap();
+        let stale = call(
+            &mut agent,
+            "verify_receipt",
+            json!({"receipt": receipt, "text": "alpha beta gamma delta"}),
+        )
+        .unwrap();
+        assert!(
+            stale["signature_valid"].as_bool().unwrap(),
+            "the signature still verifies — the receipt is true at its state"
+        );
+        assert!(stale["text_matches"].as_bool().unwrap());
+        assert!(
+            !stale["live_state"]["unchanged"].as_bool().unwrap(),
+            "stale receipt reports the reading has moved on"
+        );
+
+        // And a text that never was what the receipt covers fails
+        // the content check.
+        let lying = call(
+            &mut agent,
+            "verify_receipt",
+            json!({"receipt": receipt, "text": "epsilon zeta eta theta"}),
+        )
+        .unwrap();
+        assert!(!lying["text_matches"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn work_receipt_verifies_offline_and_detects_tampering() {
+        // The exact public path `xudanu-verify --receipt` uses: the
+        // whole attest_work response as the file, pinned key.
+        let (mut agent, works) = agent_with_works();
+        let attested = call(&mut agent, "attest_work", json!({"work": works[0]})).unwrap();
+        let key = attested["server_id"].as_str().unwrap().to_string();
+        let report = verify_receipt_value(&attested, &key, None);
+        assert!(report["ok"].as_bool().unwrap(), "report: {}", report);
+        assert_eq!(report["receipt_type"], "work");
+        assert!(report["signature_valid"].as_bool().unwrap());
+        assert!(report["text_matches"].as_bool().unwrap());
+        assert!(report["char_count_matches"].as_bool().unwrap());
+
+        // A bare receipt (no response wrapper) verifies too.
+        let bare = attested["attestation"].clone();
+        let report = verify_receipt_value(&bare, &key, None);
+        assert!(report["ok"].as_bool().unwrap());
+        assert!(report["signature_valid"].as_bool().unwrap());
+
+        // Tampered document text: the content check fails (the
+        // tamper also changes the length, so both diagnostics trip).
+        let mut tampered = attested.clone();
+        tampered["text"] = json!("alpha beta gamma deltaX");
+        let report = verify_receipt_value(&tampered, &key, None);
+        assert!(!report["ok"].as_bool().unwrap());
+        assert!(!report["text_matches"].as_bool().unwrap());
+        assert!(!report["char_count_matches"].as_bool().unwrap());
+
+        // Forged signature.
+        let mut forged = attested.clone();
+        let sig = forged["attestation"]["signature"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let flipped = if sig.starts_with('0') {
+            format!("1{}", &sig[1..])
+        } else {
+            format!("0{}", &sig[1..])
+        };
+        forged["attestation"]["signature"] = json!(flipped);
+        let report = verify_receipt_value(&forged, &key, None);
+        assert!(!report["ok"].as_bool().unwrap());
+        assert!(!report["signature_valid"].as_bool().unwrap());
+
+        // Span receipts still route unchanged (back-compat): a range
+        // receipt through the same verifier keeps its shape.
+        let span = call(
+            &mut agent,
+            "attest_span",
+            json!({"work": works[0], "start": 0, "end": 5}),
+        )
+        .unwrap();
+        let report = verify_receipt_value(&span, &key, None);
+        assert!(report["ok"].as_bool().unwrap(), "report: {}", report);
+        assert_eq!(report["receipt_type"], "range");
+    }
+
+    /// Regenerates the FR-173 work-receipt fixtures with a real
+    /// signed receipt. Not part of the suite: run deliberately with
+    ///   cargo test --features server --lib generate_f173 -- --ignored
+    /// and commit the output with the code change.
+    #[test]
+    #[ignore = "fixture generator — refresh deliberately"]
+    fn generate_f173_work_receipt_fixtures() {
+        let (mut agent, works) = agent_with_works();
+        let result = call(&mut agent, "attest_work", json!({"work": works[0]})).unwrap();
+        let key = result["server_id"].as_str().unwrap().to_string();
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/attestation-fixtures");
+        std::fs::write(
+            format!("{}/mcp-work-receipt-valid.json", dir),
+            serde_json::to_string_pretty(&result).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{}/mcp-work-receipt-valid.pubkey", dir),
+            format!("{}\n", key),
+        )
+        .unwrap();
+        // Forged: one flipped signature nibble.
+        let mut forged = result.clone();
+        let sig = result["attestation"]["signature"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let flipped = if sig.starts_with('0') {
+            format!("1{}", &sig[1..])
+        } else {
+            format!("0{}", &sig[1..])
+        };
+        forged["attestation"]["signature"] = json!(flipped);
+        std::fs::write(
+            format!("{}/mcp-work-receipt-forged.json", dir),
+            serde_json::to_string_pretty(&forged).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// The committed fixtures pin the work-receipt contract: the
+    /// valid receipt verifies against its pinned key through the
+    /// exact public path `xudanu-verify --receipt` uses; the forged
+    /// one fails.
+    #[test]
+    fn f173_fixtures_pin_the_work_receipt_contract() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/attestation-fixtures");
+        let key = std::fs::read_to_string(format!("{}/mcp-work-receipt-valid.pubkey", dir))
+            .expect("mcp-work-receipt-valid.pubkey fixture")
+            .trim()
+            .to_string();
+        let valid: Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{}/mcp-work-receipt-valid.json", dir))
+                .expect("mcp-work-receipt-valid.json fixture"),
+        )
+        .expect("valid fixture is JSON");
+        let report = verify_receipt_value(&valid, &key, None);
+        assert!(report["ok"].as_bool().unwrap(), "report: {}", report);
+        assert!(report["text_matches"].as_bool().unwrap());
+        assert_eq!(report["work_id"], valid["work_id"]);
+        assert_eq!(report["receipt_type"], "work");
+
+        let forged: Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{}/mcp-work-receipt-forged.json", dir))
+                .expect("mcp-work-receipt-forged.json fixture"),
         )
         .expect("forged fixture is JSON");
         let report = verify_receipt_value(&forged, &key, None);

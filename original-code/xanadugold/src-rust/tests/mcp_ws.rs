@@ -126,6 +126,12 @@ fn remote_read_tools_roundtrip() {
 
     let read = call(&mut target, "read_work", serde_json::json!({"work": first}));
     assert!(read["total_chars"].as_u64().unwrap() >= 10);
+    // FR-173: fresh remote document reads carry the whole-work
+    // receipt — same shape as the local path.
+    assert!(
+        read["attestation"].is_object(),
+        "fresh remote read_work carries attestation"
+    );
 
     let reuse = call(&mut target, "find_transclusions", serde_json::json!({}));
     assert!(reuse["total"].is_u64(), "fresh corpus answers zero edges");
@@ -220,6 +226,68 @@ fn remote_attest_span_verifies_offline() {
     );
     let err_text = v["result"]["content"][0]["text"].as_str().unwrap();
     assert!(err_text.contains("current state"), "got: {}", err_text);
+}
+
+#[test]
+fn remote_attest_work_verifies_offline() {
+    let live = start_live_server();
+    let mut target = remote_target(&live.addr, false);
+
+    // Pick the "alpha beta gamma" work deterministically.
+    let gamma = call(
+        &mut target,
+        "search_works",
+        serde_json::json!({"query": "gamma", "max_results": 5}),
+    );
+    let first = gamma["results"][0]["work_id"].as_u64().unwrap();
+
+    let attested = call(
+        &mut target,
+        "attest_work",
+        serde_json::json!({"work": first}),
+    );
+    assert_eq!(attested["text"], "alpha beta gamma");
+    assert_eq!(attested["char_count"], 16);
+    assert!(attested["revision"].as_u64().is_some());
+    assert!(attested["attestation"].is_object());
+    assert_eq!(attested["attestation"]["type"], "work");
+    let key = attested["server_id"].as_str().expect("server_id present");
+
+    // The receipt verifies OFFLINE — no server, no data dir — via
+    // the same public path xudanu-verify --receipt uses.
+    let report = xudanu::server::mcp::verify_receipt_value(&attested, key, None);
+    assert!(report["ok"].as_bool().unwrap(), "report: {}", report);
+    assert!(report["signature_valid"].as_bool().unwrap());
+    assert!(report["text_matches"].as_bool().unwrap());
+    assert!(report["char_count_matches"].as_bool().unwrap());
+
+    // read_work (remote) carries the same receipt on fresh
+    // untruncated reads, and the same visible content hash.
+    let read = call(&mut target, "read_work", serde_json::json!({"work": first}));
+    assert!(
+        read["attestation"].is_object(),
+        "remote read_work carries attestation"
+    );
+    assert_eq!(read["content_hash"], attested["content_hash"]);
+
+    // A tampered document fails the content check.
+    let mut tampered = attested.clone();
+    tampered["text"] = serde_json::json!("alpha beta gammX");
+    let report = xudanu::server::mcp::verify_receipt_value(&tampered, key, None);
+    assert!(!report["ok"].as_bool().unwrap());
+    assert!(!report["text_matches"].as_bool().unwrap());
+
+    // In-band verify_receipt handles work receipts over the wire
+    // too, and reports the live state.
+    let in_band = call(
+        &mut target,
+        "verify_receipt",
+        serde_json::json!({"receipt": attested["attestation"].clone(), "text": "alpha beta gamma"}),
+    );
+    assert!(in_band["signature_valid"].as_bool().unwrap());
+    assert!(in_band["text_matches"].as_bool().unwrap());
+    assert!(in_band["live_state"]["checked"].as_bool().unwrap());
+    assert!(in_band["live_state"]["unchanged"].as_bool().unwrap());
 }
 
 #[test]

@@ -157,6 +157,11 @@ pub enum OperationCode {
     /// FR-171: server-signed range notarization over the wire, so
     /// remote MCP clients can obtain attestations. Read-only.
     NotarizeRange,
+    /// FR-173: server-signed whole-work notarization over the wire,
+    /// the document-level sibling. Materializing (like
+    /// ResolveInlineTransclusions), so it rides the mutable
+    /// dispatch; mutates no semantic state.
+    NotarizeWork,
     WorkRevise,
     WorkGrab,
     WorkRelease,
@@ -832,6 +837,7 @@ impl OperationCode {
         (0x1e03, OperationCode::ElementRemoveTransclusion),
         (0x1e04, OperationCode::AttributionQueryResolved),
         (0x1e05, OperationCode::NotarizeRange),
+        (0x1e06, OperationCode::NotarizeWork),
         (0x0d01, OperationCode::AttributionQuery),
         (0x0d02, OperationCode::AttributionVerify),
         (0x0d03, OperationCode::AttributionLogStatus),
@@ -1064,6 +1070,11 @@ pub enum WireRequest {
         work_id: BeId,
         char_start: u64,
         char_end: u64,
+    },
+    /// FR-173: notarize a work's current resolved reading (the
+    /// whole document an agent consumes).
+    NotarizeWork {
+        work_id: BeId,
     },
     WorkRevise {
         work_id: BeId,

@@ -3900,6 +3900,20 @@ fn dispatch_inner(
                 source_titles: result.source_titles,
             })
         }
+        WireRequest::NotarizeWork { work_id } => {
+            // FR-173: server-signed document proof over the wire —
+            // the whole-work sibling of notarize_range. The server
+            // re-resolves the current reading and signs what IS,
+            // never client-asserted content. Materializing resolver:
+            // rides the mutable dispatch path (like
+            // resolve_inline_transclusions above); the op itself
+            // mutates no semantic state. Reading guards (work +
+            // every transclusion source) run inside notarize_work.
+            let n = srv.notarize_work(session_id, work_id)?;
+            Ok(ResponseValue::Json(
+                crate::edition::notarize::WorkNotarization::to_json(&n),
+            ))
+        }
         WireRequest::AttributionQueryResolved { work_id } => {
             srv.ensure_can_read(session_id, work_id)?;
             // Same guard as the plain attribution_query arm: a work edited
@@ -6230,6 +6244,14 @@ fn dispatch_inner_read(
             let _ = work_id;
             return Err(ServerError::Internal(
                 "resolve_inline_transclusions requires the mutable dispatch path".into(),
+            ));
+        }
+        WireRequest::NotarizeWork { work_id } => {
+            // Materializing resolver — handled on the mutable dispatch
+            // path (notarize_work resolves through it).
+            let _ = work_id;
+            return Err(ServerError::Internal(
+                "notarize_work requires the mutable dispatch path".into(),
             ));
         }
         WireRequest::AttributionQueryResolved { work_id } => {

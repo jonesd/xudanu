@@ -904,6 +904,17 @@ impl JsonCodec {
                     char_end: args.char_end,
                 })
             }
+            OperationCode::NotarizeWork => {
+                #[derive(Deserialize)]
+                struct Args {
+                    work_id: BeId,
+                }
+                let args: Args = serde_json::from_value(p)
+                    .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+                Ok(WireRequest::NotarizeWork {
+                    work_id: args.work_id,
+                })
+            }
             OperationCode::WorkRevise => {
                 #[derive(Deserialize)]
                 struct Args {

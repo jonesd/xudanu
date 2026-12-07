@@ -304,15 +304,39 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
                 .unwrap_or("")
                 .to_string();
             let total_chars = text.chars().count();
-            Ok(json!({
+            let truncated = total_chars > 100_000;
+            let returned: String = text.chars().take(100_000).collect();
+            // FR-173: content hash of the RETURNED text (read_span's
+            // convention) — integrity half. Fresh untruncated reads
+            // additionally carry the whole-work receipt; truncated
+            // readings stay honestly unattested.
+            let content_hash = blake3::hash(returned.as_bytes()).to_hex().to_string();
+            let attestation = if truncated {
+                None
+            } else {
+                let receipt =
+                    extract_value(&ws.request("notarize_work", Some(json!({"work_id": work})))?);
+                let n = crate::edition::notarize::WorkNotarization::from_json(&receipt)
+                    .map_err(|e| format!("server returned an invalid receipt: {}", e))?;
+                if !n.verify_content(&returned) {
+                    return Err("server receipt does not match the returned text".to_string());
+                }
+                Some(receipt)
+            };
+            let mut result = json!({
                 "work_id": work,
                 "uri": format!("xudanu://work/{}", work),
                 "total_chars": total_chars,
-                "truncated": total_chars > 100_000,
-                "text": text.chars().take(100_000).collect::<String>(),
+                "truncated": truncated,
+                "content_hash": content_hash,
+                "text": returned,
                 "span_ranges": resp.get("span_ranges").cloned().unwrap_or(json!([])),
                 "span_range_count": resp.get("span_ranges").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)
-            }))
+            });
+            if let Some(a) = attestation {
+                result["attestation"] = a;
+            }
+            Ok(result)
         }
         "read_span" => {
             let work = work_arg(args)?;
@@ -447,6 +471,62 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
             }
             Ok(result)
         }
+        "attest_work" => {
+            // FR-173: the document read that proves itself, remote
+            // path. The RUNNING server re-resolves the current
+            // reading and signs what IS; this client only relays
+            // text + receipt and guards that they pair. Truncation
+            // is refused, not fudged: a receipt over part of the
+            // reading would claim the whole.
+            let work = work_arg(args)?;
+            let resolved = extract_value(&ws.request(
+                "resolve_inline_transclusions",
+                Some(json!({"work_id": work})),
+            )?);
+            let text = resolved
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let total_chars = text.chars().count();
+            if total_chars > 100_000 {
+                return Err(format!(
+                    "work {} is {} chars, over the 100000-char tool limit — a truncated \
+                     reading cannot be notarized honestly; attest a range instead \
+                     (attest_span)",
+                    work, total_chars
+                ));
+            }
+            let content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+            let rev_resp =
+                extract_value(&ws.request("work_revision_count", Some(json!({"work_id": work})))?);
+            let revision = rev_resp.as_u64().ok_or("revision count unavailable")?;
+            let receipt =
+                extract_value(&ws.request("notarize_work", Some(json!({"work_id": work})))?);
+            let n = crate::edition::notarize::WorkNotarization::from_json(&receipt)
+                .map_err(|e| format!("server returned an invalid receipt: {}", e))?;
+            if !n.verify_content(&text) || n.revision != revision {
+                return Err("server receipt does not match the returned reading".to_string());
+            }
+            // TOFU convenience: fetch the verifying key so the
+            // artifact is self-contained. The strong path is
+            // pre-pinning from /.well-known/xudanu-server.json.
+            let key_resp = extract_value(&ws.request("crypto_get_public_key", None)?);
+            let server_id = wire_verifying_key_hex(&key_resp);
+            let mut result = json!({
+                "work_id": work,
+                "revision": n.revision,
+                "content_hash": content_hash,
+                "char_count": n.char_count,
+                "uri": format!("xudanu://work/{}?rev={}", work, n.revision),
+                "text": text,
+                "attestation": receipt,
+            });
+            if let Some(sid) = server_id {
+                result["server_id"] = json!(sid);
+            }
+            Ok(result)
+        }
         "verify_receipt" => {
             // FR-171: in-band receipt check over the wire. The key
             // comes from the server itself — circular, labeled
@@ -457,6 +537,59 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
                 .get("text")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            // FR-173: work receipts carry a "type" discriminator;
+            // span receipts keep their shape unchanged.
+            if receipt.get("type").and_then(|t| t.as_str()) == Some("work") {
+                let n = crate::edition::notarize::WorkNotarization::from_json(&receipt)
+                    .map_err(|e| format!("invalid receipt: {}", e))?;
+                let key_resp = extract_value(&ws.request("crypto_get_public_key", None)?);
+                let signature_valid = match wire_verifying_key(&key_resp) {
+                    Some(vk) => n.verify_signature(&vk),
+                    None => {
+                        return Err("could not fetch the server's verifying key".to_string());
+                    }
+                };
+                let text_matches = match &text {
+                    Some(t) => Some(n.verify_content(t)),
+                    None => None,
+                };
+                // Live state: re-resolve the CURRENT reading and ask
+                // whether it still hashes to the receipt's content
+                // (the document question — sources included, since
+                // transclusions resolve live).
+                let live_state = match ws.request(
+                    "resolve_inline_transclusions",
+                    Some(json!({"work_id": n.work_id})),
+                ) {
+                    Ok(resp) => {
+                        let current = extract_value(&resp)
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        match current {
+                            Some(t) => {
+                                let unchanged = crate::edition::notarize::work_content_hash(&t)
+                                    == n.content_hash;
+                                json!({"checked": true, "unchanged": unchanged})
+                            }
+                            None => {
+                                json!({"checked": false, "reason": "server returned no text"})
+                            }
+                        }
+                    }
+                    Err(e) => json!({"checked": false, "reason": e}),
+                };
+                return Ok(json!({
+                    "work_id": n.work_id,
+                    "revision": n.revision,
+                    "char_count": n.char_count,
+                    "timestamp": n.timestamp,
+                    "signature_valid": signature_valid,
+                    "text_matches": text_matches,
+                    "live_state": live_state,
+                    "note": "signature is checked in-band against the key this server supplied; for independent verification pin the key and run xudanu-verify --receipt offline. A stale receipt reports its state honestly: true at the notarized timestamp, live_state.unchanged=false."
+                }));
+            }
             let n = crate::edition::notarize::RangeNotarization::from_json(&receipt)
                 .map_err(|e| format!("invalid receipt: {}", e))?;
             let key_resp = extract_value(&ws.request("crypto_get_public_key", None)?);

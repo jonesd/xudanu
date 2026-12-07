@@ -1,0 +1,21 @@
+{
+  "attestation": {
+    "char_count": 22,
+    "content_hash": "acca191f2f1dfecc2cfe0649d5b03c3acadfaaecf54cd685f219b7fd03ff5dbf",
+    "revision": 0,
+    "root_crum": "edc05cf2bbeb7daf24004006d56ff349383f012261857602b8bd3037d0d332d0",
+    "signature": "0d6ffcb9025d5bb2a63e67cef5d9a4acd788f3faee280f025174d4db98f232cc541baf6406cbdeffd26bef7e0819f37702cb2141df255b41dcc597dc5d92150f",
+    "timestamp": 1796683355,
+    "type": "work",
+    "work_id": 1004
+  },
+  "char_count": 22,
+  "content_hash": "dfecec000b479a8de28a14623da3d602723f9cf739619b4aee7c5eccc9cd7eb3",
+  "revision": 0,
+  "server_id": "08decdb1ddf41c568af7aea4eea61b626bd5197818a1d9c04202bc1b53975e56",
+  "span_ranges": [],
+  "text": "alpha beta gamma delta",
+  "title": "alpha beta gamma delta",
+  "uri": "xudanu://work/1004?rev=0",
+  "work_id": 1004
+}

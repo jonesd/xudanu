@@ -10859,6 +10859,60 @@ impl Server {
         Ok(n.verify_against_edition(&edition))
     }
 
+    /// FR-173: whole-work notarization — the document-level sibling
+    /// of notarize_range. Resolves the CURRENT reading (transclusions
+    /// resolved to their live source text, the unit an agent
+    /// consumes) and signs what IS: content hash, char count,
+    /// revision, root crum. Never client-asserted content. The
+    /// materializing resolver means this runs on the mutable path
+    /// (like resolve_inline_transclusions); the op mutates no
+    /// semantic state.
+    pub fn notarize_work(
+        &mut self,
+        session_id: SessionId,
+        work_be_id: BeId,
+    ) -> Result<crate::edition::notarize::WorkNotarization, ServerError> {
+        self.ensure_session(session_id)?;
+        self.ensure_can_read(session_id, work_be_id)?;
+        let resolved = self.resolve_inline_transclusions(work_be_id)?;
+        // The receipt covers resolved content, so every source that
+        // fed the reading must be readable through this session —
+        // the same guard the wire op applies to
+        // resolve_inline_transclusions itself.
+        for sr in &resolved.span_ranges {
+            self.ensure_can_read(session_id, sr.source_work_id)?;
+        }
+        let revision = self.work(work_be_id)?.revision_count();
+        let root_crum = self
+            .work_edition(work_be_id)?
+            .crum()
+            .ok_or_else(|| ServerError::Internal("edition has no crum".into()))?;
+        let char_count = resolved.text.chars().count() as u64;
+        let content_hash = crate::edition::notarize::work_content_hash(&resolved.text);
+        let timestamp = Self::current_timestamp_secs();
+        let mut n = crate::edition::notarize::WorkNotarization {
+            work_id: work_be_id,
+            revision,
+            content_hash,
+            char_count,
+            root_crum,
+            signature: [0u8; 64],
+            timestamp,
+        };
+        let payload = crate::edition::notarize::work_notarization_payload(&n);
+        let sig = crate::crypto::sign::sign_bytes(&self.server_keypair.signing_key, &payload);
+        n.signature = sig.to_bytes();
+        tracing::info!(
+            target: "xudanu::security",
+            work_id = work_be_id,
+            revision,
+            char_count,
+            event = "SECURITY:notarize_work",
+            "work notarized"
+        );
+        Ok(n)
+    }
+
     /// FR-51 Phase 4: enable the lattice dual-write shadow
     /// (server flag; shadows still require per-work enrollment).
     pub fn enable_lattice_shadow(&mut self) {

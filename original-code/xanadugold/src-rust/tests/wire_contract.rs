@@ -377,6 +377,7 @@ const PINNED: &[(u16, &str)] = &[
     (0x1e03, "ElementRemoveTransclusion"),
     (0x1e04, "AttributionQueryResolved"),
     (0x1e05, "NotarizeRange"),
+    (0x1e06, "NotarizeWork"),
 ];
 
 #[test]
