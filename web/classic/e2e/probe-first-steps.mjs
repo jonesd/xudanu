@@ -10,6 +10,8 @@
 //   9. the twin window: work 5 renders The Original's passage live,
 //      with its ↩ identity tab, and the tab opens the source,
 //  10. seats: junk seat entries heal — the spread still restores.
+//  11. the glossary: the room's words in the shelf — collapsed,
+//      complete, honest, still open after a re-render.
 //
 // Corpus-agnostic: every work is found by title, never by id — the
 // probe runs against any seeded door (VPS ids differ from local).
@@ -112,6 +114,24 @@ const browser = await chromium.launch();
   const navLabel = ((await page.locator("#nav-toggle").textContent()) ?? "").trim();
   check("shelf: ☰ carries the shelf label", /shelf/.test(navLabel), navLabel);
 
+  // the glossary: the room's words, one tap away inside the shelf —
+  // collapsed by default (no front-loaded sheet), between spreads
+  // and the docuverse list
+  const gl = page.locator("#glossary");
+  check("glossary: present and collapsed", (await gl.count()) === 1 && (await gl.getAttribute("open")) === null);
+  const seq = await page.evaluate(() => {
+    const kids = Array.from(document.getElementById("library").children);
+    const h3s = kids.filter((k) => k.tagName === "H3");
+    return [kids.indexOf(h3s[0]), kids.indexOf(document.getElementById("glossary")), kids.indexOf(h3s[1])];
+  });
+  check("glossary: sits between spreads and docuverse", seq[0] < seq[1] && seq[1] < seq[2], `h3@${seq[0]} gl@${seq[1]} h3@${seq[2]}`);
+  await gl.locator("summary").click();
+  await page.waitForTimeout(250);
+  const terms = await page.locator("#glossary .glossary-term").allTextContents();
+  check("glossary: eight terms in the walk's order", terms.length === 8, terms.map((t) => t.split(" — ")[0]).join(" · "));
+  check("glossary: twin passage names the ↩ tab", terms.some((t) => t.startsWith("twin passage") && t.includes("↩")));
+  check("glossary: end-set names the ordinals", terms.some((t) => t.startsWith("end-set") && t.includes("ordinal")));
+
   // the series is whole: works 4, 5, 6 and The Original are offered
   const shelfTitles = await page.locator("#library a[data-work]").allTextContents();
   for (const [name, re] of [["4", WORK4], ["5", WORK5], ["6", WORK6], ["The Original", ORIGINAL]]) {
@@ -123,6 +143,10 @@ const browser = await chromium.launch();
   await page.locator("#library a[data-work]", { hasText: "First Steps — 5" }).first().click();
   await page.waitForSelector("#scroll-b-0 .tbox-tab", { timeout: 10_000 });
   check("twin: the ↩ identity tab renders", true);
+  // the work-5 click re-rendered the whole tree — the glossary the
+  // reader opened above must still be open (the toggle listener
+  // carries it across renders)
+  check("glossary: stays open across a re-render", (await page.locator("#glossary").getAttribute("open")) !== null);
   const tabTitle = (await page.locator("#scroll-b-0 .tbox-tab").first().getAttribute("title")) ?? "";
   check("twin: the tab names The Original", /The Original/.test(tabTitle), tabTitle.slice(0, 60));
   const w5body = (await page.locator("#scroll-b-0").textContent()) ?? "";

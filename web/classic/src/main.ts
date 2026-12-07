@@ -1803,6 +1803,40 @@ function ago(at: number): string {
   return `${Math.round(m / 1440)}d`;
 }
 
+/** True while a reader has the glossary out. Ridden by the toggle
+ *  listener in renderLibraryPanel: render() rebuilds the whole tree
+ *  (library and all) on every state change, and a reader consulting
+ *  the words mid-read must not have the panel collapse under them.
+ *  Nothing persists — a fresh visit starts closed, by design. */
+let glossaryOpen = false;
+
+/** FR-172 §4.3 — the glossary: the room's words in its own voice,
+ *  gathered in the shelf (open question 1's answer — one pane, more
+ *  room, no header crowding; resolved in operator review after the
+ *  phase-1 demo, 2026-12-07). A collapsed <details> section between
+ *  spreads and docuverse, so the shelf pays one line until a reader
+ *  asks — the lineage's rule, never a front-loaded sheet (§3,
+ *  ZigZag's axioms-first failure). Terms sit in the walk's order of
+ *  meeting (beam first, end-set last). The copy says what things
+ *  ARE — the ↩ tab, the ordinals, "kept in this browser", aged
+ *  spreads reporting loss — never what they might someday be
+ *  (§8's honest bounds). */
+function glossaryHtml(): string {
+  const term = (name: string, def: string): string =>
+    `<p class="glossary-term" data-term="${esc(name)}"><b>${esc(name)}</b> — ${esc(def)}</p>`;
+  return `<details id="glossary" class="glossary"${glossaryOpen ? " open" : ""}>
+    <summary>glossary</summary>
+    ${term("beam", "the line the room draws from the passage you followed to the passage it landed on.")}
+    ${term("arrival mark", "the gold tint a newly arrived work wears. The room's only clock: the tint fades, the caption beneath the title stays.")}
+    ${term("spread", "a named arrangement — the works, their order, and each column's reading place — kept in this browser and summoned back by name. Spreads age honestly: if works have retired since saving, the room says so.")}
+    ${term("twin passage", "a quotation that is not a copy but a live window onto its original. The ↩ tab beside it opens the source.")}
+    ${term("transclusion", "the window itself: text shown where it is not stored, always resolved from the original. Xanadu's word.")}
+    ${term("echo", "what a twin passage does: follows its original through its edits, so one text can be seen in many places without being copied anywhere.")}
+    ${term("gathering", "adding a passage to an end of a connection that already holds one. One end can hold several passages; every member wears its ordinal.")}
+    ${term("end-set", "the passages gathered at one end of a link. The ordinals — which passage, of how many — appear when it holds more than one.")}
+  </details>`;
+}
+
 function renderLibraryPanel(): void {
   const el = document.getElementById("library");
   if (!el) return;
@@ -1833,6 +1867,7 @@ function renderLibraryPanel(): void {
       <span class="quiet small spread-age">${ago(spreads[n].at)}</span>
       <button class="close-pane" data-spread-del="${esc(n)}" title="forget this spread">×</button>
     </div>`).join("") || `<p class="quiet small">none saved yet</p>`}
+    ${glossaryHtml()}
     <h3>${held ? `docuverse — click a work to choose the far end` : `docuverse`}</h3>
     ${worksList
       // One id encoding everywhere: decimal, matching the #w1036 URL
@@ -1878,6 +1913,11 @@ function renderLibraryPanel(): void {
   nameInput?.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") { ev.preventDefault(); saveSpread(); }
   });
+  // The glossary's open state rides the native toggle event, so it
+  // survives this panel's frequent re-renders; the listener rides
+  // each fresh node. See glossaryOpen's note above.
+  const glossaryEl = el.querySelector<HTMLDetailsElement>("#glossary");
+  if (glossaryEl) glossaryEl.addEventListener("toggle", () => { glossaryOpen = glossaryEl.open; });
 }
 
 /** Connect (and reconnect): the socket can drop under us — a server

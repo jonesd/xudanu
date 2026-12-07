@@ -222,3 +222,55 @@ test.describe("FR-172 — the gather context line (§4.3: taught until practiced
     await expect(page.locator("#gather-panel .gather-context")).toHaveCount(0);
   });
 });
+
+test.describe("FR-172 — the glossary (§4.3: the room's words, in the shelf)", () => {
+  test("collapsed between spreads and docuverse, opens to honest terms, survives re-renders", async ({ page }) => {
+    await connect(page);
+    await page.waitForSelector("#library a[data-work]");
+
+    // Present, and collapsed by default — no front-loaded sheet.
+    const glossary = page.locator("#glossary");
+    await expect(glossary).toHaveCount(1);
+    const isOpen = () => glossary.evaluate((el) => (el as HTMLDetailsElement).open);
+    expect(await isOpen()).toBe(false);
+
+    // One line above the docuverse list: after the spreads, before
+    // the works — never buried below them.
+    const at = await page.evaluate(() => {
+      const kids = Array.from(document.getElementById("library")!.children);
+      const h3s = kids.filter((k) => k.tagName === "H3");
+      return {
+        spreads: kids.indexOf(h3s[0]),
+        glossary: kids.indexOf(document.getElementById("glossary")!),
+        docuverse: kids.indexOf(h3s[1]),
+      };
+    });
+    expect(at.spreads).toBeLessThan(at.glossary);
+    expect(at.glossary).toBeLessThan(at.docuverse);
+
+    // Opens to the terms, in the walk's order of meeting.
+    await glossary.locator("summary").click();
+    expect(await isOpen()).toBe(true);
+    const terms = page.locator("#glossary .glossary-term");
+    await expect(terms).toHaveCount(8);
+    await expect(terms.first()).toContainText("beam");
+    await expect(terms.last()).toContainText("end-set");
+
+    // Honest bounds, pinned: the definitions say what things ARE.
+    await expect(page.locator('#glossary [data-term="twin passage"]')).toContainText("↩");
+    await expect(page.locator('#glossary [data-term="end-set"]')).toContainText("ordinal");
+    await expect(page.locator('#glossary [data-term="spread"]')).toContainText("this browser");
+
+    // A render (any work open rebuilds the whole tree) must not
+    // collapse it under a reader consulting the words mid-read…
+    await page.locator("#library a[data-work]").first().click();
+    await page.waitForTimeout(700);
+    expect(await isOpen()).toBe(true);
+    // …and closing is remembered the same way.
+    await page.locator("#glossary summary").click();
+    expect(await isOpen()).toBe(false);
+    await page.locator("#library a[data-work]").first().click();
+    await page.waitForTimeout(700);
+    expect(await isOpen()).toBe(false);
+  });
+});

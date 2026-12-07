@@ -3,8 +3,10 @@
 **Status:** draft (design, 2026-12-06; rev 2 — lineage and shape
 control folded in after the design-ancestry review; phase 1 built
 the same day — §4.1's six works + seeder, §4.2's gate/home, §4.3's
-spreads/prompt/gather line, §5's `seats`; the `?` glossary remains
-designed-not-built, per open question 1)
+spreads/prompt/gather line, §5's `seats`; the glossary landed
+2026-12-07 in the shelf, resolving open question 1 — operator
+review after the phase-1 demo chose shelf placement over the
+header `?`, and standalone naming over the gallery wing)
 **Related:** FR-40 (the link model — gathering is end-sets), FR-71
 (open-ended links), FR-169 (temporal link state — must stay
 designed-not-built in any teaching copy), the gallery seeder,
@@ -190,11 +192,24 @@ writable doors it invites the reader to do it themselves.
   appearance in a session carries one sentence above the chips: an
   end of a link can hold several passages; gathering adds this
   passage to an existing end.
-- **A `?` glossary in the header.** The room's vocabulary in its own
+- **A glossary in the shelf.** The room's vocabulary in its own
   words: gathering, end-set, twin passage, transclusion, echo,
   spread, arrival mark. Quiet panel, typographic, dismissible —
   the terms a reader meets in the gallery, defined where they are
-  met.
+  met. *(Built 2026-12-07, in the shelf rather than behind a header
+  `?` — open question 1 resolved by operator review after the
+  phase-1 demo: one pane, more room, no header crowding. A
+  collapsed `<details>` section between spreads and docuverse, so
+  the shelf pays one line until a reader asks — the
+  no-front-loaded-sheet rule (§3) holds even in the shelf's own
+  placement. "beam" joined the designed term list: it is the first
+  term the walk meets (work 1 names it), and the terms sit in the
+  walk's order of meeting. The open state rides the native toggle
+  event, so re-renders never collapse the panel under a consulting
+  reader; nothing persists — fresh visits start closed. The copy
+  stays inside §8's honest bounds: the twin names the ↩ tab,
+  end-set names the ordinals, spread says "kept in this browser"
+  and that aged spreads report loss.)*
 
 ## 5. Shape control — the aha and its promotion
 
@@ -308,6 +323,11 @@ against any door, per the VPS lesson):
   scroll positions, restore it, and the positions return (§5's
   seats field); the heal path — a spread with junk seat entries
   still restores, scrolled to top.
+- **glossary-probe:** the shelf carries the room's words —
+  collapsed by default, between spreads and docuverse, complete
+  (eight terms in the walk's order), honest (the ↩ tab, the
+  ordinals, "kept in this browser"), and still open after a
+  re-render.
 - Existing live probes (arrival, captions) keep passing — the
   surfaced affordances must not disturb the reading posture.
 
@@ -317,7 +337,9 @@ against any door, per the VPS lesson):
   does the glossary live inside the shelf (one pane, more room)?
   The lineage leans away from a front-loaded sheet (§3, ZigZag's
   axioms-first failure) — shelf or in-context placement keeps
-  definitions at the moment of meeting.
+  definitions at the moment of meeting. *Resolved 2026-12-07: the
+  shelf — operator review after the phase-1 demo; built as §4.3's
+  collapsed section.*
 - Does the one-time save prompt ship in phase 1 or defer to phase 2
   with the overlay (it is the most "helpful" — i.e. the most
   intrusive — of the affordances)? *Resolved by building: it shipped
@@ -327,3 +349,5 @@ against any door, per the VPS lesson):
   (fires once; never once a spread exists) would go with it.*
 - Naming: standalone "First Steps" series, or a gallery wing
   ("Wing III · First Steps") so the museum metaphor stays whole?
+  *Resolved 2026-12-07: standalone — the operator's read after the
+  phase-1 demo; the museum metaphor stays with the gallery.*

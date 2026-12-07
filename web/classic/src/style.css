@@ -118,6 +118,29 @@ h3 {
   color: var(--ink-dim); font-size: 12px; margin: 0 0 8px;
 }
 
+/* FR-172 — the glossary: the room's words, one tap away inside the
+   shelf (open question 1's answer: one pane, more room, no header
+   crowding). Collapsed by default — the lineage's rule, never a
+   front-loaded sheet — so the shelf pays one line until asked. The
+   summary speaks in the h3 voice, the native marker is the
+   affordance; terms stand in full ink, definitions in the quiet
+   tone — weight never announces, contrast does. */
+.glossary { margin: 14px 0 12px; }
+.glossary summary {
+  font-weight: 400; text-transform: lowercase; letter-spacing: 1px;
+  color: var(--ink-dim); font-size: 12px; margin: 0;
+  cursor: pointer; user-select: none;
+}
+.glossary summary:hover { color: var(--ink); }
+.glossary[open] summary { margin-bottom: 10px; }
+.glossary-term {
+  font-size: 13.5px; line-height: 1.55; margin: 0 0 9px;
+  padding: 0 0 9px; border-bottom: 1px dotted var(--rule);
+  color: var(--ink-dim);
+}
+.glossary-term:last-child { margin: 0; padding: 0; border-bottom: none; }
+.glossary-term b { font-weight: 400; color: var(--ink); }
+
 article { max-width: 640px; margin: 0 auto; }
 article h2 { font-weight: 400; font-size: 22px; margin: 0 0 20px; }
 .prose {
