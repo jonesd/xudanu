@@ -10,12 +10,15 @@ dependencies.
 
 ```bash
 ./xudanu-server run 127.0.0.1:8080 demo-data \
-    --edit-policy public-sandbox --seed-links-demo
+    --edit-policy public-sandbox --seed-links-demo --static-dir dist
 ```
 
 Then open **http://127.0.0.1:8080** — you land in the **classic
 client**: two columns, underlines, ink lines between passages. Click
 **connect**, then take a tour from the left panel.
+
+*(First run on macOS: if Gatekeeper blocks the binary, see the
+quarantine note in **Notes** below, then re-run the command.)*
 
 The seed flag creates two guided tours (Trails panel):
 **The Curator's Tour** — ten rooms of unusual connections, every

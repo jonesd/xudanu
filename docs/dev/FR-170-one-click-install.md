@@ -32,6 +32,71 @@ dependencies, frontend served by the binary itself, and
 and the Curator's Tour (guided content, not a blank screen). The
 gap is purely packaging.
 
+## Evidence addendum — the tarball audit (2026-12-01)
+
+The v1.22.6 tarball was run exactly as a first-timer would
+(extracted release, fresh data dir, the seed flags). Verified
+findings:
+
+- `/` serves the **modern app** (title "Xudanu — transclusion-
+  native collaborative editing") — not the classic client — with
+  or without the release-notes command's `--static-dir dist`.
+- `/classic/` is an SPA fallback serving the same modern index —
+  **the classic client is unreachable from the tarball through
+  any documented command.**
+- Root cause (reproduced locally, both the old and new packaging
+  scripts): the workflow's `cp -r web/app/dist dist/` nests the
+  app one level deep — staging `dist/dist/`, which IS the
+  archive's `./dist/` — while `cp -r web/classic/dist
+  dist/classic` lands classic **beside** it as `./classic/`. The
+  classic-first 307 redirect (already in the server) fires only
+  when the `--static-dir` tree carries `classic/index.html`; the
+  shipped tree is one directory short. The dist+classic merge
+  exists in `pre-push.sh` (local only) and in the Dockerfile
+  (since v1.22.x) — the tarball packaging never got it.
+- The v1.22.6 artifacts do match the workflow lines as committed
+  (Release run 93e64b3a, success). An earlier draft of this audit
+  read the same facts as "artifacts don't match the lines" — that
+  was a misread of `tar -C dist .`: staging `dist/dist` is the
+  archive's `./dist/`. No re-tag mystery; a one-directory-short
+  tree.
+- Three instruction sources give three different commands
+  (release notes: no data dir, no seed, `--static-dir dist`;
+  QUICKSTART.md: seed flags, promises classic; README dev flow:
+  `data`), and the release page offers five platform assets with
+  no human-readable which-file mapping.
+- The owner's 2026-11-30 "started from the wrong end" experience
+  was the system as designed: several entry points, none marked.
+
+## Interim: release-path streamlining (before the DMG)
+
+Two cheap fixes close most of the gap while the DMG is pending:
+
+1. **Tier 1 (load-bearing, release pipeline):** restructure the
+   `release.yml` packaging to pin ONE archive layout — binaries
+   and docs at the root, modern app at `dist/`, classic client at
+   `dist/classic/` — using content-copy (`cp -a src/. dst/`,
+   portable across GNU and BSD cp) into a staging directory named
+   `pkg/`, NOT `dist/` (the name collision is what produced the
+   v1.22.6 tree). No server code change: with classic inside the
+   static tree, `/` redirects classic-first automatically, and
+   `/workspace` still serves the modern app.
+2. **Tier 0 (release-notes template):** a which-file table
+   (Mac Apple Silicon → `aarch64-macos`; Mac Intel →
+   `x86_64-macos`; Linux → `x86_64-linux-musl`; Linux ARM →
+   `aarch64-linux-gnu`; Windows → the zip) plus ONE golden
+   command, identical in the release notes and QUICKSTART.md:
+   `./xudanu-server run 127.0.0.1:8080 demo-data
+   --edit-policy public-sandbox --seed-links-demo --static-dir dist`
+
+Plus a **release smoke** (verify-as-a-reader, applied to
+releases): on every tag, in-workflow, extract the packaged
+artifact, run the golden command, assert `/` → 307 `/classic/`
+and the classic title — the same discipline that caught the
+classic-missing-in-image gap on production. CI green is not
+users served.
+
+
 ## What ships (the free tier — no Apple account needed)
 
 **`Xudanu.app` in a DMG**, built by the existing Release workflow's
