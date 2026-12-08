@@ -3,8 +3,13 @@
 - **ID:** FR-171
 - **Status:** Implemented (2026-12-06) — both MCP paths, offline CLI
   verification, wire op, fixtures; suites green; live-proven with
-  the real binaries (see What shipped). Remaining: deploy to a
-  running server; adoption by remaining read tools.
+  the real binaries (see What shipped). Deployed 2026-12-08: both
+  public doors (xudanu.com, demo.xudanu.com) run v1.23.0 — the
+  first tagged release carrying the attest tools — with the
+  identity keys unchanged across the swap (receipts verify against
+  the same published `server_id` as before the deploy) and the
+  attest round trip verified live against both. Remaining:
+  adoption by remaining read tools.
 - **Parent:** FR-141 (Docuverse MCP server), FR-160 (MCP read-surface
   batch)
 - **Lineage:** FR-157 (endorsement trust fabric — dormant), FR-61

@@ -106,6 +106,8 @@ chmod +x xudanu-mcp</pre>
 <tr><td>Your own</td><td><code>ws://127.0.0.1:8080/xudanu</code></td><td>Whatever you configured</td></tr>
 </table>
 
+<p>Both public servers above run v1.23.0 or later (verified 2026-12-08): the <code>initialize</code> handshake carries their <code>verifying_key</code> — the same key each publishes at <code>/.well-known/xudanu-server.json</code> — and the attest tools are live on both.</p>
+
 <p><strong>Step 3 — register it with your client</strong> (next section), then ask your agent something like:</p>
 
 <pre>Search the docuverse for "spectrum sentence" and read that work.
