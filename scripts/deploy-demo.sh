@@ -19,6 +19,11 @@ REMOTE_DIR="/opt/xudanu-demo"
 
 echo "=== Deploying demo sandbox to demo.xudanu.com ==="
 
+# The compose written here must match the live one (verified
+# 2026-12-08): the /opt/xudanu/dist bind mount shares the static
+# tree with the main door — container *recreation* (image change,
+# not restart) is what re-resolves the bind source after a dist
+# swap (stale-mount lesson, 2026-12-07).
 echo "1. Writing demo compose on server..."
 ssh $SERVER "mkdir -p $REMOTE_DIR && cat > $REMOTE_DIR/docker-compose.yml << 'EOF'
 # Managed by scripts/deploy-demo.sh — disposable public sandbox.
@@ -30,10 +35,13 @@ services:
       - \"127.0.0.1:8081:8080\"
     volumes:
       - demo-data:/data
+      - /opt/xudanu/dist:/app/dist:ro
     command:
       - run
       - 0.0.0.0:8080
       - /data
+      - --static-dir
+      - /app/dist
       - --edit-policy
       - public-sandbox
       - --seed-links-demo
