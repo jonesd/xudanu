@@ -4,7 +4,20 @@ all-features = true
 [advisories]
 version = 2
 yanked = "warn"
-ignore = []
+# Informational (unmaintained-class) advisories, ignored BY ID so
+# only real vulnerabilities gate this check — the same policy the
+# CI cargo-audit job documents. Re-audit this list when a crate is
+# actually replaced: atomic-polyfill, bincode, chrono, paste,
+# rustls-pemfile, smallstr are all live-on-main migration backlog
+# items, not vulnerabilities.
+ignore = [
+    "RUSTSEC-2023-0089", # atomic-polyfill unmaintained (transitive)
+    "RUSTSEC-2025-0141", # bincode unmaintained (transitive)
+    "RUSTSEC-2026-0543", # chrono unmaintained
+    "RUSTSEC-2024-0436", # paste unmaintained (via image)
+    "RUSTSEC-2025-0134", # rustls-pemfile unmaintained
+    "RUSTSEC-2026-0215", # smallstr unmaintained (transitive)
+]
 
 [bans]
 multiple-versions = "warn"
@@ -32,13 +45,10 @@ allow = [
 ]
 confidence-threshold = 0.8
 
-# GPL-3.0 exists ONLY behind the non-default `epub-import` feature
-# (epub-2.x). Operators enabling that feature opt their build into GPL
-# terms; the default (and server) builds stay GPL-free and any NEW
-# GPL dependency fails this gate loudly.
-exceptions = [
-    { allow = ["GPL-3.0"], crate = "epub" },
-]
+# GPL discipline: no GPL dependency is allowed in any build. The old
+# epub-import exception (epub-2.x, GPL-3.0) went away with the
+# in-house importer (zip 9 + quick-xml, both MIT) — any NEW GPL
+# dependency now fails this gate loudly.
 
 [sources]
 unknown-registry = "deny"

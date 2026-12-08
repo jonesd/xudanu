@@ -15,10 +15,10 @@ application.
 
 ### 1. Build the WASM Package
 
-From the `src-rust` directory:
+From the `src-wasm` directory (the engine's wasm32 cdylib wrapper):
 
 ```bash
-wasm-pack build --target web --out-dir pkg -- --features wasm
+wasm-pack build --target web --out-name xudanu --out-dir pkg
 ```
 
 This produces a `pkg/` directory containing:
@@ -41,7 +41,7 @@ This produces a `pkg/` directory containing:
 **Bundler (Vite, Webpack, Rollup):**
 
 ```bash
-wasm-pack build --target bundler --out-dir pkg -- --features wasm
+wasm-pack build --target bundler --out-name xudanu --out-dir pkg
 ```
 
 ```js
@@ -52,7 +52,7 @@ await init();
 **Node.js:**
 
 ```bash
-wasm-pack build --target nodejs --out-dir pkg -- --features wasm
+wasm-pack build --target nodejs --out-name xudanu --out-dir pkg
 ```
 
 ```js

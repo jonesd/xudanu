@@ -372,6 +372,24 @@ mod tests {
         zip.finish().unwrap().into_inner()
     }
 
+    // FR-175: real-world epubs are Deflate-compressed (the OCF
+    // container format defines Stored + Deflate only). The crate
+    // depends on zip with default-features = false, features =
+    // ["deflate"] — this test fails loudly if that feature set ever
+    // regresses, instead of every Stored-only fixture passing while
+    // production imports break.
+    fn build_epub_deflate(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options: zip::write::FileOptions<'_, '_, ()> =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
     const CONTAINER: &str = r#"<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
@@ -426,6 +444,35 @@ mod tests {
     #[test]
     fn rejects_non_zip_input() {
         assert!(parse(b"this is not an epub").is_err());
+    }
+
+    #[test]
+    fn parses_deflate_compressed_epub() {
+        // FR-175: guards the zip feature trim (deflate only) — the
+        // compression every real-world epub actually uses.
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Deflated</dc:title>
+    <dc:creator>Zip Author</dc:creator>
+  </metadata>
+  <manifest>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="c1"/>
+  </spine>
+</package>"#;
+        let ch1 = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Compressed but readable.</p></body></html>"#;
+        let bytes = build_epub_deflate(&[
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/ch1.xhtml", ch1.as_bytes()),
+        ]);
+        let epub = parse(&bytes).expect("deflate entries must decompress");
+        assert_eq!(epub.title.as_deref(), Some("Deflated"));
+        assert!(epub.pages[0].contains("Compressed but readable."));
     }
 
     #[test]

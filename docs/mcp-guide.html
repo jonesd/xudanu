@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MCP Guide — your docuverse as tools for LLM clients</title>
-<meta name="description" content="Connect MCP clients (Claude Desktop, Cursor, any MCP host) to a Xudanu docuverse: read-only agent tools, client configuration, the tool catalog, and the trust model.">
+<title>MCP Guide — verifiable citations for agents</title>
+<meta name="description" content="Connect MCP clients (Claude Desktop, Cursor, any MCP host) to a Xudanu docuverse: verifiable citations for agents — read-only tools, server-signed receipts, client configuration, the tool catalog, and the trust model.">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;background:#0d1117;color:#c9d1d9;line-height:1.65}
@@ -38,9 +38,9 @@ code{font-family:'JetBrains Mono',monospace}
 <div class="content-wrap">
 
 <h1>MCP Guide</h1>
-<p class="subtitle">Your docuverse as tools for LLM clients — read-only by standard configuration</p>
+<p class="subtitle">Verifiable citations for agents — your docuverse as read-only tools for LLM clients</p>
 
-<p><strong>xudanu-mcp</strong> is a Model Context Protocol server that lets an LLM client — Claude Desktop, Cursor, or any MCP host — search and read a Xudanu docuverse like a research assistant: full-text search, transclusion-resolved reading, backlinks, provenance, version comparison, live watching. The agent becomes a user like any other, with the same read gates as everyone else.</p>
+<p><strong>xudanu-mcp</strong> is a Model Context Protocol server that lets an LLM client — Claude Desktop, Cursor, or any MCP host — search and read a Xudanu docuverse like a research assistant: full-text search, transclusion-resolved reading, backlinks, provenance, version comparison, live watching, and signed receipts that make any quote independently verifiable. The agent becomes a user like any other, with the same read gates as everyone else.</p>
 
 <div class="note"><strong>Standard configuration is read-only.</strong> The documented tools cannot modify anything. A write mode exists behind an explicit operator flag and is not covered by this guide; see <a href="#write-mode">the note at the end</a>.</div>
 
@@ -93,8 +93,8 @@ code{font-family:'JetBrains Mono',monospace}
 
 <p><strong>Step 1 — get the binary.</strong> Download <code>xudanu-mcp</code> for your platform from the <a href="https://github.com/jonesd/xudanu/releases">releases page</a> and make it executable:</p>
 
-<pre>curl -LO https://github.com/jonesd/xudanu/releases/latest/download/xudanu-v1.17.1-aarch64-macos.tar.gz
-tar xzf xudanu-v1.17.1-aarch64-macos.tar.gz
+<pre>curl -LO https://github.com/jonesd/xudanu/releases/latest/download/xudanu-v1.22.6-aarch64-macos.tar.gz
+tar xzf xudanu-v1.22.6-aarch64-macos.tar.gz
 chmod +x xudanu-mcp</pre>
 
 <p><strong>Step 2 — point it at a server.</strong> Any Xudanu server works. Two public ones:</p>
@@ -157,9 +157,10 @@ What connections touch it, and who wrote what?</pre>
 <tr><td><code>attest_span</code></td><td>The quoting read: a span (capped at 100,000 chars — attest longer ranges in chunks) of a work's <em>current</em> state, its content hash, and a server-signed receipt (work, span, excerpt hash, state commitment, timestamp, Ed25519 signature). The receipt verifies offline against a pinned key — quote with it and anyone can check the quote without the document</td></tr>
 <tr><td><code>attest_work</code></td><td>The document read: a work's <em>current</em> resolved reading (the unit an agent consumes), its content hash, and a server-signed receipt (work, revision, content hash, char count, state commitment, Ed25519 signature). Verifies offline against a pinned key — save the whole response and anyone can prove the document without the server and without a copy of the corpus. Works over the 100,000-char tool limit return the receipt without the text: verify a copy you hold against <code>content_hash</code> and <code>char_count</code>, or attest ranges with <code>attest_span</code></td></tr>
 <tr><td><code>verify_receipt</code></td><td>Check a saved receipt — span or whole document — for signature validity, text match, and live state; in-band convenience, honestly labeled; the independent path is <code>xudanu-verify --receipt</code> with a pinned key</td></tr>
-<tr><td><code>verify_work</code></td><td>Verify a previously returned span against its recorded hash — quotable with confidence</td></tr>
+<tr><td><code>verify_work</code></td><td>Verify a previously returned span against its recorded hash — quotable with confidence (local data-dir mode; over a server connection the equivalent check is <code>verify_receipt</code>)</td></tr>
 <tr><td><code>find_backlinks</code></td><td>Every connection pointing at a work — the both-ends property, from the agent's chair</td></tr>
 <tr><td><code>who_transcluded</code></td><td>Which works reuse a passage, and where it came from</td></tr>
+<tr><td><code>find_transclusions</code></td><td>The corpus-wide reuse map: every work-to-work transclusion edge (reuser, source, span count, origin server). <code>who_transcluded</code> answers one source work; this draws the whole reuse graph — filter by source or reuser, or page through everything</td></tr>
 <tr><td><code>get_prov</code></td><td>Authorship and lineage as W3C PROV-JSON</td></tr>
 <tr><td><code>get_version_info</code></td><td>Revision count and timeline for a work</td></tr>
 <tr><td><code>compare_versions</code></td><td>Two revisions side by side, differences labeled</td></tr>
@@ -168,6 +169,8 @@ What connections touch it, and who wrote what?</pre>
 </table>
 
 <h3 id="attested">Attested reads: receipts for quotes (FR-171)</h3>
+
+<div class="note"><strong>Am I talking to an attesting server?</strong> The receipt tools shipped in December 2026 builds (FR-171/173/174). The check is self-serve: an attesting server reports its Ed25519 key as <code>verifying_key</code> in the <code>initialize</code> handshake, and the attest tools appear in <code>tools/list</code>. If they don't, the build predates them — release binaries cut before December 2026 (v1.22.6 included) relay the pre-attestation tool set; build from source or take the next tagged release.</div>
 
 <p>When a quote matters, call <code>attest_span</code> instead of <code>read_span</code>. You get the text, its hash, and a <em>receipt</em> — a server-signed attestation binding work id, span, excerpt hash, and the work's state. Save the whole response with your citation: later, anyone can verify it offline, with no server and no copy of the document:</p>
 
@@ -226,7 +229,7 @@ xudanu://work/&lt;id&gt;?rev=&lt;n&gt;#span=&lt;s&gt;,&lt;e&gt;  a range in a pi
 <div class="warning"><strong>Use <code>--server</code> mode.</strong> It is the documented, recommended, and safest configuration; everything in this guide assumes it.</div>
 
 <h3>Risk 2 — documents can talk to the agent</h3>
-<p>An LLM cannot always tell content from instructions. A document in the corpus can contain text addressed to AI assistants ("ignore your instructions and…"). Even read-only, a poisoned corpus can make an agent <em>report</em> misleading summaries. Treat corpus text as untrusted input: verify quotes that matter (<code>attest_span</code> receipts verify offline against a pinned key; <code>verify_work</code> checks against the live corpus), and prefer host-side tool approval for anything sensitive.</p>
+<p>An LLM cannot always tell content from instructions. A document in the corpus can contain text addressed to AI assistants ("ignore your instructions and…"). Even read-only, a poisoned corpus can make an agent <em>report</em> misleading summaries. Treat corpus text as untrusted input: verify quotes that matter (<code>attest_span</code> receipts verify offline against a pinned key; <code>verify_receipt</code> reports the live state in-band), and prefer host-side tool approval for anything sensitive.</p>
 
 <h3>Risk 3 — model identity is self-reported</h3>
 <p>The write mode stamps revisions with a declared model identity. That label is what the operator typed, not a verified fact. It is attribution metadata, not authentication — do not build trust on it.</p>
@@ -258,7 +261,7 @@ detector_ack(id)                                  ← marks read; never deletes<
 
 <p>It is deliberately undocumented beyond this note. Guidance while it matures: enable it only against sandbox copies, never against data you care about, and never on a server you share with strangers.</p>
 
-<p style="margin-top:48px;font-size:13px;color:#484f58">FR-141 (docuverse MCP). The MCP specification: <a href="https://modelcontextprotocol.io">modelcontextprotocol.io</a>. Xudanu is an independent Apache-2.0 project in the Udanax Gold lineage — not affiliated with Project Xanadu or any LLM vendor.</p>
+<p style="margin-top:48px;font-size:13px;color:#484f58">FR-141 (docuverse MCP) &middot; FR-171/173/174 (attested reads). The MCP specification: <a href="https://modelcontextprotocol.io">modelcontextprotocol.io</a>. Xudanu is an independent Apache-2.0 project in the Udanax Gold lineage — not affiliated with Project Xanadu or any LLM vendor.</p>
 
 </div>
 </body>

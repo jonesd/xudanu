@@ -25,10 +25,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /repo
-# Workspace root manifest + lockfile (reproducible builds) + the crate (the only workspace member)
+# Workspace root manifest + lockfile (reproducible builds) + every
+# member's sources. Cargo must PARSE all member manifests to load the
+# workspace, so a member dir that isn't copied fails the build —
+# src-wasm joined the workspace in FR-175 (the wasm32 cdylib wrapper).
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY original-code/xanadugold/src-rust ./original-code/xanadugold/src-rust
+COPY original-code/xanadugold/src-wasm ./original-code/xanadugold/src-wasm
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/repo/target \
     cargo build --release --features server --bin xudanu-server \

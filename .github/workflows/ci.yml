@@ -101,6 +101,25 @@ jobs:
           tool: cargo-audit
       - run: cargo audit
 
+  # FR-175: the policy gate audit does not cover — licenses (the
+  # deny.toml GPL discipline), duplicate-version drift, unknown
+  # sources — plus the same advisory set with the same
+  # vulnerabilities-gate policy. Caught bzip2-1.0.6 entering via
+  # zip's default features on its first local run; also unmaintained
+  # advisories are ignored BY ID there (reviewable list).
+  deny:
+    name: Cargo deny
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny
+      - run: cargo deny check
+        working-directory: original-code/xanadugold/src-rust
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
@@ -181,7 +200,7 @@ jobs:
           - name: server
             command: cargo check --features server --all-targets
           - name: wasm
-            command: cargo check --features wasm --target wasm32-unknown-unknown
+            command: cargo check -p xudanu-engine-wasm --target wasm32-unknown-unknown
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2 # stable

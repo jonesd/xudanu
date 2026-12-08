@@ -1,0 +1,68 @@
+name: Fuzz
+
+# FR-175: coverage-guided fuzzing of the untrusted-input parsers —
+# the binary wire codec, the JSON wire codec, LEB128 varints — plus
+# the pre-existing verification targets. Weekly cadence + manual
+# dispatch: a sanitizer+coverage build of the whole dependency tree
+# is too slow to run per-push. Seeds live in fuzz/seeds/ (committed);
+# discovered corpus and crash reproducers land under fuzz/corpus/ and
+# fuzz/artifacts/ (gitignored, ephemeral here). A failure in this
+# workflow is a bug report, not a gate regression — triage the
+# reproducer file, fix, and add it to the seeds.
+
+on:
+  schedule:
+    - cron: '0 3 * * 1' # Mondays 03:00 UTC (after CodeQL's 02:00 pass)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_codec_binary
+          - fuzz_codec_json
+          - fuzz_varint
+          - fuzz_verify_signed_response
+          - fuzz_verify_key_rotation
+          - fuzz_introduction_verify
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2 # nightly
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          workspaces: |
+            original-code/xanadugold/src-rust -> target
+            original-code/xanadugold/src-rust/fuzz -> fuzz-target
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-fuzz
+      - name: Run ${{ matrix.target }} (5 min)
+        working-directory: original-code/xanadugold/src-rust
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          NAME="${TARGET#fuzz_}"
+          mkdir -p "fuzz/corpus/$NAME"
+          if [ -d "fuzz/seeds/$NAME" ]; then
+            RUSTUP_TOOLCHAIN=nightly cargo fuzz run "$TARGET" \
+              "fuzz/corpus/$NAME" "fuzz/seeds/$NAME" -- \
+              -max_total_time=300 -rss_limit_mb=4096
+          else
+            RUSTUP_TOOLCHAIN=nightly cargo fuzz run "$TARGET" \
+              "fuzz/corpus/$NAME" -- \
+              -max_total_time=300 -rss_limit_mb=4096
+          fi

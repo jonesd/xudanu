@@ -37,3 +37,24 @@ path = "fuzz_targets/fuzz_introduction_verify.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_codec_binary"
+path = "fuzz_targets/fuzz_codec_binary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_codec_json"
+path = "fuzz_targets/fuzz_codec_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_varint"
+path = "fuzz_targets/fuzz_varint.rs"
+test = false
+doc = false
+bench = false

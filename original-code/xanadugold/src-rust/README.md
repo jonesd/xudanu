@@ -212,7 +212,7 @@ For production, uncomment the production block in `Caddyfile` and set your domai
 | Flag | Enables |
 |---|---|
 | `server` | Tokio async runtime, Axum HTTP/WebSocket server, federation transport, cryptography, admin CLI |
-| `wasm` | `wasm-bindgen` bindings, browser panic hook, JS interop types |
+| `wasm` | `wasm-bindgen` bindings, browser panic hook, JS interop types (the loadable cdylib is built by the `xudanu-engine-wasm` wrapper, `../src-wasm`) |
 | `serde` | Serialize/deserialize derives on core types |
 | `serde_json` | JSON serialization support |
 
@@ -227,10 +227,14 @@ Default features: none. The library core (edition, ent, space, persist) builds w
 cargo build --features server
 ```
 
-**WASM library:**
+**WASM bindings (wasm32 cdylib, consumed via wasm-pack):**
 ```
-cargo check --features wasm --target wasm32-unknown-unknown
+cargo check -p xudanu-engine-wasm --target wasm32-unknown-unknown
 ```
+
+The loadable cdylib is built by the wrapper crate `../src-wasm`
+(`xudanu-engine-wasm`), which re-exports the `wasm` feature surface;
+the engine crate itself builds as an rlib on every target.
 
 **Library only** (edition, ent, space, persist modules, no server or WASM):
 ```

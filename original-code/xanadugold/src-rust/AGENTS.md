@@ -93,9 +93,9 @@ The `server` feature is required to build either binary and to run the test suit
 # Backend release binary (from src-rust/)
 cargo build --release --features server --bin xudanu-server
 
-# Also available: xudanu-cli, and the wasm crate
+# Also available: xudanu-cli, and the wasm cdylib wrapper (src-wasm/)
 cargo build --release --features server --bin xudanu-cli
-cargo build --features wasm --target wasm32-unknown-unknown
+cargo build -p xudanu-engine-wasm --target wasm32-unknown-unknown
 
 # Frontend (from web/app/)
 npm install

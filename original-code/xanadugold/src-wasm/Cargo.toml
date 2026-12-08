@@ -1,0 +1,19 @@
+[package]
+name = "xudanu-engine-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "wasm32 cdylib wrapper re-exporting the xudanu engine's wasm-bindgen surface"
+
+[lib]
+# cdylib is what wasm-pack/wasm-bindgen consume. Unlike the old
+# xudanu [lib] cdylib, this crate is only ever built for wasm32 (the
+# dependency below — and with it the whole re-export — vanishes on
+# native targets, where this compiles to an empty rlib), so no
+# native cdylib link ever happens and cargo-fuzz builds are
+# unaffected. See docs/dev/FR-175-detector-layer.md.
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+xudanu = { path = "../src-rust", features = ["wasm"] }

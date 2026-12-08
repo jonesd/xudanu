@@ -8,6 +8,7 @@ members = [
     "crates/sync",
     "crates/wasm",
     "original-code/xanadugold/src-rust",
+    "original-code/xanadugold/src-wasm",
 ]
 
 [workspace.package]
