@@ -6,6 +6,21 @@ GitHub releases: https://github.com/jonesd/xudanu/releases
 
 ---
 
+## [v1.23.0] — 2026-12-08
+
+### Added
+- **Attested tool results — every MCP read proves itself (FR-171/173/174).** The MCP read surface now returns Ed25519-signed receipts alongside content, so a quote can be checked without the document and a lying relay becomes detectable, not just a corrupt one. `attest_span` returns a span plus a receipt (work, span, excerpt hash, state commitment, timestamp, signature) that verifies offline against a pinned key; `attest_work` covers whole documents with a constant-size receipt (proving content never requires shipping the document); fresh `read_work`/`read_span` responses carry signed attestations inline. `verify_receipt` reports live state in-band, and `xudanu-verify` does offline CLI verification. FR-174 adds receipt-only mode (an oversized work can be attested without shipping its text) and uniform 100,000-char span caps across the read tools. An attesting server publishes its key as `verifying_key` in the `initialize` handshake — this is the first tagged release whose binaries carry the attest tools.
+- **First Steps: a docent for the reading room (FR-172).** Six seeded teaching works walk a new reader from the first connection through end-sets and gathering (seeded via `scripts/seed-first-steps.mjs`; live on demo.xudanu.com), plus a glossary that landed in the shelf — the concepts a visitor needs now arrive announced instead of unannounced-at-the-moment-of-use.
+- **Classic reading season.** The arrival mark (a landed work stays tellable for a reading window); the stack remembers why each work arrived (captions on folded rows); named spreads — an arrangement kept and summoned; columns name themselves and beams move only when followed; identity is visible wherever a thing is shown; the windows posture opens one satellite per work, not per connection; the similar-passage tool explains itself instead of reading as a dead click; a re-opened work says so and a held connection labels the docuverse.
+- **The detector layer (FR-175).** A cargo-deny job gates every push (licenses, bans, sources, advisories) with matching pre-push steps (cargo audit + deny); the wire parsers get coverage-guided fuzzing — binary codec, JSON codec, LEB128 varints — with committed seeds and a weekly workflow. The fuzzer's first run caught a real bug (see Fixed). The engine crate split rlib/cdylib (rlib-only engine + `xudanu-engine-wasm` wrapper for wasm-pack) so sanitizer builds link cleanly.
+
+### Dependencies (security)
+- **serde_json 1.0.151 → 1.0.157** (RUSTSEC-2026-0649/0650 — the JSON wire codec's exact parsing surface; heals the red CI audit job). **zip** now `default-features = false, features = ["deflate"]` — the OCF epub container defines Stored + Deflate only, so bzip2 (and its license question), zstd, lzma, xz, ppmd, and aes-crypto left the tree. Dead dependencies removed (machete-verified): `hmac`, `oauth2`, `tokio-rustls`, `ring`.
+
+### Fixed
+- **Varint canonicality — found by the new fuzzer on its first run (2026-12-08).** `decode_varint` accepted padded LEB128 (`80 80 00` decoded as zero in three bytes) and silently wrapped the tenth byte's upper bits; both are now errors (`VarintError::NonCanonical` / `Overflow`), pinned by unit tests and a committed regression seed.
+- The epub importer gained a Deflate-compressed fixture test — every existing fixture wrote Stored entries, so a zip-feature regression would have passed the suite while breaking real-world imports.
+
 ## [v1.22.6] — 2026-11-25
 
 ### Fixed

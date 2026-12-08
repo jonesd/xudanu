@@ -1,6 +1,6 @@
 [package]
 name = "xudanu"
-version = "1.22.6"
+version = "1.23.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["David Jones <david@dgjones.info>"]
