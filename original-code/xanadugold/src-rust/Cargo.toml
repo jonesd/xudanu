@@ -121,7 +121,7 @@ zeroize = { version = "1.8", features = ["derive"], optional = true }
 mime_guess = { version = "2.0.5", optional = true }
 rustls-pemfile = { version = "2", optional = true }
 rustls = { version = "0.23", optional = true, features = ["ring", "std", "tls12"] }
-axum-server = { version = "0.7", features = ["tls-rustls"], optional = true }
+axum-server = { version = "0.9", features = ["tls-rustls"], optional = true }
 base64 = { version = "0.23", optional = true }
 reqwest = { version = "0.12", features = ["rustls-tls", "json", "blocking"], default-features = false, optional = true }
 webpki-roots = { version = "1.0", optional = true }
@@ -142,7 +142,7 @@ tempfile = "3"
 rcgen = "0.13"
 rustls = { version = "0.23", features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
-axum-server = { version = "0.7", features = ["tls-rustls"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
 axum = { version = "0.8", features = ["ws"] }
 criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
 
