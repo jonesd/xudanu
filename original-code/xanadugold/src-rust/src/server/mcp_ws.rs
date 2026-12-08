@@ -336,6 +336,15 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
             if let Some(a) = attestation {
                 result["attestation"] = a;
             }
+            if truncated {
+                // FR-174: the truncated read points at the
+                // whole-reading proof instead of sitting silent.
+                result["note"] = json!(format!(
+                    "reading truncated at {} chars; attest_work returns a receipt-only \
+                     attestation covering the whole reading",
+                    100_000
+                ));
+            }
             Ok(result)
         }
         "read_span" => {
@@ -372,6 +381,18 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
                 return Err(format!(
                     "span [{}, {}) out of bounds: work has {} chars",
                     start, end, total
+                ));
+            }
+            // FR-174: one tool response never exceeds the text
+            // budget — the same guard the aggregate reads respect.
+            if end - start > 100_000 {
+                return Err(format!(
+                    "span [{}, {}) is {} chars, over the 100000-char tool limit — read \
+                     ranges in chunks; for a whole-document receipt call attest_work \
+                     (receipt-only over the limit)",
+                    start,
+                    end,
+                    end - start
                 ));
             }
             let slice: String = text.chars().skip(start).take(end - start).collect();
@@ -441,6 +462,18 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
                     start, end, total
                 ));
             }
+            // FR-174: span attestations obey the same per-response
+            // text budget — chunk longer ranges.
+            if end - start > 100_000 {
+                return Err(format!(
+                    "span [{}, {}) is {} chars, over the 100000-char tool limit — attest \
+                     ranges in chunks; for a whole-document receipt call attest_work \
+                     (receipt-only over the limit)",
+                    start,
+                    end,
+                    end - start
+                ));
+            }
             let slice: String = text.chars().skip(start).take(end - start).collect();
             let content_hash = blake3::hash(slice.as_bytes()).to_hex().to_string();
             let receipt = extract_value(&ws.request(
@@ -475,9 +508,10 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
             // FR-173: the document read that proves itself, remote
             // path. The RUNNING server re-resolves the current
             // reading and signs what IS; this client only relays
-            // text + receipt and guards that they pair. Truncation
-            // is refused, not fudged: a receipt over part of the
-            // reading would claim the whole.
+            // text + receipt and guards that they pair. FR-174:
+            // oversized readings go receipt-only — the receipt
+            // without the text, never a receipt over part of the
+            // reading.
             let work = work_arg(args)?;
             let resolved = extract_value(&ws.request(
                 "resolve_inline_transclusions",
@@ -489,14 +523,7 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
                 .unwrap_or("")
                 .to_string();
             let total_chars = text.chars().count();
-            if total_chars > 100_000 {
-                return Err(format!(
-                    "work {} is {} chars, over the 100000-char tool limit — a truncated \
-                     reading cannot be notarized honestly; attest a range instead \
-                     (attest_span)",
-                    work, total_chars
-                ));
-            }
+            let oversized = total_chars > 100_000;
             let content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
             let rev_resp =
                 extract_value(&ws.request("work_revision_count", Some(json!({"work_id": work})))?);
@@ -506,13 +533,41 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
             let n = crate::edition::notarize::WorkNotarization::from_json(&receipt)
                 .map_err(|e| format!("server returned an invalid receipt: {}", e))?;
             if !n.verify_content(&text) || n.revision != revision {
-                return Err("server receipt does not match the returned reading".to_string());
+                return Err("server receipt does not match the resolved reading".to_string());
             }
             // TOFU convenience: fetch the verifying key so the
             // artifact is self-contained. The strong path is
             // pre-pinning from /.well-known/xudanu-server.json.
             let key_resp = extract_value(&ws.request("crypto_get_public_key", None)?);
             let server_id = wire_verifying_key_hex(&key_resp);
+            if oversized {
+                // FR-174: receipt-only mode — the text does not
+                // travel, but the receipt attests the WHOLE reading.
+                // A holder verifies its own copy against
+                // content_hash / char_count (xudanu-verify --text).
+                let mut result = json!({
+                    "work_id": work,
+                    "revision": n.revision,
+                    "char_count": n.char_count,
+                    "content_hash": content_hash,
+                    "uri": format!("xudanu://work/{}?rev={}", work, n.revision),
+                    "receipt_only": true,
+                    "note": format!(
+                        "the reading is {} chars, over the 100000-char tool limit, so no \
+                         text is returned; the receipt attests the WHOLE reading. Verify a \
+                         copy you hold: its BLAKE3 must equal content_hash and its char \
+                         count must equal char_count (xudanu-verify --receipt <file> \
+                         --key <hex> --text '<copy>' checks both). Assemble the text with \
+                         read_span in chunks, or attest ranges with attest_span.",
+                        total_chars
+                    ),
+                    "attestation": receipt,
+                });
+                if let Some(sid) = server_id {
+                    result["server_id"] = json!(sid);
+                }
+                return Ok(result);
+            }
             let mut result = json!({
                 "work_id": work,
                 "revision": n.revision,

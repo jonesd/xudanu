@@ -32,6 +32,20 @@ fn start_live_server() -> LiveServer {
                     xudanu::edition::Edition::from_text("beta refutes alpha's claim"),
                 )
                 .unwrap();
+            // FR-174: oversized fixture (150k chars) for the
+            // receipt-only remote test. Created via the internal
+            // API because the MCP tool layer caps create_work
+            // inputs at 100k chars; the marker word makes it
+            // findable without touching the other tests' searches.
+            server
+                .create_work(
+                    setup_sid,
+                    xudanu::edition::Edition::from_text(&format!(
+                        "bigworkmarker {}",
+                        "z".repeat(150_000)
+                    )),
+                )
+                .unwrap();
             let state = AppState::new(server).shared();
             let app =
                 build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
@@ -366,4 +380,86 @@ fn remote_write_tools_roundtrip() {
         .as_str()
         .unwrap()
         .starts_with("xudanu://work/"));
+}
+
+#[test]
+fn remote_attest_work_oversized_receipt_only() {
+    let live = start_live_server();
+    let mut target = remote_target(&live.addr, false);
+
+    // The oversized fixture from setup, found by its marker word.
+    let marker = call(
+        &mut target,
+        "search_works",
+        serde_json::json!({"query": "bigworkmarker", "max_results": 5}),
+    );
+    let big = marker["results"][0]["work_id"].as_u64().unwrap();
+    let big_text = format!("bigworkmarker {}", "z".repeat(150_000));
+
+    // FR-174: over the limit, attest_work returns the receipt
+    // WITHOUT the text — never a receipt over a truncation.
+    let attested = call(&mut target, "attest_work", serde_json::json!({"work": big}));
+    assert_eq!(attested["receipt_only"], true);
+    assert!(
+        attested.get("text").is_none(),
+        "receipt-only mode never returns partial text"
+    );
+    assert_eq!(attested["char_count"], big_text.chars().count() as u64);
+    assert!(
+        attested["note"].as_str().unwrap().contains("content_hash"),
+        "note tells the holder how to verify a copy: {}",
+        attested["note"]
+    );
+    let key = attested["server_id"].as_str().expect("server_id present");
+
+    // The holder's offline path — the whole point of receipt-only
+    // mode: verify a copy YOU hold against the receipt.
+    let report = xudanu::server::mcp::verify_receipt_value(&attested, key, Some(&big_text));
+    assert!(report["ok"].as_bool().unwrap(), "report: {}", report);
+    assert!(report["signature_valid"].as_bool().unwrap());
+    assert_eq!(report["text_matches"], serde_json::json!(true));
+    assert!(report["char_count_matches"].as_bool().unwrap());
+
+    // A copy that quietly lost one char fails the content check.
+    let lying = format!("bigworkmarker {}", "z".repeat(149_999));
+    let bad = xudanu::server::mcp::verify_receipt_value(&attested, key, Some(&lying));
+    assert!(!bad["ok"].as_bool().unwrap(), "report: {}", bad);
+    assert_eq!(bad["text_matches"], serde_json::json!(false));
+
+    // read_work on the same work truncates honestly and now points
+    // at the receipt-only whole-reading proof.
+    let read = call(&mut target, "read_work", serde_json::json!({"work": big}));
+    assert_eq!(read["truncated"], true);
+    assert!(
+        read.get("attestation").is_none(),
+        "truncated readings stay unattested"
+    );
+    assert!(
+        read["note"].as_str().unwrap().contains("receipt-only"),
+        "truncated read points at the whole-reading proof: {}",
+        read["note"]
+    );
+
+    // The span caps fire over the wire too, naming the
+    // whole-document path. (Error path, so no `call` helper.)
+    for tool in ["read_span", "attest_span"] {
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": tool, "arguments": {"work": big, "start": 0, "end": 100_001}}
+        });
+        let resp = handle_message(&mut target, &frame.to_string()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert!(
+            v["result"]["isError"].as_bool().unwrap_or(false),
+            "oversized {} must error",
+            tool
+        );
+        let err_text = v["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            err_text.contains("receipt-only"),
+            "{} error names the whole-document path: {}",
+            tool,
+            err_text
+        );
+    }
 }

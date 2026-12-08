@@ -21,7 +21,8 @@ one fully (transclusions resolve to their live source text; fresh untruncated \
 reads carry a signed attestation); when quoting, use read_span — pin a \
 revision (?rev=N) when the exact wording matters — and confirm quotes with \
 verify_work before repeating them. For a whole document you will consume, \
-relay, or cite, call attest_work instead: it returns the text plus a \
+relay, or cite, call attest_work instead: it returns the text (oversized \
+works: the receipt only, no text) plus a \
 server-signed receipt that verifies offline against the pinned key \
 (xudanu-verify --receipt), proving the document bit-identical to the \
 attested state; attest_span does the same for an exact span. \
@@ -190,7 +191,7 @@ pub fn tool_descriptors(writes_enabled: bool) -> Vec<Value> {
         }),
         json!({
             "name": "read_work",
-            "description": "Read a work with inline transclusions resolved. Returns the flattened text (with its BLAKE3 content hash), provenance-bearing span ranges, and — on fresh reads that are not truncated — a signed attestation binding the whole reading to the server's current state; works too large to return whole are not attestable (use attest_span for ranges of them).",
+            "description": "Read a work with inline transclusions resolved. Returns the flattened text (with its BLAKE3 content hash), provenance-bearing span ranges, and — on fresh reads that are not truncated — a signed attestation binding the whole reading to the server's current state; oversized works are not attestable here — attest_work returns a receipt-only attestation covering the whole reading.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -201,7 +202,7 @@ pub fn tool_descriptors(writes_enabled: bool) -> Vec<Value> {
         }),
         json!({
             "name": "read_span",
-            "description": "Read an exact character span of a work's raw text, optionally pinned to a revision. Returns the verbatim slice and its BLAKE3 content hash. Quote from this, not from memory.",
+            "description": "Read an exact character span of a work's raw text, optionally pinned to a revision. Returns the verbatim slice and its BLAKE3 content hash. Quote from this, not from memory. Spans are capped at 100,000 chars.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -215,7 +216,7 @@ pub fn tool_descriptors(writes_enabled: bool) -> Vec<Value> {
         }),
         json!({
             "name": "attest_span",
-            "description": "Notarize an exact character span of a work's CURRENT state: returns the verbatim slice, its BLAKE3 content hash, and a server-signed attestation (receipt) binding work, span, and content state. The receipt verifies offline against a pinned key (xudanu-verify --receipt) — quote with the receipt and anyone can check the quote without the document. Recipe: for anything you will quote or cite, call attest_span instead of read_span; save the whole response. The server_id field is the server's Ed25519 verifying key in hex (trust-on-first-use; the strong path is pre-pinning it from the server's /.well-known/xudanu-server.json identity document).",
+            "description": "Notarize an exact character span of a work's CURRENT state: returns the verbatim slice, its BLAKE3 content hash, and a server-signed attestation (receipt) binding work, span, and content state. The receipt verifies offline against a pinned key (xudanu-verify --receipt) — quote with the receipt and anyone can check the quote without the document. Recipe: for anything you will quote or cite, call attest_span instead of read_span; save the whole response. The server_id field is the server's Ed25519 verifying key in hex (trust-on-first-use; the strong path is pre-pinning it from the server's /.well-known/xudanu-server.json identity document). Spans are capped at 100,000 chars — attest longer ranges in chunks, or get a whole-document receipt from attest_work.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -228,7 +229,7 @@ pub fn tool_descriptors(writes_enabled: bool) -> Vec<Value> {
         }),
         json!({
             "name": "attest_work",
-            "description": "Notarize a work's CURRENT reading — the whole document an agent consumes, transclusions resolved to their live source text: returns the full text, its BLAKE3 content hash, and a server-signed attestation (receipt) binding work, revision, content hash, and char count. The receipt verifies offline against a pinned key (xudanu-verify --receipt) — save the whole response and anyone can prove the document bit-identical to the state the server attested, with no server and no document store. Works whose reading exceeds the 100,000-char tool limit are refused (a truncated reading cannot be notarized honestly) — attest a range with attest_span instead. The server_id field is the server's Ed25519 verifying key in hex (trust-on-first-use; the strong path is pre-pinning it from the server's /.well-known/xudanu-server.json identity document).",
+            "description": "Notarize a work's CURRENT reading — the whole document an agent consumes, transclusions resolved to their live source text: returns the full text, its BLAKE3 content hash, and a server-signed attestation (receipt) binding work, revision, content hash, and char count. The receipt verifies offline against a pinned key (xudanu-verify --receipt) — save the whole response and anyone can prove the document bit-identical to the state the server attested, with no server and no document store. Works over the 100,000-char tool limit return a receipt-only response: the signed receipt without the text — verify a copy you hold against content_hash and char_count, or attest ranges with attest_span. The server_id field is the server's Ed25519 verifying key in hex (trust-on-first-use; the strong path is pre-pinning it from the server's /.well-known/xudanu-server.json identity document).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -802,6 +803,15 @@ fn call_tool(agent: &mut AgentSession, name: &str, args: &Value) -> Result<Value
             if let Some(a) = attestation {
                 result["attestation"] = a;
             }
+            if truncated {
+                // FR-174: the truncated read points at the
+                // whole-reading proof instead of sitting silent.
+                result["note"] = json!(format!(
+                    "reading truncated at {} chars; attest_work returns a receipt-only \
+                     attestation covering the whole reading",
+                    MAX_TOOL_TEXT_CHARS
+                ));
+            }
             Ok(result)
         }
         "read_span" => {
@@ -836,6 +846,19 @@ fn call_tool(agent: &mut AgentSession, name: &str, args: &Value) -> Result<Value
                 return Err(format!(
                     "span [{}, {}) out of bounds: work has {} chars",
                     start, end, total
+                ));
+            }
+            // FR-174: one tool response never exceeds the text
+            // budget — the same guard the aggregate reads respect.
+            if end - start > MAX_TOOL_TEXT_CHARS {
+                return Err(format!(
+                    "span [{}, {}) is {} chars, over the {}-char tool limit — read ranges \
+                     in chunks; for a whole-document receipt call attest_work (receipt-only \
+                     over the limit)",
+                    start,
+                    end,
+                    end - start,
+                    MAX_TOOL_TEXT_CHARS
                 ));
             }
             let slice: String = text.chars().skip(start).take(end - start).collect();
@@ -914,6 +937,19 @@ fn call_tool(agent: &mut AgentSession, name: &str, args: &Value) -> Result<Value
                     start, end, total
                 ));
             }
+            // FR-174: span attestations obey the same per-response
+            // text budget as reads — chunk longer ranges.
+            if end - start > MAX_TOOL_TEXT_CHARS {
+                return Err(format!(
+                    "span [{}, {}) is {} chars, over the {}-char tool limit — attest ranges \
+                     in chunks; for a whole-document receipt call attest_work (receipt-only \
+                     over the limit)",
+                    start,
+                    end,
+                    end - start,
+                    MAX_TOOL_TEXT_CHARS
+                ));
+            }
             let slice: String = text.chars().skip(start).take(end - start).collect();
             let content_hash = blake3::hash(slice.as_bytes()).to_hex().to_string();
             let n = server
@@ -945,8 +981,8 @@ fn call_tool(agent: &mut AgentSession, name: &str, args: &Value) -> Result<Value
             // FR-173: the document read that proves itself —
             // whole-work sibling of attest_span. The server
             // re-resolves the current reading and signs what IS.
-            // Truncation is refused, not fudged: a receipt over part
-            // of the reading would claim the whole.
+            // FR-174: a receipt never travels next to truncated
+            // text — oversized readings go receipt-only.
             let work = work_arg(args)?;
             server
                 .ensure_can_read(session, work)
@@ -963,24 +999,20 @@ fn call_tool(agent: &mut AgentSession, name: &str, args: &Value) -> Result<Value
                 .map_err(|e| format!("work {} not found: {}", work, e))?
                 .revision_count();
             let total_chars = resolved.text.chars().count();
-            if total_chars > MAX_TOOL_TEXT_CHARS {
-                return Err(format!(
-                    "work {} is {} chars, over the {}-char tool limit — a truncated \
-                     reading cannot be notarized honestly; attest a range instead \
-                     (attest_span)",
-                    work, total_chars, MAX_TOOL_TEXT_CHARS
-                ));
-            }
-            let text = resolved.text;
-            let content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+            let oversized = total_chars > MAX_TOOL_TEXT_CHARS;
+            // Response hash follows the visible convention (raw
+            // BLAKE3 of the reading) so a holder can re-hash its own
+            // copy and compare — text attached or not.
+            let content_hash = blake3::hash(resolved.text.as_bytes()).to_hex().to_string();
             let n = server
                 .notarize_work(session, work)
                 .map_err(|e| format!("notarization failed: {}", e))?;
             // Pairing guard: the receipt must cover exactly the
-            // returned text — the agent relays what it was shown.
-            if !n.verify_content(&text) || n.revision != revision_count {
+            // reading this arm resolved — whether the text travels
+            // with the response or not.
+            if !n.verify_content(&resolved.text) || n.revision != revision_count {
                 return Err(
-                    "internal inconsistency: notarization does not match the returned reading"
+                    "internal inconsistency: notarization does not match the resolved reading"
                         .to_string(),
                 );
             }
@@ -988,6 +1020,34 @@ fn call_tool(agent: &mut AgentSession, name: &str, args: &Value) -> Result<Value
             let server_id = hex_string(vk.as_bytes());
             let mut reference = WorkRef::work(work);
             reference.revision = Some(n.revision);
+            if oversized {
+                // FR-174: receipt-only mode. The reading is over the
+                // tool-text budget, so the text does not travel —
+                // but the receipt attests the WHOLE reading, never a
+                // truncation. A holder verifies its own copy against
+                // content_hash / char_count (xudanu-verify --text).
+                return Ok(json!({
+                    "work_id": work,
+                    "title": title,
+                    "revision": n.revision,
+                    "char_count": n.char_count,
+                    "content_hash": content_hash,
+                    "uri": reference.to_uri(),
+                    "receipt_only": true,
+                    "note": format!(
+                        "the reading is {} chars, over the {}-char tool limit, so no text is \
+                         returned; the receipt attests the WHOLE reading. Verify a copy you \
+                         hold: its BLAKE3 must equal content_hash and its char count must \
+                         equal char_count (xudanu-verify --receipt <file> --key <hex> \
+                         --text '<copy>' checks both). Assemble the text with read_span in \
+                         chunks, or attest ranges with attest_span.",
+                        total_chars, MAX_TOOL_TEXT_CHARS
+                    ),
+                    "attestation": n.to_json(),
+                    "server_id": server_id,
+                }));
+            }
+            let text = resolved.text;
             let span_ranges: Vec<Value> = resolved
                 .span_ranges
                 .iter()
@@ -3038,10 +3098,13 @@ mod tests {
     }
 
     #[test]
-    fn read_work_truncated_stays_unattested_and_attest_work_refuses() {
-        // A work over the tool-text limit: read_work truncates
-        // honestly (no receipt over part of the reading), and
-        // attest_work refuses — pointing at attest_span.
+    fn oversized_work_truncates_on_read_and_attests_receipt_only() {
+        // FR-174: a work over the tool-text limit. read_work
+        // truncates honestly (no receipt over part of the reading)
+        // and says so, pointing at the whole-reading proof;
+        // attest_work returns the receipt WITHOUT the text — the
+        // receipt still attests the WHOLE reading, never a
+        // truncation.
         let (mut agent, _) = agent_with_works();
         let big: String = "x".repeat(MAX_TOOL_TEXT_CHARS + 1);
         let id = agent
@@ -3065,11 +3128,100 @@ mod tests {
             read.get("attestation").is_none(),
             "truncated readings stay unattested (a receipt over part of the reading would claim the whole)"
         );
-        let err = call(&mut agent, "attest_work", json!({"work": id})).unwrap_err();
         assert!(
-            err.contains("attest_span"),
-            "refusal names the range alternative: {}",
+            read["note"].as_str().unwrap().contains("receipt-only"),
+            "truncated read points at the whole-reading proof: {}",
+            read["note"]
+        );
+
+        // Receipt-only mode: no text travels, but the receipt
+        // covers the whole reading.
+        let receipt_only = call(&mut agent, "attest_work", json!({"work": id})).unwrap();
+        assert_eq!(receipt_only["receipt_only"], true);
+        assert!(
+            receipt_only.get("text").is_none(),
+            "receipt-only mode never returns partial text"
+        );
+        assert_eq!(receipt_only["char_count"], (MAX_TOOL_TEXT_CHARS + 1) as u64);
+        assert_eq!(
+            receipt_only["content_hash"].as_str().unwrap(),
+            blake3::hash(big.as_bytes()).to_hex().to_string(),
+            "hash covers the FULL reading, not a truncation"
+        );
+        let n = crate::edition::notarize::WorkNotarization::from_json(&receipt_only["attestation"])
+            .unwrap();
+        let vk = key_from_hex(receipt_only["server_id"].as_str().unwrap());
+        assert!(n.verify_signature(&vk), "receipt-only receipt verifies");
+        assert!(
+            n.verify_content(&big),
+            "the receipt attests the whole oversized reading"
+        );
+        assert!(
+            receipt_only["note"]
+                .as_str()
+                .unwrap()
+                .contains("content_hash"),
+            "note tells the holder how to verify a copy: {}",
+            receipt_only["note"]
+        );
+
+        // The holder's offline path: verify a copy against the
+        // receipt-only response. A true copy passes; a copy that
+        // quietly lost one char fails.
+        let key = receipt_only["server_id"].as_str().unwrap().to_string();
+        let ok = verify_receipt_value(&receipt_only, &key, Some(&big));
+        assert!(ok["ok"].as_bool().unwrap(), "report: {}", ok);
+        assert!(ok["signature_valid"].as_bool().unwrap());
+        assert_eq!(ok["text_matches"], json!(true));
+        assert!(ok["char_count_matches"].as_bool().unwrap());
+        let lying = "x".repeat(MAX_TOOL_TEXT_CHARS);
+        let bad = verify_receipt_value(&receipt_only, &key, Some(&lying));
+        assert!(!bad["ok"].as_bool().unwrap(), "report: {}", bad);
+        assert_eq!(bad["text_matches"], json!(false));
+    }
+
+    #[test]
+    fn span_tools_reject_oversized_ranges_and_allow_the_limit() {
+        // FR-174: exact reads obey the same per-response text
+        // budget as the aggregate reads — an oversized span errors
+        // (naming the receipt-only whole-document path), while a
+        // span exactly at the limit is an ordinary attested read.
+        let (mut agent, _) = agent_with_works();
+        let big: String = "y".repeat(MAX_TOOL_TEXT_CHARS + 1);
+        let id = agent
+            .server
+            .create_work(agent.session, Edition::from_text(&big))
+            .unwrap();
+        let over = json!({"work": id, "start": 0, "end": MAX_TOOL_TEXT_CHARS + 1});
+        let err = call(&mut agent, "read_span", over.clone()).unwrap_err();
+        assert!(err.contains("over the"), "read_span cap fires: {}", err);
+        assert!(
+            err.contains("receipt-only"),
+            "read_span error names the whole-document path: {}",
             err
+        );
+        let err = call(&mut agent, "attest_span", over).unwrap_err();
+        assert!(err.contains("over the"), "attest_span cap fires: {}", err);
+        assert!(
+            err.contains("receipt-only"),
+            "attest_span error names the whole-document path: {}",
+            err
+        );
+
+        // Exactly at the limit: still an ordinary attested read.
+        let at = call(
+            &mut agent,
+            "attest_span",
+            json!({"work": id, "start": 0, "end": MAX_TOOL_TEXT_CHARS}),
+        )
+        .unwrap();
+        assert_eq!(
+            at["text"].as_str().unwrap().chars().count(),
+            MAX_TOOL_TEXT_CHARS
+        );
+        assert!(
+            at["attestation"].is_object(),
+            "at-limit span attests normally"
         );
     }
 
