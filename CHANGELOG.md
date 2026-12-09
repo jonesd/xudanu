@@ -6,6 +6,14 @@ GitHub releases: https://github.com/jonesd/xudanu/releases
 
 ---
 
+## [v1.23.2] — 2026-12-09
+
+### Fixed
+- **Sessions now survive quiet connections — the 120s kill beneath v1.23.1's 90s fix (FR-180).** A server-side reaper removes any session whose `last_seen` is older than 120 seconds — even while the connection is live — and `last_seen` was refreshed only by write-path dispatch: read-only operations and heartbeat frames never touched it. So a relay, an idle browser tab, or an agent actively making read-only tool calls was silently disconnected about two minutes after its last write (no close frame; the client sees 1006/EOF). v1.23.1's "the relay survives an agent's thinking time" was true only for gaps under ~2 minutes — this release is the correction. Every incoming frame now refreshes `last_seen` (folded into the per-frame session check, one lock acquisition); a genuinely vanished client still freezes and is reaped. The relay's keepalive also became a fire-and-forget `session_connect` request — the cheapest dispatched operation, exercising the full request path. Proven live against a fixed scratch server: heartbeat-frames-only, read-only-requests-only, and the relay itself under five minutes of host silence all survived (identical probes died at +127s/+182s/+263s on the demo door, attributed from server-side logs). Server-side fix: the public doors pick it up on their next server-binary update; until then, keep thinking gaps under ~2 minutes against those doors.
+- **Span reads no longer fail on mixed-content works through a remote connection (FR-179).** Any work containing a transclusion — the defining feature of this corpus — read as "work has 0 chars" through the relay: `read_span`/`attest_span` hit `span out of bounds`, and `verify_receipt`'s live-state check silently degraded to "not checked". The relay's edition decoder only recognized a plain `{"text": …}` entry shape the server never sends; the real tagged-enum entries reconstructed as empty text, so the bounds check saw a zero-char work. Fixed to match `Edition::to_text()` semantics exactly (transclusions contribute nothing to raw-text length — a transcluded passage is span-addressable only in its source work), with unit tests pinning the live wire shapes. Found by dogfooding: an opencode agent hit it on its fifth tool call while quoting the corpus.
+
+Unlike v1.23.1 (relay-only), this release changes server code too — the FR-180 session fix is what makes long agent sessions reliable, and both public doors carry the bug until their next server-binary update.
+
 ## [v1.23.1] — 2026-12-09
 
 ### Fixed

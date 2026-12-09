@@ -93,8 +93,8 @@ code{font-family:'JetBrains Mono',monospace}
 
 <p><strong>Step 1 — get the binary.</strong> Download <code>xudanu-mcp</code> for your platform from the <a href="https://github.com/jonesd/xudanu/releases">releases page</a> and make it executable:</p>
 
-<pre>curl -LO https://github.com/jonesd/xudanu/releases/latest/download/xudanu-v1.23.1-aarch64-macos.tar.gz
-tar xzf xudanu-v1.23.1-aarch64-macos.tar.gz
+<pre>curl -LO https://github.com/jonesd/xudanu/releases/latest/download/xudanu-v1.23.2-aarch64-macos.tar.gz
+tar xzf xudanu-v1.23.2-aarch64-macos.tar.gz
 chmod +x xudanu-mcp</pre>
 
 <p><strong>Step 2 — point it at a server.</strong> Any Xudanu server works. Two public ones:</p>
@@ -172,7 +172,7 @@ What connections touch it, and who wrote what?</pre>
 
 <h3 id="attested">Attested reads: receipts for quotes (FR-171)</h3>
 
-<div class="note"><strong>Am I talking to an attesting server?</strong> The receipt tools shipped in December 2026 builds (FR-171/173/174). The check is self-serve: an attesting server reports its Ed25519 key as <code>verifying_key</code> in the <code>initialize</code> handshake, and the attest tools appear in <code>tools/list</code>. If they don't, the build predates them — release binaries cut before December 2026 (v1.22.6 and earlier) relay the pre-attestation tool set; v1.23.0 is the first tagged release that carries them. <strong>Agents on live servers:</strong> use a v1.23.1 or later relay — earlier relay builds drop their server connection after 90 seconds of thinking between tool calls and advertise tools the remote path cannot forward (FR-177/FR-178, fixed 2026-12-09).</div>
+<div class="note"><strong>Am I talking to an attesting server?</strong> The receipt tools shipped in December 2026 builds (FR-171/173/174). The check is self-serve: an attesting server reports its Ed25519 key as <code>verifying_key</code> in the <code>initialize</code> handshake, and the attest tools appear in <code>tools/list</code>. If they don't, the build predates them — release binaries cut before December 2026 (v1.22.6 and earlier) relay the pre-attestation tool set; v1.23.0 is the first tagged release that carries them. <strong>Agents on live servers:</strong> use a v1.23.2 or later relay — earlier relay builds drop their server connection after 90 seconds of thinking between tool calls and advertise tools the remote path cannot forward (FR-177/FR-178, fixed in v1.23.1), and fail every span read on a mixed-content work — anything containing a transclusion, common in this corpus — with "span out of bounds: work has 0 chars" (FR-179, fixed in v1.23.2). One more layer is server-side: a v1.23.2 or later <em>server</em> touches the session on every incoming frame (FR-180) — on older servers, a thinking gap longer than ~2 minutes ends the session even with the relay's keepalive, so keep gaps short or retry on failure until the server updates.</div>
 
 <p>When a quote matters, call <code>attest_span</code> instead of <code>read_span</code>. You get the text, its hash, and a <em>receipt</em> — a server-signed attestation binding work id, span, excerpt hash, and the work's state. Save the whole response with your citation: later, anyone can verify it offline, with no server and no copy of the document:</p>
 

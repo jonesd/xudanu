@@ -60,10 +60,16 @@ quoting work 1255 sees it only resolved, not span-addressable).
   the exact work-1255 failure reproducing and healing, and the empty
   shapes. Shapes were captured from the live demo door
   (edition-probe.mjs, 2026-12-09), not invented.
-- Live: the dogfood quote flow that found the bug — `read_span` on the
-  quoting work (1255) and `attest_span` + `verify_receipt` on the
-  lighthouse passage's source (work 1250, span [101, 360)) — re-run
-  through the rebuilt relay after the fix.
+- Live (2026-12-09, demo door, rebuilt relay): the dogfood quote
+  flow that found the bug, re-run end-to-end — `read_span(1255, 0,
+  80)` returns the work's real text (pre-fix: "span out of bounds:
+  work has 0 chars" on every span); `attest_span(1250, 101, 360)`
+  returns the verbatim 259-char lighthouse passage plus its signed
+  receipt; `verify_receipt` on that receipt reports
+  `excerpt_matches: true, live_state: {checked: true, unchanged:
+  true}` (pre-fix: `checked: false` with a misleading reason).
+  3/3 pass (`dogfood-quote-flow.mjs`, MCP JSON-RPC over stdio —
+  the same wire flow a host makes).
 
 ## Honest limits
 
