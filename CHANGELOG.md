@@ -6,6 +6,14 @@ GitHub releases: https://github.com/jonesd/xudanu/releases
 
 ---
 
+## [v1.23.1] — 2026-12-09
+
+### Fixed
+- **The relay now survives an agent's thinking time (FR-177).** The server drops a silent WebSocket after 90 seconds (`WS_READ_TIMEOUT`, enforced by a drain tick — no close frame, so clients see an abrupt 1006). An MCP host sends nothing while it reasons between tool calls, so the relay's connection died mid-session and every later tool call failed until the host restarted it — any agent that thinks for two minutes between calls was guaranteed to hit this on its second step. The relay now sends the same 20-second fire-and-forget heartbeat the browser clients always have. Attributed live at three vantage points (both public doors plus a VPS loopback bypassing the proxy), and proven fixed against the demo door: tool call → 100 seconds of host silence → tool call, succeeds.
+- **Remote `tools/list` now advertises only tools the relay can actually forward (FR-178).** Three advertised tools (`verify_work`, `create_reasoning_path`, `create_evidence_set`) had no remote forwarding arms, and the initialize instructions even recommended one of them — steering every remote agent into a dead end on its first quote check. Remote mode now advertises exactly the 24 forwardable tools (20 read-only), and the instructions point quote-confirmation at `attest_span` + `verify_receipt`, the signed-receipt path. Validated against the official MCP Inspector and the official TypeScript SDK client (v1.32.2).
+
+Both fixes ship in the `xudanu-mcp` relay binary — server-side code is untouched, so no door redeployment is needed. This is the first release whose relay is ready for agents on the public servers.
+
 ## [v1.23.0] — 2026-12-08
 
 ### Added
