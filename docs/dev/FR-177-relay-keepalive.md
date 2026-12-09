@@ -58,6 +58,11 @@ surfaces the dead connection to the host.
 
 ## Honest limits
 
+- **Amended 2026-12-09 by FR-180:** the 90s fix was real but
+  incomplete — a second idle-death layer beneath it (the 120s session
+  zombie pruner) still killed quiet connections at ~2min despite
+  heartbeats. The 100s live proof below sat inside the surviving
+  window. FR-180 is the full fix; see its record for the attribution.
 - No mid-session reconnect: a connection lost anyway (network blip)
   still means tool errors until the host restarts the relay.
   Reconnecting and re-logging-in mid-session is future work.

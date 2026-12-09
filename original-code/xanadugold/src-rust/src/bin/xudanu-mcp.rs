@@ -143,13 +143,16 @@ fn main() {
     let mut out = stdout.lock();
     let is_remote = matches!(target, Docuverse::Remote { .. });
     if is_remote {
-        // FR-177: keep the server connection alive while the host
-        // thinks. The server drops a silent socket after 90s
-        // (WS_READ_TIMEOUT, transport/handler.rs); an agent between
-        // tool calls sends nothing, so the relay now heartbeats
-        // during stdin-idle — the same 20s wire heartbeat the
-        // browser clients send. stdin moves to a reader thread so
-        // the main loop can wake on a timer.
+        // FR-177/FR-180: keep the server connection alive while the
+        // host thinks. Two server idle-death layers: the 90s
+        // WS_READ_TIMEOUT (any incoming frame resets it — this
+        // keepalive covers that on every server) and the 120s session
+        // zombie pruner (removed the session ~120s after its last
+        // write-path dispatch; read ops and heartbeats never touched
+        // last_seen, so quiet connections died at ~2min with no close
+        // frame). FR-180 fixes the second layer server-side by
+        // touching on every incoming frame. stdin moves to a reader
+        // thread so the main loop can wake on a timer.
         let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             let stdin = io::stdin();
@@ -175,7 +178,7 @@ fn main() {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if let Docuverse::Remote { ws, .. } = &mut target {
-                        if let Err(e) = ws.heartbeat() {
+                        if let Err(e) = ws.keepalive() {
                             // The connection is dead. Keep serving
                             // lines — the next tool call surfaces the
                             // failure to the host. (Reconnecting and

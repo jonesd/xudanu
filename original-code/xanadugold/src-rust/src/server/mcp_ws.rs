@@ -57,22 +57,32 @@ impl WsDocuverse {
         .map(|_| ())
     }
 
-    /// FR-177: idle keepalive. The server drops a silent socket after
-    /// 90s (WS_READ_TIMEOUT, transport/handler.rs) — an agent thinking
-    /// between tool calls sends nothing, so an idle relay would die
-    /// with it and every later call would fail. Same fire-and-forget
-    /// heartbeat frame the browser clients send
-    /// (web/classic/src/client.ts): the server's response (id 0) is
-    /// skipped by the next request()'s id-matching read loop, which
-    /// only accepts ids >= 1.
-    pub fn heartbeat(&mut self) -> Result<(), String> {
-        let frame = json!({"v": 2, "id": 0, "type": "heartbeat"});
+    /// FR-177/FR-180: idle keepalive. The server has two idle-death
+    /// layers. The 90s WS_READ_TIMEOUT (transport/handler.rs) kills a
+    /// silent socket — any incoming frame resets it, so this keepalive
+    /// fixes that layer on every server. The subtler layer, found live:
+    /// a 5s zombie pruner removes the SESSION ~120s after its last
+    /// write-path dispatch (read ops and heartbeat frames never touched
+    /// last_seen), closing the connection mid-reasoning with no close
+    /// frame — a heartbeat-only relay survived 90s but still died at
+    /// ~2min. FR-180 fixes that layer server-side (touch on every
+    /// incoming frame); against pre-FR-180 servers a >2min thinking
+    /// gap still ends the session (mid-session reconnect is future
+    /// work). The keepalive is a fire-and-forget `session_connect`
+    /// request — the cheapest dispatched op (it echoes the session
+    /// id). Its response carries a normal id and is skipped by the
+    /// next request()'s id-matching read loop; a dead connection
+    /// surfaces here as a send error.
+    pub fn keepalive(&mut self) -> Result<(), String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = json!({"v": 2, "type": "request", "id": id, "op": "session_connect"});
         let text = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
         self.rt.block_on(async {
             self.sender
                 .send(Message::Text(text.into()))
                 .await
-                .map_err(|e| format!("heartbeat send failed: {}", e))
+                .map_err(|e| format!("keepalive send failed: {}", e))
         })
     }
 
@@ -1086,7 +1096,21 @@ fn extract_edition_text(edition_value: &Value) -> Result<String, String> {
         let mut text = String::new();
         for entry in entries {
             if let Some(elem) = entry.as_array().and_then(|a| a.get(1)) {
-                if let Some(t) = elem.get("text").and_then(|v| v.as_str()) {
+                // Wire shape: entries are [position, element] pairs
+                // and RangeElement serializes as a tagged enum —
+                // {"Text": {"text": "…"}}, {"Transclusion": {…}}, …
+                // Concatenate Text elements only, matching
+                // Edition::to_text(): transclusions (and blobs, sets,
+                // links) contribute nothing to raw text length.
+                // (FR-179: before this, the flat "text" fast path
+                // worked but every mixed-content work — anything
+                // carrying a transclusion — reconstructed as "" and
+                // failed span reads with "work has 0 chars".)
+                if let Some(t) = elem
+                    .get("Text")
+                    .and_then(|inner| inner.get("text"))
+                    .and_then(|v| v.as_str())
+                {
                     text.push_str(t);
                 }
             }
@@ -1097,4 +1121,72 @@ fn extract_edition_text(edition_value: &Value) -> Result<String, String> {
         return Ok(String::new());
     }
     Ok(String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_edition_text;
+    use serde_json::json;
+
+    // Wire shapes pinned from the live demo door (2026-12-09):
+    // EditionPayload::from_edition emits {"text": …} when every
+    // entry is Text, {"entries": [[pos, element], …]} for
+    // mixed-content editions, {"empty": …}/null otherwise, and
+    // RangeElement serializes as a tagged enum.
+
+    #[test]
+    fn flat_text_payload() {
+        let v = json!({"text": "First Steps · 1 — Follow your first underline\n"});
+        assert_eq!(
+            extract_edition_text(&v).unwrap(),
+            "First Steps · 1 — Follow your first underline\n"
+        );
+    }
+
+    #[test]
+    fn mixed_content_entries_reconstruct_raw_text() {
+        // A work whose own text is "AB" with a transclusion between
+        // the two characters. Live wire shape: per-char Text entries
+        // and a tagged Transclusion element (which contributes
+        // nothing to raw text — Edition::to_text semantics).
+        let v = json!({
+            "entries": [
+                [0, {"Text": {"text": "A"}}],
+                [1, {"Transclusion": {
+                    "source_work_id": 1250,
+                    "source_start": 101,
+                    "source_end": 360,
+                    "target_start": 0,
+                    "target_end": 259
+                }}],
+                [2, {"Text": {"text": "B"}}]
+            ]
+        });
+        assert_eq!(extract_edition_text(&v).unwrap(), "AB");
+    }
+
+    #[test]
+    fn the_bug_work_1255_reproduces_and_heals() {
+        // Exact shape observed from work_get_edition on demo work
+        // 1255 (First Steps · 5): 1047 per-char Text entries plus
+        // transclusion elements. Pre-fix this reconstructed "" and
+        // every span call failed with "work has 0 chars".
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        for (i, ch) in "First Steps".chars().enumerate() {
+            entries.push(json!([i, {"Text": {"text": ch.to_string()}}]));
+        }
+        // …then a transclusion, then more text
+        entries.push(json!([100, {"Transclusion": {"source_work_id": 1250}}]));
+        for (i, ch) in " · 5".chars().enumerate() {
+            entries.push(json!([200 + i, {"Text": {"text": ch.to_string()}}]));
+        }
+        let v = json!({ "entries": entries });
+        assert_eq!(extract_edition_text(&v).unwrap(), "First Steps · 5");
+    }
+
+    #[test]
+    fn empty_payloads() {
+        assert_eq!(extract_edition_text(&json!({"empty": true})).unwrap(), "");
+        assert_eq!(extract_edition_text(&serde_json::Value::Null).unwrap(), "");
+    }
 }

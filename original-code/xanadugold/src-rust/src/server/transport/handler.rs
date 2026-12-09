@@ -2507,8 +2507,24 @@ async fn handle_socket(
                 }
 
                 {
-                    let session_valid = state.server.with_server_ref(|srv| {
-                        srv.session(session_id).map(|s| s.is_valid()).unwrap_or(false)
+                    // FR-180: any incoming frame is proof of liveness.
+                    // Fold the touch into the per-frame session check:
+                    // last_seen was previously refreshed only by WRITE-path
+                    // dispatch (dispatch_inner's touch_session — the read
+                    // path takes &Server and cannot mutate), so the 5s
+                    // zombie pruner removed any session ~120s after its
+                    // last write op — even one actively serving read-only
+                    // requests, or an idle browser tab / MCP relay sending
+                    // only heartbeats. The next frame then failed
+                    // session_valid here and the connection closed
+                    // silently (no close frame, client sees 1006). Touch
+                    // first: vanished clients still freeze last_seen and
+                    // are reaped; quiet-but-alive ones no longer are.
+                    let session_valid = state.server.with_server(|srv| {
+                        srv.touch_session(session_id);
+                        srv.session(session_id)
+                            .map(|s| s.is_valid())
+                            .unwrap_or(false)
                     });
                     if !session_valid {
                         break;
