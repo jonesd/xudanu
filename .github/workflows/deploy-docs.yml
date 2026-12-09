@@ -47,6 +47,14 @@ jobs:
         with:
           path: docs
 
+      # upload-pages-artifact finalizes asynchronously in the Actions
+      # artifact API; deploy-pages@v5 queries immediately and has
+      # lost the race twice (2026-12-08: "No artifacts named
+      # github-pages" ~23ms after a successful finalize). Sleep past
+      # the indexing window instead of racing it.
+      - name: Let artifact index
+        run: sleep 20
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0
