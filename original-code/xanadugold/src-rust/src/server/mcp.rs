@@ -20,7 +20,9 @@ Work method: search_works finds candidate works by content; read_work reads \
 one fully (transclusions resolve to their live source text; fresh untruncated \
 reads carry a signed attestation); when quoting, use read_span — pin a \
 revision (?rev=N) when the exact wording matters — and confirm quotes with \
-verify_work before repeating them. For a whole document you will consume, \
+attest_span and verify_receipt before repeating them (in local data-dir \
+mode, verify_work offers a quicker recorded-hash check). For a whole \
+document you will consume, \
 relay, or cite, call attest_work instead: it returns the text (oversized \
 works: the receipt only, no text) plus a \
 server-signed receipt that verifies offline against the pinned key \
@@ -175,7 +177,12 @@ pub struct Declaration {
     pub declared_model: Option<String>,
 }
 
-pub fn tool_descriptors(writes_enabled: bool) -> Vec<Value> {
+/// Build the tools/list descriptors. `writes_enabled` gates the
+/// mutation tools. `remote` (FR-178) drops tools whose forwarding arm
+/// does not exist in mcp_ws::call_tool_remote: advertising a tool the
+/// transport cannot serve steers agents into a dead end — the relay
+/// even used to recommend one (`verify_work`) in its instructions.
+pub fn tool_descriptors(writes_enabled: bool, remote: bool) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "search_works",
@@ -528,6 +535,18 @@ pub fn tool_descriptors(writes_enabled: bool) -> Vec<Value> {
             }),
         ]);
     }
+    if remote {
+        // FR-178: no forwarding arm in mcp_ws::call_tool_remote.
+        // Local equivalents for remote agents: quote confirmation is
+        // attest_span/attest_work + verify_receipt (signed, stronger);
+        // compound builders compose from create_work + create_link.
+        tools.retain(|t| {
+            !matches!(
+                t.get("name").and_then(|n| n.as_str()),
+                Some("verify_work") | Some("create_reasoning_path") | Some("create_evidence_set")
+            )
+        });
+    }
     tools
 }
 
@@ -549,6 +568,13 @@ impl Docuverse {
             Docuverse::Local(a) => a.writes_enabled,
             Docuverse::Remote { writes_enabled, .. } => *writes_enabled,
         }
+    }
+
+    /// FR-178: tools the remote path cannot forward (no arm in
+    /// mcp_ws::call_tool_remote) must not be advertised in remote
+    /// mode — tools/list is a contract, not a wish list.
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Docuverse::Remote { .. })
     }
 }
 
@@ -639,7 +665,9 @@ fn route(target: &mut Docuverse, method: &str, params: &Value) -> Result<Value, 
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_descriptors(target.writes_enabled()) })),
+        "tools/list" => {
+            Ok(json!({ "tools": tool_descriptors(target.writes_enabled(), target.is_remote()) }))
+        }
         "tools/call" => {
             let name = params
                 .get("name")
@@ -3545,6 +3573,105 @@ mod tests {
         for expected in ["create_work", "transclude", "create_link", "revise"] {
             assert!(names.contains(&expected), "missing {}", expected);
         }
+    }
+
+    #[test]
+    fn remote_tool_list_only_advertises_forwardable_tools() {
+        // FR-178: remote mode drops the tools with no forwarding arm
+        // in mcp_ws::call_tool_remote. This list is the contract —
+        // keep it in sync with the match arms there.
+        let expected: Vec<&str> = vec![
+            "attest_span",
+            "attest_work",
+            "compare_versions",
+            "create_link",
+            "create_work",
+            "detector_ack",
+            "detector_events",
+            "find_backlinks",
+            "find_transclusions",
+            "get_license",
+            "get_prov",
+            "get_version_info",
+            "list_servers",
+            "read_span",
+            "read_trails",
+            "read_work",
+            "revise",
+            "search_federated",
+            "search_works",
+            "transclude",
+            "unwatch_work",
+            "verify_receipt",
+            "watch_work",
+            "who_transcluded",
+        ];
+        let mut expected_sorted = expected.clone();
+        expected_sorted.sort_unstable();
+
+        // Write-enabled remote: exactly the forwardable set (24).
+        let names_w: Vec<String> = tool_descriptors(true, true)
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        let mut sorted_w = names_w.clone();
+        sorted_w.sort();
+        assert_eq!(
+            sorted_w,
+            expected_sorted
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(!names_w.contains(&"create_reasoning_path".to_string()));
+        assert!(!names_w.contains(&"create_evidence_set".to_string()));
+
+        // Read-only remote: the forwardable set minus the 4 mutations.
+        let mutations = ["create_work", "transclude", "create_link", "revise"];
+        let mut expected_reads = expected.clone();
+        expected_reads.retain(|n| !mutations.contains(n));
+        expected_reads.sort_unstable();
+        let names: Vec<String> = tool_descriptors(false, true)
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            expected_reads
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(!names.contains(&"verify_work".to_string()));
+    }
+
+    #[test]
+    fn local_tool_list_keeps_local_only_tools() {
+        // Local mode still offers the recorded-hash check and the
+        // compound builders (their local arms exist).
+        let reads: Vec<String> = tool_descriptors(false, false)
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(reads.contains(&"verify_work".to_string()));
+        let writes: Vec<String> = tool_descriptors(true, false)
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(writes.contains(&"create_reasoning_path".to_string()));
+        assert!(writes.contains(&"create_evidence_set".to_string()));
+    }
+
+    #[test]
+    fn instructions_point_quote_confirmation_at_receipts() {
+        // FR-178: the instructions must no longer steer remote agents
+        // into verify_work (unforwardable); the primary quote check is
+        // attest_span + verify_receipt, verify_work only as local-mode
+        // aside.
+        assert!(MCP_INSTRUCTIONS.contains("attest_span and verify_receipt"));
+        assert!(MCP_INSTRUCTIONS.contains("verify_work offers a quicker"));
     }
 
     #[test]
