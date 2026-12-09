@@ -124,22 +124,80 @@ fn main() {
         }
     };
 
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(_) => break,
-        };
+    // One stdin line through the MCP machinery; returns false when
+    // stdout is gone (host closed the pipe).
+    fn process_line(target: &mut Docuverse, line: &str, out: &mut impl io::Write) -> bool {
         if line.trim().is_empty() {
-            continue;
+            return true;
         }
-        if let Some(response) = handle_message(&mut target, &line) {
+        if let Some(response) = handle_message(target, line) {
             if writeln!(out, "{}", response).is_err() {
-                break;
+                return false;
             }
             let _ = out.flush();
+        }
+        true
+    }
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let is_remote = matches!(target, Docuverse::Remote { .. });
+    if is_remote {
+        // FR-177: keep the server connection alive while the host
+        // thinks. The server drops a silent socket after 90s
+        // (WS_READ_TIMEOUT, transport/handler.rs); an agent between
+        // tool calls sends nothing, so the relay now heartbeats
+        // during stdin-idle — the same 20s wire heartbeat the
+        // browser clients send. stdin moves to a reader thread so
+        // the main loop can wake on a timer.
+        let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(l) => {
+                        if line_tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            // line_tx dropped on EOF: line_rx reports Disconnected.
+        });
+        loop {
+            use std::sync::mpsc::RecvTimeoutError;
+            match line_rx.recv_timeout(std::time::Duration::from_secs(20)) {
+                Ok(line) => {
+                    if !process_line(&mut target, &line, &mut out) {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Docuverse::Remote { ws, .. } = &mut target {
+                        if let Err(e) = ws.heartbeat() {
+                            // The connection is dead. Keep serving
+                            // lines — the next tool call surfaces the
+                            // failure to the host. (Reconnecting and
+                            // re-logging-in mid-session is future
+                            // work.)
+                            eprintln!("xudanu-mcp: keepalive failed: {}", e);
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    } else {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let line = match line {
+                Ok(line) => line,
+                Err(_) => break,
+            };
+            if !process_line(&mut target, &line, &mut out) {
+                break;
+            }
         }
     }
     // Graceful stop (data-dir mode only): flush mutations to a

@@ -57,6 +57,25 @@ impl WsDocuverse {
         .map(|_| ())
     }
 
+    /// FR-177: idle keepalive. The server drops a silent socket after
+    /// 90s (WS_READ_TIMEOUT, transport/handler.rs) — an agent thinking
+    /// between tool calls sends nothing, so an idle relay would die
+    /// with it and every later call would fail. Same fire-and-forget
+    /// heartbeat frame the browser clients send
+    /// (web/classic/src/client.ts): the server's response (id 0) is
+    /// skipped by the next request()'s id-matching read loop, which
+    /// only accepts ids >= 1.
+    pub fn heartbeat(&mut self) -> Result<(), String> {
+        let frame = json!({"v": 2, "id": 0, "type": "heartbeat"});
+        let text = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
+        self.rt.block_on(async {
+            self.sender
+                .send(Message::Text(text.into()))
+                .await
+                .map_err(|e| format!("heartbeat send failed: {}", e))
+        })
+    }
+
     pub fn request(&mut self, op: &str, payload: Option<Value>) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
