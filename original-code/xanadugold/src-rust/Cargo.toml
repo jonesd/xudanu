@@ -92,7 +92,7 @@ unicode-normalization = "0.1"
 # deflate while test writers emit Stored. Keeps the bzip2-1.0.6
 # license (and five codec backends) out of the dependency tree.
 zip = { version = "9", optional = true, default-features = false, features = ["deflate"] }
-quick-xml = { version = "0.41", optional = true, features = ["escape-html"] }
+quick-xml = { version = "0.42", optional = true, features = ["escape-html"] }
 chrono = { version = "0.4", features = ["serde"] }
 wasm-bindgen = { version = "0.2", optional = true }
 console_error_panic_hook = { version = "0.1", optional = true }
