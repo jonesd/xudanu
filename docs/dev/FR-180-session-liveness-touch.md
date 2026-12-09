@@ -111,8 +111,20 @@ Unit: `cargo test --features server --lib server::transport` (312) and
 
 ## Deployment note
 
-Server-side fix: ships in the release binaries (v1.23.2). The public
-doors pick it up on their next server-binary update — the demo door
-(docker image rebuild) and xudanu.com (the deliberate native-binary
-swap). Until then, agents on those doors should keep thinking gaps
-under ~2 minutes or retry on failure.
+Server-side fix: ships in the release binaries (v1.23.2). **Deployed
+to the demo door 2026-12-09** (image rebuilt from the v1.23.2 tag at
+/opt/xudanu/repo on the VPS; container recreated — which also
+re-resolves the shared static bind mount — demo-data volume
+preserved, 251 works restored, edit policy public-sandbox intact;
+rollback image `xudanu:v1.23.0-door` tagged on the VPS). Verified
+live on the public door, three clients in parallel, all surviving:
+
+- heartbeat frames only, 4 min (pre-fix death +127s on this door)
+- read-only requests 60s apart, 4 min (pre-fix death +182s)
+- the relay, 5 min of host silence (pre-fix death +263s, EPIPE)
+
+xudanu.com (native binary, pre-FR-171) still carries the bug — its
+update remains the deliberate separate decision; until then, agents
+on that door should keep thinking gaps under ~2 minutes or retry on
+failure. Local 8080 production likewise runs a pre-FR-180 binary;
+the deliberate local swap is pending.
