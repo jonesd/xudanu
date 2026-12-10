@@ -6,6 +6,13 @@ GitHub releases: https://github.com/jonesd/xudanu/releases
 
 ---
 
+## [v1.23.5] — 2026-12-09
+
+### Fixed
+- **Three remote tools that silently lied — found by attacking our own agent surface.** A new adversarial suite (four live probes driving the relay the way a hostile or clumsy host would, asserting on the *values* tools return, not just success) caught all three in one evening; each was a misread of a wire wrapper in the relay's remote tool layer (`mcp_ws.rs`). `get_prov` always returned `prov:""` — the `prov_json_export` wrapper carries the string under `prov_json`, and the tool serialized the wrapper object instead of reading it, so provenance was unreachable for relay-based agents. `get_version_info` always reported `revision_count: null` — `work_summary`'s field is `version_count`, and no wire op exposes a title, so the old shape lied twice; it maps `version_count` now and omits title honestly. `detector_ack` always reported `acked:0` — the wrapper is `{acked: N}`, and `as_u64()` on the object returned 0 even when hits were consumed (the ack itself always worked). The wire was honest in all three cases; only the tool layer's reads were wrong. Why they lived so long: the unit tests cover the local-mode tool layer, and the remote path — host → relay stdio → WebSocket → server → back — had zero coverage. The suite now lives in the repo (`scripts/mcp-adv/`, results and findings in `docs/dev/mcp-adversarial-suite.md`) so the next change to the relay gets attacked the same way: 37 checks across accuracy (identity MITM, in-flight severed writes, receipt tampering, drift reporting), ease (cold start, idle healing, error quality including the strict-server refusal), the Xanadu-lineage features (transclusion window-tracking and pin, PROV-JSON with the llm stamp, cross-agent watch+ack, offline verification with the *shipped* release binaries), and performance — all green from the repo location. The suite also recorded four open findings as FR candidates, not drive-by fixes: backlinks lose the semantic link type (a "comment" comes back as `hyperlink_incoming`); the strict-server refusal doesn't say why or name the policy; `--enable-agent-writes` gates *advertising* only in remote mode, not execution (the server's edit policy is the real gate on the far end); and transclusion drift is undetectable through the relay (`verify_work` has no wire op, and `span_ranges.source_changed` flags span movement, not content rewrite).
+
+Relay-only release: the fixes ship in the `xudanu-mcp` binary — server-side code is untouched and no door needs anything.
+
 ## [v1.23.4] — 2026-12-09
 
 ### Added
