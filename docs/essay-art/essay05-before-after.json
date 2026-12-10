@@ -1,0 +1,22 @@
+{
+  "v1.23.4": {
+    "server_reported_version": "1.23.4",
+    "work_id": 1040,
+    "setup": "one work, created and revised once (two revision states)",
+    "get_prov_first_200_chars": "{\n  \"prov\": \"\",\n  \"uri\": \"xudanu://work/1040\",\n  \"work_id\": 1040\n}",
+    "get_prov_total_chars": 66,
+    "get_version_info": "{\n  \"revision_count\": null,\n  \"title\": null,\n  \"uri\": \"xudanu://work/1040\",\n  \"work_id\": 1040\n}",
+    "detector_unread_hits_before_ack": 1,
+    "detector_ack": "{\n  \"acked\": 0,\n  \"detector_id\": 0\n}"
+  },
+  "v1.23.5": {
+    "server_reported_version": "1.23.5",
+    "work_id": 1040,
+    "setup": "one work, created and revised once (two revision states)",
+    "get_prov_first_200_chars": "{\n  \"prov\": {\n    \"activity\": {\n      \"xudanu:signing:1040_1796917148\": {\n        \"prov:endTime\": \"2026-12-10T15:39:08.000000000Z\",\n        \"prov:startTime\": \"2026-12-10T15:39:08.000000000Z\",\n        ",
+    "get_prov_total_chars": 4388,
+    "get_version_info": "{\n  \"revision_count\": 1,\n  \"uri\": \"xudanu://work/1040\",\n  \"work_id\": 1040\n}",
+    "detector_unread_hits_before_ack": 1,
+    "detector_ack": "{\n  \"acked\": 1,\n  \"detector_id\": 0\n}"
+  }
+}

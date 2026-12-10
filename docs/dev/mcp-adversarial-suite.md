@@ -1,7 +1,8 @@
 # The MCP adversarial suite — attacking our own agent surface
 
 - **Location:** `scripts/mcp-adv/` (five probes + a shared lib + a
-  severing proxy; run in place, nothing installs)
+  severing proxy + `before-after.mjs`, the essay-05 before/after
+  driver; run in place, nothing installs)
 - **Status:** promoted into the repo 2026-12-09 after an all-green
   37-check run from this location. The same probes, run before the
   promotion, found three real bugs in the remote tool layer —
@@ -17,6 +18,10 @@
   `revision_count`, `detector_ack` always reported `acked:0`. The wire
   was honest in all three cases; only the tool layer's reads of the
   wire wrappers were wrong.
+- **See also:** [Three tools that lied](../three-tools-that-lied.md)
+  — the essay written from this suite: the three bugs, the
+  before/after pair (shipped v1.23.4 vs v1.23.5 relays, generated
+  by `before-after.mjs`), and the dogfood record.
 
 ## How to run
 
