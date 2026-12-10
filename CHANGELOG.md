@@ -6,6 +6,11 @@ GitHub releases: https://github.com/jonesd/xudanu/releases
 
 ---
 
+## [v1.23.3] — 2026-12-09
+
+### Added
+- **The relay cross-checks the server's verifying key at initialize (FR-181).** New in the `initialize` handshake: `serverInfo.key_binding`. The relay fetches the origin's `/.well-known/xudanu-server.json` over HTTP(S) — a connection separate from the WebSocket — and compares the document's `server_id` against the key the server reported (`verifying_key`, FR-171). Statuses: `verified` (TLS origin, keys match); `verified-plaintext` (keys match over a plaintext origin — a network man-in-the-middle could make both sides agree, so a plaintext match never earns plain "verified"; loopback is labeled safe, non-loopback gets a visible stderr note); `mismatch` (the two disagree — a possible man-in-the-middle; the relay warns loudly on stderr with both keys and advises pinning nothing from that connection); `unreachable` (no usable identity document — honest degrade to TOFU). A mismatch never fails the connection — the signal is the agent's to act on. The handshake instructions now steer agents to the field, and the binding carries the server's version from its identity document. Honest limit, stated in the guide and the FR record: the check runs inside the relay, so it cannot catch a lying relay itself — an agent's own HTTPS fetch of the well-known document remains the strongest anchor; this is the default tripwire. Relay-only release: server-side code is untouched and servers need nothing new — every server already publishes the document the check reads. Proven live: `verified` against the demo door; `mismatch` plus the stderr warning against a simulated man-in-the-middle (WebSocket forwarded untouched, only the identity document lied); `unreachable` against a 404.
+
 ## [v1.23.2] — 2026-12-09
 
 ### Fixed
