@@ -1,40 +1,36 @@
-# Caddyfile — Production HTTPS for xudanu.com
-# Caddy automatically obtains and renews Let's Encrypt certificates
-# No manual cert management needed
+# Caddyfile — the LIVE production config on the Hetzner VPS
+# (178.105.99.41), synced from /etc/caddy/Caddyfile on 2026-12-10.
+#
+# This is SYSTEM Caddy on the VPS (systemctl, NOT docker). It fronts
+# two xudanu instances sharing one static dir (/opt/xudanu/dist):
+#   - xudanu.com (+ www redirect) → native xudanu-server on 127.0.0.1:8080
+#     (systemd unit xudanu.service, data /var/lib/xudanu)
+#   - demo.xudanu.com, demo.transclusion.org → docker container
+#     xudanu-demo-xudanu-demo-1 on 127.0.0.1:8081
+#     (compose project /opt/xudanu-demo, --edit-policy public-sandbox)
+#
+# Caddy provisions and renews Let's Encrypt certificates automatically.
+# The www.demo.* names deliberately have NO DNS records (user call,
+# 2026-12-10) — only the apex domains are published; www.xudanu.com
+# does resolve and redirects here.
+#
+# NOTE: docker-compose.prod.yml in this directory describes a
+# dockerized shape (reverse_proxy xudanu:8080, container xudanu-prod)
+# that the live VPS does NOT run. This file + SSH inspection are the
+# source of truth.
 
 xudanu.com {
-    # Reverse proxy to Xudanu server
-    reverse_proxy xudanu:8080 {
-        # WebSocket support (for /xudanu endpoint)
-        header_up Host {host}
-        header_up X-Real-IP {remote_host}
-    }
-
-    # Security headers (Caddy adds these on top of Xudanu's own)
-    header {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-        X-Content-Type-Options nosniff
-        X-Frame-Options DENY
-        Referrer-Policy strict-origin-when-cross-origin
-    }
-
-    # Gzip compression (saves bandwidth for text content)
-    encode gzip zstd
-
-    # Rate limiting (basic, per-IP)
-    # Note: Xudanu has its own rate limiter for API endpoints
-
-    # Access logs
-    log {
-        output file /data/access.log {
-            roll_size 100MB
-            roll_keep 5
-        }
-        format json
-    }
+    reverse_proxy 127.0.0.1:8080
 }
 
-# Redirect www to apex
+demo.transclusion.org {
+    reverse_proxy 127.0.0.1:8081
+}
+
+demo.xudanu.com {
+    reverse_proxy 127.0.0.1:8081
+}
+
 www.xudanu.com {
     redir https://xudanu.com{uri} permanent
 }
