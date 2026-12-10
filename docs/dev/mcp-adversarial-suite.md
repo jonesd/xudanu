@@ -144,6 +144,15 @@ the three fixed tools). Single-run numbers, localhost, this Mac:
   `unchanged_ratio=0.605`; X6 honest receipt exit 0, both tampers
   exit 1 — all with shipped binaries, server and relay dead.
 
+**Release dogfood (2026-12-10):** re-run as the v1.23.5 release
+check with every binary taken from the shipped tarball
+(`XUDANU_SERVER_BIN`/`XUDANU_MCP_BIN`/`XUDANU_RELEASE_DIR` at the
+extracted release) — all 37 green, zero skips. This is the run
+that proves the three fixes in the release binaries themselves:
+X3 (real PROV-JSON, llm stamp), X4 (`revision_count=2`), X5
+(`acked:1`) against the shipped `xudanu-mcp`, and X6 offline
+verification with the shipped v1.23.5 server+relay+verifier.
+
 ## Bugs it found (fixed)
 
 All three in one commit, `f274fd86` (`src/server/mcp_ws.rs`),
