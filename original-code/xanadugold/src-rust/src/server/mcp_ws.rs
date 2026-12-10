@@ -906,7 +906,14 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
                 "prov_json_export",
                 Some(json!({"work_id": work, "include_federation": false})),
             )?);
-            let prov_str = resp.as_str().unwrap_or_default().to_string();
+            // The wire wrapper is {"prov_json": "<string>"}; reading it
+            // as a bare string silently produced prov:"" for every
+            // call (found by the FR-182 adversarial suite).
+            let prov_str = resp
+                .get("prov_json")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
             let doc: Value = serde_json::from_str(&prov_str).unwrap_or(Value::String(prov_str));
             Ok(json!({
                 "work_id": work,
@@ -919,8 +926,11 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
             let resp = extract_value(&ws.request("work_summary", Some(json!({"work_id": work})))?);
             Ok(json!({
                 "work_id": work,
-                "title": resp.get("title"),
-                "revision_count": resp.get("revision_count"),
+                // work_summary's field is version_count; the old
+                // revision_count read always reported null (found by
+                // the FR-182 adversarial suite). No wire op exposes a
+                // title, so the remote shape omits it honestly.
+                "revision_count": resp.get("version_count"),
                 "uri": format!("xudanu://work/{}", work)
             }))
         }
@@ -1127,7 +1137,12 @@ pub fn call_tool_remote(ws: &mut WsDocuverse, name: &str, args: &Value) -> Resul
             let resp = extract_value(
                 &ws.request("detector_ack", Some(json!({"detector_id": detector_id})))?,
             );
-            Ok(json!({"detector_id": detector_id, "acked": resp.as_u64().unwrap_or(0)}))
+            // The wire wrapper is {"acked": N}; as_u64() on the object
+            // always reported 0 even when hits were consumed (found by
+            // the FR-182 adversarial suite — the ack itself worked).
+            Ok(
+                json!({"detector_id": detector_id, "acked": resp.get("acked").and_then(|v| v.as_u64()).unwrap_or(0)}),
+            )
         }
         "unwatch_work" => {
             let detector_id = args
