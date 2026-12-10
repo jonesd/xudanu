@@ -15,6 +15,7 @@ pub struct WsDocuverse {
     sender: futures_util::stream::SplitSink<WsStream, Message>,
     receiver: futures_util::stream::SplitStream<WsStream>,
     next_id: u64,
+    url: String,
 }
 
 impl WsDocuverse {
@@ -29,7 +30,15 @@ impl WsDocuverse {
             sender,
             receiver,
             next_id: 1,
+            url: url.to_string(),
         })
+    }
+
+    /// FR-181: the server URL this transport is connected to, for
+    /// deriving the origin whose well-known identity document is
+    /// cross-checked against the server-reported verifying key.
+    pub fn url(&self) -> &str {
+        &self.url
     }
 
     pub fn login_public(&mut self) -> Result<(), String> {

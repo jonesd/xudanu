@@ -28,6 +28,11 @@ works: the receipt only, no text) plus a \
 server-signed receipt that verifies offline against the pinned key \
 (xudanu-verify --receipt), proving the document bit-identical to the \
 attested state; attest_span does the same for an exact span. \
+When the handshake carries serverInfo.key_binding: \"verified\" means the \
+server-reported key matches the origin's /.well-known identity document \
+(cross-checked over HTTP(S), separate from this connection); \"mismatch\" \
+means possible man-in-the-middle — do not pin the key or trust receipts \
+from that connection. \
 find_backlinks and who_transcluded explore connections; get_prov answers \
 authorship; compare_versions shows change over time; watch_work subscribes \
 to changes. Cite content by its reference: \
@@ -637,6 +642,166 @@ fn verifying_key_hex(target: &mut Docuverse) -> Option<String> {
     }
 }
 
+/// FR-181: the HTTP(S) origin a WebSocket server URL's identity
+/// document lives at — wss maps to https, ws to http; the path, query
+/// and fragment are dropped (the document is served at the origin
+/// root). None for non-WebSocket URLs.
+fn well_known_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let http_scheme = match scheme {
+        "wss" => "https",
+        "ws" => "http",
+        _ => return None,
+    };
+    let end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    Some(format!("{}://{}", http_scheme, &rest[..end]))
+}
+
+/// FR-181: is this host loopback (127.0.0.0/8, ::1, localhost)?
+/// Accepts host:port and [v6]:port forms. Loopback plaintext never
+/// crosses a network, so a plaintext key comparison there is not
+/// exposed to a network man-in-the-middle.
+fn is_loopback_host(host: &str) -> bool {
+    let bare = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if host.matches(':').count() > 1 {
+        host // unbracketed IPv6 (host:port has at most one colon)
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        })
+        .unwrap_or(false)
+}
+
+/// FR-181: fetch the origin's /.well-known/xudanu-server.json over
+/// HTTP(S), separately from the WebSocket connection. Honest degrade:
+/// None on any failure — transport error, non-200, bad JSON. Never a
+/// fabricated document.
+fn fetch_well_known_identity(origin: &str) -> Option<Value> {
+    let url = format!("{}/.well-known/xudanu-server.json", origin);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let resp = client.get(&url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().ok()
+}
+
+/// FR-181: build the serverInfo.key_binding object from the evidence.
+/// Pure — the fetch lives in remote_key_binding, so tests cover
+/// every branch without network. A plaintext origin never earns
+/// plain "verified": over ws:// the well-known fetch runs on the same
+/// channel a network man-in-the-middle controls, so a match there
+/// proves less.
+fn key_binding_value(server_key: &str, origin: &str, well_known: Option<&Value>) -> Value {
+    let tls = origin.starts_with("https://");
+    let host = origin.split_once("://").map(|(_, h)| h).unwrap_or(origin);
+    let loopback = is_loopback_host(host);
+    let mut binding = json!({
+        "status": "unreachable",
+        "origin": origin,
+        "transport": if tls { "tls" } else { "plaintext" },
+    });
+    let well_known_key = well_known
+        .and_then(|doc| doc.get("server_id"))
+        .and_then(|k| k.as_str());
+    if let Some(wk) = well_known_key {
+        binding["well_known_server_id"] = json!(wk);
+    }
+    if let Some(ver) = well_known
+        .and_then(|doc| doc.get("server_version"))
+        .and_then(|v| v.as_str())
+    {
+        binding["server_version"] = json!(ver);
+    }
+    match well_known_key {
+        Some(wk) if wk == server_key => {
+            binding["status"] = if tls {
+                json!("verified")
+            } else {
+                json!("verified-plaintext")
+            };
+            binding["note"] = if tls {
+                json!("server-reported verifying key matches the well-known identity document fetched over HTTPS")
+            } else if loopback {
+                json!("keys match; the comparison ran over plaintext, but the origin is loopback — traffic never leaves this machine")
+            } else {
+                json!("keys match, but the comparison ran over the same plaintext channel as the WebSocket: a network man-in-the-middle could make both sides agree. Treat as TOFU; prefer wss:// or a tunnel on untrusted networks")
+            };
+        }
+        Some(_) => {
+            binding["status"] = json!("mismatch");
+            binding["note"] = json!("server-reported verifying key does NOT match the well-known identity document — possible man-in-the-middle; do not pin this key");
+        }
+        None => {
+            binding["status"] = json!("unreachable");
+            binding["note"] = json!("well-known identity document unavailable or unusable at the origin — binding unverified (TOFU)");
+        }
+    }
+    binding
+}
+
+/// FR-181: cross-check the server-reported verifying key against the
+/// origin's well-known identity document (relay side, opportunistic,
+/// never fail-closed). Returns the key_binding value and, on stderr:
+/// a LOUD warning on mismatch (an attack signature) and a visible
+/// note for non-loopback plaintext (a degraded posture, not an
+/// attack). Honest limits: this binds the WebSocket channel to the
+/// origin's TLS identity; it cannot catch a lying relay itself — the
+/// agent's own HTTPS well-known fetch remains the anchor.
+fn remote_key_binding(server_key: &str, ws_url: &str) -> Option<Value> {
+    let origin = well_known_origin(ws_url)?;
+    let doc = fetch_well_known_identity(&origin);
+    let binding = key_binding_value(server_key, &origin, doc.as_ref());
+    match binding.get("status").and_then(|s| s.as_str()) {
+        Some("mismatch") => {
+            let well_known = binding
+                .get("well_known_server_id")
+                .and_then(|k| k.as_str())
+                .unwrap_or("unavailable");
+            eprintln!(
+                "xudanu-mcp: KEY MISMATCH — the server-reported verifying key does NOT match \
+                 the identity document at {}/.well-known/xudanu-server.json.\n  \
+                 server reported : {}\n  well-known      : {}\n  \
+                 Possible man-in-the-middle. Do NOT pin this key; verify independently \
+                 before trusting receipts from this connection.",
+                origin, server_key, well_known
+            );
+        }
+        Some("verified-plaintext") => {
+            let host = origin
+                .split_once("://")
+                .map(|(_, h)| h)
+                .unwrap_or(origin.as_str());
+            if !is_loopback_host(host) {
+                eprintln!(
+                    "xudanu-mcp: NOTE — plaintext transport ({}): the key cross-check ran \
+                     over the same channel as the WebSocket and cannot detect a network \
+                     man-in-the-middle. Prefer wss:// or a tunnel on untrusted networks.",
+                    origin
+                );
+            }
+        }
+        _ => {}
+    }
+    Some(binding)
+}
+
 fn route(target: &mut Docuverse, method: &str, params: &Value) -> Result<Value, (i64, String)> {
     match method {
         "initialize" => {
@@ -652,8 +817,27 @@ fn route(target: &mut Docuverse, method: &str, params: &Value) -> Result<Value, 
             // can pin it (TOFU) or cross-check it against the
             // server's /.well-known/xudanu-server.json identity
             // document. Omitted (honestly) when unavailable.
-            if let Some(key_hex) = verifying_key_hex(target) {
-                server_info["verifying_key"] = json!(key_hex);
+            // FR-181: in remote (relay) mode, also cross-check that
+            // key against the same document, fetched over HTTP(S)
+            // separately from the WebSocket, and report the result
+            // in serverInfo.key_binding — verified / mismatch /
+            // verified-plaintext / unreachable. Honest degrade: the
+            // field is omitted when the key or origin is
+            // unavailable; a MISMATCH screams on stderr but never
+            // fails the connection (the agent decides what to do
+            // with the signal). Local mode reads the key straight
+            // from the data dir: no relay, no TOFU window, no
+            // cross-check needed.
+            let key_hex = verifying_key_hex(target);
+            if let Some(k) = &key_hex {
+                server_info["verifying_key"] = json!(k);
+            }
+            if let Docuverse::Remote { ws, .. } = target {
+                if let Some(key) = &key_hex {
+                    if let Some(binding) = remote_key_binding(key, ws.url()) {
+                        server_info["key_binding"] = binding;
+                    }
+                }
             }
             Ok(json!({
                 "protocolVersion": requested,
@@ -2888,6 +3072,81 @@ mod tests {
         let key = v["result"]["serverInfo"]["verifying_key"].as_str().unwrap();
         assert_eq!(key.len(), 64, "32-byte key in hex");
         assert_eq!(key, identity_key, "initialize key == well-known key");
+        // FR-181: key_binding is a relay-mode field. Local mode reads
+        // the key straight from the data dir — no relay, no TOFU
+        // window — so the field stays honestly absent.
+        assert!(v["result"]["serverInfo"].get("key_binding").is_none());
+    }
+
+    #[test]
+    fn well_known_origin_maps_ws_urls() {
+        // wss → https, path/query dropped (the doc lives at the root).
+        assert_eq!(
+            well_known_origin("wss://demo.xudanu.com/xudanu?format=json").as_deref(),
+            Some("https://demo.xudanu.com")
+        );
+        // ws → http, host:port kept.
+        assert_eq!(
+            well_known_origin("ws://127.0.0.1:8099").as_deref(),
+            Some("http://127.0.0.1:8099")
+        );
+        assert_eq!(
+            well_known_origin("ws://192.168.1.5:8080/xudanu").as_deref(),
+            Some("http://192.168.1.5:8080")
+        );
+        // Non-WebSocket or malformed URLs: no origin, honest None.
+        assert_eq!(well_known_origin("https://example.com"), None);
+        assert_eq!(well_known_origin("garbage"), None);
+        assert_eq!(well_known_origin("ws:///xudanu"), None);
+    }
+
+    #[test]
+    fn loopback_hosts_recognized() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.1:8099"));
+        assert!(is_loopback_host("127.34.0.9:1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST:8080"));
+        assert!(is_loopback_host("[::1]:8099"));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("demo.xudanu.com"));
+        assert!(!is_loopback_host("192.168.1.5:8080"));
+        assert!(!is_loopback_host("10.0.0.1:8080"));
+    }
+
+    #[test]
+    fn key_binding_statuses_cover_the_matrix() {
+        let doc = json!({"server_id": "aa", "server_version": "1.23.2"});
+        // TLS origin + matching key → verified (the strong claim).
+        let v = key_binding_value("aa", "https://demo.xudanu.com", Some(&doc));
+        assert_eq!(v["status"], "verified");
+        assert_eq!(v["transport"], "tls");
+        assert_eq!(v["origin"], "https://demo.xudanu.com");
+        assert_eq!(v["well_known_server_id"], "aa");
+        assert_eq!(v["server_version"], "1.23.2");
+        // TLS origin + differing key → mismatch, both keys surfaced.
+        let v = key_binding_value("bb", "https://demo.xudanu.com", Some(&doc));
+        assert_eq!(v["status"], "mismatch");
+        assert_eq!(v["well_known_server_id"], "aa");
+        assert!(v["note"].as_str().unwrap().contains("NOT match"));
+        // Plaintext match on loopback → verified-plaintext, loopback note.
+        let v = key_binding_value("aa", "http://127.0.0.1:8099", Some(&doc));
+        assert_eq!(v["status"], "verified-plaintext");
+        assert_eq!(v["transport"], "plaintext");
+        assert!(v["note"].as_str().unwrap().contains("loopback"));
+        // Plaintext match off loopback → verified-plaintext, TOFU note:
+        // both sides of the comparison share one forgeable channel.
+        let v = key_binding_value("aa", "http://192.168.1.5:8080", Some(&doc));
+        assert_eq!(v["status"], "verified-plaintext");
+        assert!(v["note"].as_str().unwrap().contains("TOFU"));
+        // No document reachable → unreachable, honest degrade.
+        let v = key_binding_value("aa", "https://demo.xudanu.com", None);
+        assert_eq!(v["status"], "unreachable");
+        // Document fetched but no server_id → unusable → unreachable.
+        let bad = json!({"api_version": 1});
+        let v = key_binding_value("aa", "https://demo.xudanu.com", Some(&bad));
+        assert_eq!(v["status"], "unreachable");
+        assert!(v.get("well_known_server_id").is_none());
     }
 
     #[test]
