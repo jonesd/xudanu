@@ -16,6 +16,14 @@ pub struct WsDocuverse {
     receiver: futures_util::stream::SplitStream<WsStream>,
     next_id: u64,
     url: String,
+    /// FR-182: author type to re-stamp after a reconnect (write mode).
+    author_type: Option<String>,
+    /// FR-182: the server key this connection learned at initialize.
+    /// A reconnect compares the new connection's key against it and
+    /// screams on change — a mid-session key change is a rotation or
+    /// man-in-the-middle signature, exactly when initialize's
+    /// cross-check cannot run again.
+    expected_key_hex: Option<String>,
 }
 
 impl WsDocuverse {
@@ -31,6 +39,8 @@ impl WsDocuverse {
             receiver,
             next_id: 1,
             url: url.to_string(),
+            author_type: None,
+            expected_key_hex: None,
         })
     }
 
@@ -39,6 +49,12 @@ impl WsDocuverse {
     /// cross-checked against the server-reported verifying key.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// FR-182: remember the key the initialize handshake learned, so
+    /// reconnects can detect a mid-session key change.
+    pub fn set_expected_server_key(&mut self, key_hex: Option<String>) {
+        self.expected_key_hex = key_hex;
     }
 
     pub fn login_public(&mut self) -> Result<(), String> {
@@ -59,6 +75,9 @@ impl WsDocuverse {
     }
 
     pub fn set_author_type(&mut self, model: &str) -> Result<(), String> {
+        // FR-182: remember it — a reconnect re-stamps the fresh
+        // session with the same declared model identity.
+        self.author_type = Some(model.to_string());
         self.request(
             "session_set_author_type",
             Some(json!({"author_type": "llm", "llm_model": model})),
@@ -91,8 +110,59 @@ impl WsDocuverse {
             self.sender
                 .send(Message::Text(text.into()))
                 .await
-                .map_err(|e| format!("keepalive send failed: {}", e))
+                .map_err(|e| format!("transport: keepalive send failed: {}", e))
         })
+    }
+
+    /// FR-182: transparently re-establish the connection after a
+    /// drop — fresh WebSocket (bounded, ~10s), fresh session, public
+    /// login, author-type re-stamp in write mode, and a key
+    /// continuity check against the key initialize learned (a
+    /// mid-session key change is a rotation or man-in-the-middle
+    /// signature — exactly the moment initialize's FR-181 cross-check
+    /// cannot run again; the scream is the signal). Never re-plants
+    /// detector watches: public sessions share one detector owner
+    /// (probed live 2026-12-09), so watches, their hits, and events
+    /// firing during the gap survive server-side — and re-planting
+    /// would duplicate them.
+    pub fn reconnect(&mut self) -> Result<(), String> {
+        let (sender, receiver) = self
+            .rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async_connect(&self.url))
+                    .await
+            })
+            .map_err(|_| "transport: reconnect timed out".to_string())??;
+        self.sender = sender;
+        self.receiver = receiver;
+        self.next_id = 1;
+        self.login_public()
+            .map_err(|e| format!("transport: reconnect login failed: {}", e))?;
+        if let Some(model) = self.author_type.clone() {
+            self.set_author_type(&model)
+                .map_err(|e| format!("transport: reconnect author-type failed: {}", e))?;
+        }
+        if let Some(expected) = self.expected_key_hex.clone() {
+            if let Ok(resp) = self.request("crypto_get_public_key", None) {
+                let inner = extract_value(&resp);
+                if let Some(current) = wire_verifying_key_hex(&inner) {
+                    if current != expected {
+                        eprintln!(
+                            "xudanu-mcp: KEY CHANGED MID-SESSION — after reconnecting to {} \
+                             the server reports key {} but initialize learned {}. Possible \
+                             key rotation or man-in-the-middle. Do NOT pin the new key without \
+                             independently re-verifying the well-known identity document.",
+                            self.url, current, expected
+                        );
+                    }
+                    // Adopt the new key as the expectation: one scream
+                    // per change. A legitimate rotation should not
+                    // scream again on every later reconnect.
+                    self.expected_key_hex = Some(current);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn request(&mut self, op: &str, payload: Option<Value>) -> Result<Value, String> {
@@ -103,32 +173,31 @@ impl WsDocuverse {
             frame["payload"] = p;
         }
         let text = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
-        let response: Value =
-            self.rt
-                .block_on(async {
-                    self.sender
-                        .send(Message::Text(text.into()))
-                        .await
-                        .map_err(|e| format!("send failed: {}", e))?;
-                    loop {
-                        let v: Value = match self.receiver.next().await {
-                            Some(Ok(Message::Text(t))) => {
-                                serde_json::from_str(&t).map_err(|e| format!("bad frame: {}", e))?
-                            }
-                            Some(Ok(Message::Binary(b))) => serde_json::from_slice(&b)
-                                .map_err(|e| format!("bad frame: {}", e))?,
-                            other => return Err(format!("unexpected frame: {:?}", other)),
-                        };
-                        // The server interleaves subscription events and
-                        // may reorder responses; wait for OUR id.
-                        let is_event = v.get("type").and_then(|t| t.as_str()) == Some("event");
-                        let matches = v.get("id").and_then(|i| i.as_u64()) == Some(id);
-                        if !is_event && matches {
-                            return Ok(v);
-                        }
+        let response: Value = self
+            .rt
+            .block_on(async {
+                self.sender
+                    .send(Message::Text(text.into()))
+                    .await
+                    .map_err(|e| format!("transport: send failed: {}", e))?;
+                loop {
+                    let v: Value = match self.receiver.next().await {
+                        Some(Ok(Message::Text(t))) => serde_json::from_str(&t)
+                            .map_err(|e| format!("transport: bad frame: {}", e))?,
+                        Some(Ok(Message::Binary(b))) => serde_json::from_slice(&b)
+                            .map_err(|e| format!("transport: bad frame: {}", e))?,
+                        other => return Err(format!("transport: unexpected frame: {:?}", other)),
+                    };
+                    // The server interleaves subscription events and
+                    // may reorder responses; wait for OUR id.
+                    let is_event = v.get("type").and_then(|t| t.as_str()) == Some("event");
+                    let matches = v.get("id").and_then(|i| i.as_u64()) == Some(id);
+                    if !is_event && matches {
+                        return Ok(v);
                     }
-                })
-                .map_err(|e: String| e)?;
+                }
+            })
+            .map_err(|e: String| e)?;
         if response.get("type").and_then(|t| t.as_str()) == Some("error") {
             return Err(format!(
                 "{} failed: {}",
@@ -141,6 +210,47 @@ impl WsDocuverse {
         }
         Ok(response)
     }
+}
+
+/// FR-182: tools safe to transparently retry on a fresh connection
+/// after a transport drop — pure reads only. Deliberately excludes
+/// everything that changes server state: mutations (the op may have
+/// applied before the drop — a blind retry could double-apply),
+/// `watch_work` (a detector may have been created, and public
+/// sessions share one detector owner, so a re-plant would duplicate
+/// it in a list every session sees), `detector_ack` and
+/// `unwatch_work` (idempotent-ish, but their outcomes are
+/// state-dependent). An in-flight call that is not retry-safe fails
+/// honestly instead.
+pub const RETRY_SAFE_TOOLS: &[&str] = &[
+    "search_works",
+    "search_federated",
+    "read_work",
+    "read_span",
+    "read_trails",
+    "attest_span",
+    "attest_work",
+    "verify_receipt",
+    "find_backlinks",
+    "who_transcluded",
+    "find_transclusions",
+    "get_prov",
+    "get_version_info",
+    "get_license",
+    "compare_versions",
+    "detector_events",
+    "list_servers",
+];
+
+pub fn is_retry_safe_tool(name: &str) -> bool {
+    RETRY_SAFE_TOOLS.contains(&name)
+}
+
+/// FR-182: transport-level failures carry this prefix; op-level
+/// failures (`"{op} failed: …"`) do not. The tools/call retry
+/// wrapper gates on exactly this classification.
+pub fn is_transport_error(msg: &str) -> bool {
+    msg.starts_with("transport: ")
 }
 
 async fn async_connect(
@@ -1135,6 +1245,7 @@ fn extract_edition_text(edition_value: &Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::extract_edition_text;
+    use super::{is_retry_safe_tool, is_transport_error};
     use serde_json::json;
 
     // Wire shapes pinned from the live demo door (2026-12-09):
@@ -1197,5 +1308,69 @@ mod tests {
     fn empty_payloads() {
         assert_eq!(extract_edition_text(&json!({"empty": true})).unwrap(), "");
         assert_eq!(extract_edition_text(&serde_json::Value::Null).unwrap(), "");
+    }
+
+    // FR-182: the retry contract, pinned.
+
+    #[test]
+    fn pure_reads_are_retry_safe() {
+        for name in [
+            "search_works",
+            "search_federated",
+            "read_work",
+            "read_span",
+            "read_trails",
+            "attest_span",
+            "attest_work",
+            "verify_receipt",
+            "find_backlinks",
+            "who_transcluded",
+            "find_transclusions",
+            "get_prov",
+            "get_version_info",
+            "get_license",
+            "compare_versions",
+            "detector_events",
+            "list_servers",
+        ] {
+            assert!(is_retry_safe_tool(name), "{} should be retry-safe", name);
+        }
+    }
+
+    #[test]
+    fn state_changing_tools_are_not_retry_safe() {
+        // watch_work is the sharpest edge: a detector may have been
+        // created before the drop, and public sessions share one
+        // detector owner — re-planting would duplicate it.
+        for name in [
+            "watch_work",
+            "detector_ack",
+            "unwatch_work",
+            "create_work",
+            "revise",
+            "create_link",
+            "transclude",
+            "create_evidence_set",
+            "create_reasoning_path",
+        ] {
+            assert!(!is_retry_safe_tool(name), "{} must NOT be retry-safe", name);
+        }
+    }
+
+    #[test]
+    fn transport_errors_classify_by_prefix() {
+        // Transport-level: connection drops mid-call, dead sockets,
+        // malformed frames — reconnect + retry (if the tool is safe).
+        assert!(is_transport_error(
+            "transport: send failed: connection closed"
+        ));
+        assert!(is_transport_error(
+            "transport: keepalive send failed: closed"
+        ));
+        // Op-level: the server answered and refused/errored — never
+        // classify these as transport, or a retry could double-apply.
+        assert!(!is_transport_error("revise failed: work not found"));
+        assert!(!is_transport_error("watch_work failed: not authorized"));
+        assert!(!is_transport_error(""));
     }
 }

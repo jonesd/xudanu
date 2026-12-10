@@ -98,7 +98,10 @@ Unit: `cargo test --features server --lib server::transport` (312) and
 - The 3600s session TTL (`expires_at`, set at connect, never extended)
   still applies: any single connection dies at 1h, by design. Hosts
   and browsers reconnect; the relay's mid-session reconnect remains
-  future work.
+  future work. *Update 2026-12-09: FR-182 ships it — the relay now
+  reconnects transparently (fresh session, watch state survives
+  server-side), absorbing this TTL; see
+  `FR-182-relay-mid-session-reconnect.md`.*
 - Against **pre-FR-180 servers** (both public doors as of 2026-12-09),
   the relay's keepalive fixes only the 90s socket layer — a >2min
   thinking gap still ends the session. No safe cheap fix exists on the

@@ -833,6 +833,10 @@ fn route(target: &mut Docuverse, method: &str, params: &Value) -> Result<Value, 
                 server_info["verifying_key"] = json!(k);
             }
             if let Docuverse::Remote { ws, .. } = target {
+                // FR-182: remember the key this connection learned, so
+                // any later reconnect can detect a mid-session key
+                // change (rotation or man-in-the-middle signature).
+                ws.set_expected_server_key(key_hex.clone());
                 if let Some(key) = &key_hex {
                     if let Some(binding) = remote_key_binding(key, ws.url()) {
                         server_info["key_binding"] = binding;
@@ -861,7 +865,29 @@ fn route(target: &mut Docuverse, method: &str, params: &Value) -> Result<Value, 
             let tool_result = match target {
                 Docuverse::Local(agent) => call_tool(agent, name, &arguments),
                 Docuverse::Remote { ws, .. } => {
-                    crate::server::mcp_ws::call_tool_remote(ws, name, &arguments)
+                    // FR-182: a transport drop during a retry-safe
+                    // (pure read) tool call heals transparently —
+                    // reconnect once, retry once. Anything that
+                    // changes server state fails honestly instead:
+                    // the op may have applied before the drop.
+                    match crate::server::mcp_ws::call_tool_remote(ws, name, &arguments) {
+                        Err(e)
+                            if crate::server::mcp_ws::is_transport_error(&e)
+                                && crate::server::mcp_ws::is_retry_safe_tool(name) =>
+                        {
+                            match ws.reconnect() {
+                                Ok(()) => {
+                                    eprintln!(
+                                        "xudanu-mcp: connection dropped mid-call; reconnected, retrying {} once",
+                                        name
+                                    );
+                                    crate::server::mcp_ws::call_tool_remote(ws, name, &arguments)
+                                }
+                                Err(re) => Err(format!("{} (reconnect failed: {})", e, re)),
+                            }
+                        }
+                        other => other,
+                    }
                 }
             };
             match tool_result {

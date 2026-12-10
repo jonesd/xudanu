@@ -10,6 +10,20 @@ use super::lock::Lock;
 
 const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(3600);
 
+/// FR-182: the absolute session TTL — 1h by default, tunable with
+/// XUDANU_SESSION_TTL_SECS (testing, tight deployments; the default
+/// is unchanged). Set once at creation and never extended: the
+/// backstop against abandoned-but-alive sessions — the zombie pruner
+/// handles disconnected ones, and clients that want longer
+/// connections reconnect (the relay does, FR-182).
+fn session_ttl() -> Duration {
+    std::env::var("XUDANU_SESSION_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_SESSION_TIMEOUT)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionId(pub u64);
@@ -65,7 +79,7 @@ impl Session {
             ended_at: None,
             pending_lock: None,
             pending_lock_club: None,
-            expires_at: Some(Instant::now() + DEFAULT_SESSION_TIMEOUT),
+            expires_at: Some(Instant::now() + session_ttl()),
             club_signing_key: None,
             author_type: crate::edition::provenance::AuthorType::Human,
             llm_model: None,

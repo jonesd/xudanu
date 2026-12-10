@@ -179,12 +179,23 @@ fn main() {
                 Err(RecvTimeoutError::Timeout) => {
                     if let Docuverse::Remote { ws, .. } = &mut target {
                         if let Err(e) = ws.keepalive() {
-                            // The connection is dead. Keep serving
-                            // lines — the next tool call surfaces the
-                            // failure to the host. (Reconnecting and
-                            // re-logging-in mid-session is future
-                            // work.)
+                            // FR-182: the connection is dead — heal it
+                            // now (bounded, ~10s) so the next tool call
+                            // finds a live connection; one attempt per
+                            // 20s tick is the backoff. A server that is
+                            // down longer gets honest per-call errors,
+                            // and each tick retries.
                             eprintln!("xudanu-mcp: keepalive failed: {}", e);
+                            match ws.reconnect() {
+                                Ok(()) => eprintln!(
+                                    "xudanu-mcp: reconnected to {} (fresh session; standing watches live on in the server's shared detector scope)",
+                                    ws.url()
+                                ),
+                                Err(re) => eprintln!(
+                                    "xudanu-mcp: reconnect failed, will retry next keepalive: {}",
+                                    re
+                                ),
+                            }
                         }
                     }
                 }
