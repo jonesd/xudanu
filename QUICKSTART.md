@@ -10,8 +10,13 @@ dependencies.
 
 ```bash
 ./xudanu-server run 127.0.0.1:8080 demo-data \
-    --edit-policy public-sandbox --seed-links-demo
+    --edit-policy public-sandbox --seed-links-demo \
+    --static-dir .
 ```
+
+(`--static-dir .` serves the classic client shipped beside the
+binary; without it the embedded web app answers at every path and
+`/classic/` is unreachable.)
 
 Then open **http://127.0.0.1:8080** — you land in the **classic
 client**: two columns, underlines, ink lines between passages. Click
@@ -71,7 +76,8 @@ The sentences used here are our own.)*
   Cursor): see the [MCP Guide](https://dgjones.info/xudanu/mcp-guide.html)
 - `xudanu-verify` — offline integrity checker for a data directory:
   `xudanu-verify demo-data`
-- `dist/` — the web frontend (serve with `--static-dir dist`)
+- `dist/` — the web frontend build (the same app the server embeds;
+  serve it from disk with `--static-dir dist`)
 
 ## Notes
 
