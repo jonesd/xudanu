@@ -26,12 +26,6 @@ const MODE = process.argv[4] ?? "fake";
 // Module-level one-shot latch for dropop mode.
 let dropFired = false;
 
-// Flatten control characters before logging: the strings logged
-// here (the client's request line, sniffed op names) come off the
-// wire, and a hostile one must not forge extra log lines (CodeQL
-// js/log-injection).
-const clean = (s) => String(s).replace(/[\r\n\x00-\x1f\x7f]/g, " ");
-
 const FAKE = JSON.stringify({
   server_id: "deadbeef".repeat(8),
   server_version: "0.0.0-mitm",
@@ -129,7 +123,10 @@ net.createServer((client) => {
     }
     // sever/dropop: the well-known channel stays honest — the attack
     // is transport-level only, exactly the split FR-182 must absorb.
-    console.error(`mitm: forwarding ${clean(firstLine)}`);
+    // JSON.stringify escapes every control character (a hostile
+    // request line cannot forge extra log lines) and is the
+    // sanitizer form CodeQL's js/log-injection query recognizes.
+    console.error(`mitm: forwarding ${JSON.stringify(firstLine)}`);
     upstream = net.connect(UPSTREAM, "127.0.0.1", () => {
       for (const c of buffered) upstream.write(c);
       if (armed) {
