@@ -21,11 +21,15 @@ const OLD_DIR = process.env.XUDANU_V1234_DIR ?? "/tmp/x1234";
 const NEW_DIR = process.env.XUDANU_V1235_DIR ?? "/tmp/x1235";
 
 // Route the lib's timestamped notes ([12.345] ...) to stderr.
+// Control characters are flattened first: note text can carry
+// relay/server response fragments, and untrusted strings must not
+// forge extra log lines (CodeQL js/log-injection).
 const realLog = console.log;
+const oneline = (s) => s.replace(/[\r\n\x00-\x1f\x7f]/g, " ");
 console.log = (...a) => {
-  const s = a.map(String).join(" ");
+  const s = oneline(a.map(String).join(" "));
   if (/^\[\d+\.\d+\]/.test(s)) console.error(s);
-  else realLog(...a);
+  else realLog(s);
 };
 
 const { WS, makeRelay, startServer, preKill, j, text, tempData } =

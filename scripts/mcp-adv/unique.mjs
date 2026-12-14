@@ -22,8 +22,10 @@
 //      artifacts: attest a span, kill the server, verify the
 //      receipt with the release xudanu-verify + pinned key; tamper
 //      → fail. Zero network, zero server.
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   WS, makeRelay, startServer, preKill, note, reporter,
   j, text, isErr, errText, tempData,
@@ -173,6 +175,11 @@ try {
       skip("X6 tampered signature → the offline verifier FAILS it", "same");
     } else {
     const data2 = tempData();
+    // Receipts (honest + both tampered variants) go to a private
+    // mkdtemp scratch dir, never predictable paths under the
+    // shared /tmp — a local pre-planting attacker can neither
+    // read nor steer these writes (CodeQL js/insecure-temporary-file).
+    const SCRATCH = mkdtempSync(join(tmpdir(), "xudanu-adv-uniq-"));
     const server2 = await startServer(data2, { tag: "uniq-rel", sandbox: true, bin: `${RELEASE}/xudanu-server` });
     const rr = makeRelay(WS, { bin: `${RELEASE}/xudanu-mcp` });
     const init2 = await rr.rpc("initialize", INIT);
@@ -181,7 +188,7 @@ try {
     const works = await rr.call("search_works", { query: "the", max_results: 3 });
     const W = (j(works)?.results ?? [])[0]?.work_id;
     const att = await rr.call("attest_span", { work: W, start: 0, end: 40 });
-    const receiptPath = `${RELEASE}/adv-receipt.json`;
+    const receiptPath = join(SCRATCH, "adv-receipt.json");
     writeFileSync(receiptPath, text(att));
     // OFFLINE from here: the relay and the server are both dead —
     // only the pinned key and the saved receipt remain.
@@ -206,7 +213,7 @@ try {
     // tamper the receipt's text
     const body = JSON.parse(text(att));
     const tampered = { ...body, text: body.text.slice(0, 10) + "TAMPERED" + body.text.slice(18) };
-    const tp = `${RELEASE}/adv-receipt-tampered.json`;
+    const tp = join(SCRATCH, "adv-receipt-tampered.json");
     writeFileSync(tp, JSON.stringify(tampered));
     const badText = run(["--receipt", tp, "--key", key]);
     check(
@@ -220,7 +227,7 @@ try {
       badSig.attestation.signature = badSig.attestation.signature.slice(0, -2) +
         (badSig.attestation.signature.endsWith("00") ? "11" : "00");
     }
-    const sp = `${RELEASE}/adv-receipt-badsig.json`;
+    const sp = join(SCRATCH, "adv-receipt-badsig.json");
     writeFileSync(sp, JSON.stringify(badSig));
     const badSignature = run(["--receipt", sp, "--key", key]);
     check(
