@@ -16,7 +16,7 @@
 //      live_state.unchanged=false, not silent success.
 import { spawn } from "node:child_process";
 import {
-  HERE, WS, makeRelay, startServer, preKill, note, reporter,
+  HERE, makeRelay, startServer, preKill, reporter,
   text, isErr, errText, j, tempData,
 } from "./lib.mjs";
 

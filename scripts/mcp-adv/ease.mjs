@@ -19,7 +19,7 @@
 import { spawn } from "node:child_process";
 import {
   HERE, WS, makeRelay, startServer, preKill, note, reporter,
-  j, text, isErr, errText, tempData,
+  j, isErr, errText, tempData,
 } from "./lib.mjs";
 
 const { check, finish } = reporter();

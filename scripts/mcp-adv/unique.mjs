@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   WS, makeRelay, startServer, preKill, note, reporter,
-  j, text, isErr, errText, tempData,
+  j, text, isErr, tempData,
 } from "./lib.mjs";
 
 const { check, skip, finish } = reporter();
